@@ -112,6 +112,7 @@ type Model struct {
 	busy     bool
 	running  bool
 	usbMir   bool
+	stopReq  bool // 用户主动停止：用来区分「手动停」和「意外中断」
 	hint     string
 	hintTone string
 	active   string // 当前选中的 serial

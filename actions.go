@@ -359,6 +359,7 @@ func (m *Model) startMirror() {
 	m.mu.Lock()
 	m.running = true
 	m.usbMir = isUSB
+	m.stopReq = false
 	m.busy = false
 	m.hint = "投屏运行中，关闭投屏窗口即可结束"
 	m.hintTone = "accent"
@@ -391,6 +392,9 @@ func (m *Model) stopMirror() {
 	if r == nil {
 		return
 	}
+	m.mu.Lock()
+	m.stopReq = true
+	m.mu.Unlock()
 	m.logf("正在停止投屏…")
 	r.Stop()
 }
@@ -400,8 +404,14 @@ func (m *Model) onMirrorExit(code int) {
 	m.running = false
 	m.usbMir = false
 	m.runner = nil
+	manual := m.stopReq
+	m.stopReq = false
 	m.mu.Unlock()
-	if code == 0 {
+	if manual {
+		m.logf("已停止投屏")
+		m.hint = "已就绪 · 可投屏"
+		m.hintTone = "ok"
+	} else if code == 0 {
 		m.logf("投屏结束（exit 0）")
 		m.hint = "已就绪 · 可投屏"
 		m.hintTone = "ok"
