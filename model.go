@@ -1,0 +1,642 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"scrcpydesk/internal/adb"
+	"scrcpydesk/internal/scrcpy"
+	"scrcpydesk/internal/store"
+)
+
+const appVersion = "0.1.0"
+
+// ---------- 发给前端的状态 ----------
+
+type QualityState struct {
+	MaxSize   string   `json:"maxSize"`
+	Bitrate   string   `json:"bitrate"`
+	Codec     string   `json:"codec"`
+	FPS       string   `json:"fps"`
+	NoAudio   bool     `json:"noAudio"`
+	Full      bool     `json:"fullscreen"`
+	Wake      bool     `json:"stayAwake"`
+	ScreenOff bool     `json:"turnScreenOff"`
+	Summary   string   `json:"summary"`
+	Bitrates  []string `json:"bitrates"`
+}
+
+type StatusState struct {
+	Connected     bool   `json:"connected"`
+	Title         string `json:"title"`
+	Addr          string `json:"addr"`
+	CanConnect    bool   `json:"canConnect"`
+	CanDisconnect bool   `json:"canDisconnect"`
+}
+
+type USBState struct {
+	Present bool   `json:"present"`
+	Label   string `json:"label"`
+	Serial  string `json:"serial"`
+	Busy    bool   `json:"busy"`
+}
+
+type RowState struct {
+	Key     string `json:"key"`
+	Title   string `json:"title"`
+	Sub     string `json:"sub"`
+	Addr    string `json:"addr"`
+	USB     bool   `json:"usb"`
+	WiFi    bool   `json:"wifi"`
+	Online  bool   `json:"online"`
+	State   string `json:"state"`
+	Picked  bool   `json:"picked"`
+	CanPick bool   `json:"canPick"`
+}
+
+type ScanState struct {
+	Phase    string  `json:"phase"`
+	Running  bool    `json:"running"`
+	Progress float64 `json:"progress"`
+}
+
+type Snapshot struct {
+	Version  string       `json:"version"`
+	Status   StatusState  `json:"status"`
+	USB      USBState     `json:"usb"`
+	Quality  QualityState `json:"quality"`
+	Rows     []RowState   `json:"rows"`
+	Scan     ScanState    `json:"scan"`
+	Running  bool         `json:"running"`
+	USBWire  bool         `json:"usbMirror"` // 本次投屏走的是有线
+	Hint     string       `json:"hint"`
+	HintTone string       `json:"hintTone"`
+	Log      []string     `json:"log"`
+	Busy     bool         `json:"busy"`
+	Record   string       `json:"record"`
+}
+
+// ---------- 模型 ----------
+
+type merged struct {
+	key   string
+	usb   *adb.Device
+	wifi  *adb.Device
+	other *adb.Device
+}
+
+type Model struct {
+	mu  sync.Mutex
+	adb adb.Client
+	st  *store.Store
+
+	exeDir    string
+	scrcpyExe string
+	runner    *scrcpy.Runner
+
+	prefs  store.Settings
+	record *store.DeviceRecord
+	known  map[string]store.KnownDevice
+
+	devices  []adb.Device
+	merged   []merged
+	log      []string
+	scan     ScanState
+	busy     bool
+	running  bool
+	usbMir   bool
+	hint     string
+	hintTone string
+	active   string // 当前选中的 serial
+
+	emit   func(string)
+	emitMu sync.Mutex
+}
+
+// NewModel 创建并加载持久化状态
+func NewModel(emit func(string)) *Model {
+	st := store.Open()
+	m := &Model{
+		st:       st,
+		prefs:    st.LoadSettings(),
+		record:   st.LoadRecord(),
+		known:    st.LoadKnown(),
+		hint:     "软件正在初始化",
+		hintTone: "warn",
+		emit:     emit,
+	}
+	exe, err := os.Executable()
+	if err == nil {
+		m.exeDir = filepath.Dir(exe)
+	}
+	m.adb = adb.Client{Bin: filepath.Join(m.exeDir, "bin", "adb.exe")}
+	m.scrcpyExe = filepath.Join(m.exeDir, "bin", "scrcpy.exe")
+	if _, err := os.Stat(m.adb.Bin); err != nil {
+		// 开发时回落到 PATH
+		m.adb = adb.Client{Bin: "adb"}
+	}
+	return m
+}
+
+// Run 主循环：每 2 秒刷新一次
+func (m *Model) Run() {
+	m.logf("Scrcpy Desk %s 启动", appVersion)
+	m.refreshDevices(true)
+	m.flush()
+	t := time.NewTicker(2 * time.Second)
+	for range t.C {
+		m.refreshDevices(false)
+		m.flush()
+	}
+}
+
+func (m *Model) logf(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	m.mu.Lock()
+	m.log = append(m.log, line)
+	if len(m.log) > 400 {
+		m.log = m.log[len(m.log)-400:]
+	}
+	m.mu.Unlock()
+	m.st.Log(line)
+}
+
+// ---------- 设备刷新 ----------
+
+func (m *Model) refreshDevices(first bool) {
+	list, err := m.adb.Devices()
+	if err != nil {
+		m.setHint("adb 调用失败："+err.Error(), "bad")
+		return
+	}
+	// 过滤模拟器 / 回环 / QEMU 用户态
+	var clean []adb.Device
+	for _, d := range list {
+		s := strings.ToLower(d.Serial)
+		if strings.HasPrefix(s, "emulator-") || strings.HasPrefix(s, "127.0.0.1:") ||
+			strings.HasPrefix(s, "10.0.2.") || strings.HasPrefix(s, "localhost") {
+			continue
+		}
+		clean = append(clean, d)
+	}
+
+	// 新出现的设备读一次机型（TCP 设备优先按 IP 命中缓存）
+	changed := false
+	for _, d := range clean {
+		if !d.Online() {
+			continue
+		}
+		if _, ok := m.known[d.Serial]; ok {
+			continue
+		}
+		if d.TCP() {
+			ip := strings.SplitN(d.Serial, ":", 2)[0]
+			if kd, ok := m.knownByIP(ip); ok {
+				m.known[d.Serial] = kd
+				changed = true
+				continue
+			}
+		}
+		meta := m.adb.FetchMeta(d.Serial)
+		if meta.SN == "" {
+			continue
+		}
+		m.known[d.Serial] = store.KnownDevice{
+			Serial: meta.SN, Brand: meta.Brand, Model: meta.Model,
+			Market: meta.Market, Android: meta.Android,
+		}
+		changed = true
+		m.logf("🏷 已识别 %s（%s） · Android %s", m.displayName(d), meta.Model, meta.Android)
+	}
+	if changed {
+		m.st.SaveKnown(m.known)
+	}
+
+	m.mu.Lock()
+	m.devices = clean
+	m.merged = m.buildMerged(clean)
+	// 单台在线且没有选择过 → 自动选中
+	if len(m.merged) == 1 {
+		var serial string
+		if m.merged[0].wifi != nil {
+			serial = m.merged[0].wifi.Serial
+		} else if m.merged[0].usb != nil {
+			serial = m.merged[0].usb.Serial
+		}
+		if serial != "" && m.active == "" {
+			m.active = serial
+		}
+	}
+	running := m.running
+	m.mu.Unlock()
+
+	// 握手状态
+	if !running {
+		if up := m.onlineWireless(); up != "" {
+			if m.record == nil || m.record.IP != strings.SplitN(up, ":", 2)[0] {
+				ip := strings.SplitN(up, ":", 2)[0]
+				rec := store.DeviceRecord{IP: ip, Port: 5555, Source: "wifi",
+					Model: m.modelOf(up), SerialUSB: m.snOf(up)}
+				m.mu.Lock()
+				m.record = &rec
+				m.mu.Unlock()
+				m.st.SaveRecord(rec)
+			}
+		}
+	}
+	if first {
+		m.setHint("已就绪 · 可投屏", "ok")
+	}
+	m.autoUSBCheck()
+}
+
+func (m *Model) knownByIP(ip string) (store.KnownDevice, bool) {
+	for _, kd := range m.known {
+		if kd.LastIP == ip && kd.Serial != "" {
+			return kd, true
+		}
+	}
+	return store.KnownDevice{}, false
+}
+
+func (m *Model) modelOf(serial string) string {
+	if kd, ok := m.known[serial]; ok {
+		return kd.Model
+	}
+	return ""
+}
+
+func (m *Model) snOf(serial string) string {
+	if kd, ok := m.known[serial]; ok {
+		return kd.Serial
+	}
+	if !strings.Contains(serial, ":") {
+		return serial
+	}
+	return ""
+}
+
+// displayName 市场名优先，代号兜底（与 macOS 版一致）
+func (m *Model) displayName(d adb.Device) string {
+	if kd, ok := m.known[d.Serial]; ok {
+		if kd.Market != "" {
+			return kd.Market
+		}
+		name := strings.TrimSpace(kd.Brand + " " + kd.Model)
+		if name != "" {
+			return name
+		}
+	}
+	if d.Model != "" {
+		return strings.ReplaceAll(d.Model, "_", "-")
+	}
+	return d.Serial
+}
+
+func (m *Model) buildMerged(list []adb.Device) []merged {
+	var rows []merged
+	idx := map[string]int{}
+	keyOf := func(d adb.Device) string {
+		if sn := m.snOf(d.Serial); sn != "" {
+			return sn
+		}
+		return d.Serial
+	}
+	for _, d := range list {
+		k := keyOf(d)
+		i, ok := idx[k]
+		if !ok {
+			rows = append(rows, merged{key: k})
+			i = len(rows) - 1
+			idx[k] = i
+		}
+		dd := d
+		switch {
+		case d.IsUSB && d.Online():
+			rows[i].usb = &dd
+		case !d.IsUSB && d.Online():
+			rows[i].wifi = &dd
+		default:
+			rows[i].other = &dd
+		}
+	}
+	// 兜底：拿不到 SN 时按机型合并（方向互补、候选唯一）
+	var out []merged
+	used := map[int]bool{}
+	for i, r := range rows {
+		if used[i] {
+			continue
+		}
+		if r.usb == nil || r.wifi == nil {
+			anchor := r.wifi
+			if anchor == nil {
+				anchor = r.usb
+			}
+			if anchor != nil && anchor.Model != "" {
+				cands := []int{}
+				for j, o := range rows {
+					if j == i || used[j] {
+						continue
+					}
+					other := o.wifi
+					if other == nil {
+						other = o.usb
+					}
+					if other == nil || !strings.EqualFold(other.Model, anchor.Model) {
+						continue
+					}
+					complement := (r.wifi != nil && r.usb == nil && o.usb != nil && o.wifi == nil) ||
+						(r.usb != nil && r.wifi == nil && o.wifi != nil && o.usb == nil)
+					if complement {
+						cands = append(cands, j)
+					}
+				}
+				if len(cands) == 1 {
+					o := rows[cands[0]]
+					r.wifi = firstNonNil(r.wifi, o.wifi)
+					r.usb = firstNonNil(r.usb, o.usb)
+					r.other = firstNonNil(r.other, o.other)
+					used[cands[0]] = true
+				}
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func firstNonNil(a, b *adb.Device) *adb.Device {
+	if a != nil {
+		return a
+	}
+	return b
+}
+
+func (m *Model) onlineWireless() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, d := range m.devices {
+		if !d.IsUSB && d.Online() {
+			return d.Serial
+		}
+	}
+	return ""
+}
+
+// ---------- 命令 ----------
+
+// Handle 处理前端命令，返回给前端的 JSON（同步结果）
+func (m *Model) Handle(raw string) string {
+	var req struct {
+		Cmd    string `json:"cmd"`
+		Serial string `json:"serial"`
+		Key    string `json:"key"`
+		Value  any    `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		return errJSON("命令格式错误")
+	}
+	switch req.Cmd {
+	case "connect":
+		go m.connectWireless()
+	case "disconnect":
+		go m.disconnectWireless()
+	case "detectUSB":
+		go m.detectUSB()
+	case "scan":
+		go m.scanLAN()
+	case "start":
+		go m.startMirror()
+	case "stop":
+		go m.stopMirror()
+	case "choose":
+		m.mu.Lock()
+		m.active = req.Serial
+		m.mu.Unlock()
+		m.flush()
+	case "setPref":
+		m.setPref(req.Key, req.Value)
+		m.flush()
+	case "reset":
+		m.resetAll()
+	case "openLog":
+		m.openLog()
+	}
+	return `{"ok":true}`
+}
+
+func errJSON(msg string) string {
+	b, _ := json.Marshal(map[string]string{"error": msg})
+	return string(b)
+}
+
+func (m *Model) setPref(key string, v any) {
+	m.mu.Lock()
+	switch key {
+	case "maxSize":
+		m.prefs.MaxSize = v.(string)
+	case "bitrate":
+		m.prefs.Bitrate = v.(string)
+	case "codec":
+		m.prefs.Codec = v.(string)
+	case "fps":
+		m.prefs.FPS = v.(string)
+	case "noAudio":
+		m.prefs.NoAudio = v.(bool)
+	case "fullscreen":
+		m.prefs.Fullscreen = v.(bool)
+	case "stayAwake":
+		m.prefs.StayAwake = v.(bool)
+	case "turnScreenOff":
+		m.prefs.TurnScreenOff = v.(bool)
+	}
+	prefs := m.prefs
+	m.mu.Unlock()
+	m.st.SaveSettings(prefs)
+}
+
+func (m *Model) setHint(text, tone string) {
+	m.mu.Lock()
+	m.hint = text
+	m.hintTone = tone
+	m.mu.Unlock()
+}
+
+func (m *Model) resetAll() {
+	m.st.Reset()
+	m.st.Log("已重置：记录、机型缓存、画质设置全部清空")
+	m.mu.Lock()
+	m.record = nil
+	m.known = map[string]store.KnownDevice{}
+	m.prefs = store.DefaultSettings()
+	m.active = ""
+	m.mu.Unlock()
+	m.setHint("已重置，请重新插线或探测", "warn")
+	m.flush()
+}
+
+func (m *Model) openLog() {
+	openFile(m.st.LogPath())
+}
+
+// ---------- 快照 ----------
+
+// SetEmit 由 main 在 webview 就绪后调用（线程安全地替换推送回调）
+func (m *Model) SetEmit(fn func(string)) {
+	m.emitMu.Lock()
+	m.emit = fn
+	m.emitMu.Unlock()
+}
+
+func (m *Model) flush() {
+	m.emitMu.Lock()
+	defer m.emitMu.Unlock()
+	if m.emit != nil {
+		m.emit(m.snapshotJSON())
+	}
+}
+
+func (m *Model) snapshotJSON() string {
+	s := m.snapshot()
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func (m *Model) snapshot() Snapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	st := StatusState{Title: "未连接", Addr: "—— —— ——"}
+	if rec := m.record; rec != nil {
+		st.Addr = fmt.Sprintf("%s:%d", rec.IP, rec.Port)
+	}
+	for _, r := range m.merged {
+		if r.wifi != nil && r.wifi.Online() {
+			st.Connected = true
+			st.Title = "无线已连接"
+			st.Addr = r.wifi.Serial
+			break
+		}
+	}
+	if !st.Connected && m.active != "" {
+		st.Addr = m.active
+	}
+	st.CanConnect = !m.busy && !m.running && !st.Connected
+	st.CanDisconnect = !m.busy && !m.running && st.Connected
+
+	usb := USBState{Busy: m.busy, Present: false}
+	for _, d := range m.devices {
+		if d.IsUSB && d.Online() {
+			usb.Present = true
+			usb.Serial = d.Serial
+			usb.Label = m.displayName(d)
+			break
+		}
+	}
+
+	rec := ""
+	if m.record != nil {
+		rec = fmt.Sprintf("上次记录 %s:%d", m.record.IP, m.record.Port)
+	}
+
+	rows := make([]RowState, 0, len(m.merged))
+	for _, r := range m.merged {
+		row := RowState{Key: r.key}
+		var d *adb.Device
+		if r.wifi != nil {
+			d = r.wifi
+		} else if r.usb != nil {
+			d = r.usb
+		} else {
+			d = r.other
+		}
+		if d == nil {
+			continue
+		}
+		row.Title = m.displayName(*d)
+		row.USB = r.usb != nil
+		row.WiFi = r.wifi != nil
+		row.Online = d.Online()
+		row.State = d.State
+		if r.wifi != nil {
+			row.Addr = r.wifi.Serial
+		}
+		sub := []string{}
+		if kd, ok := m.known[d.Serial]; ok {
+			if kd.Model != "" {
+				sub = append(sub, kd.Model)
+			}
+			if kd.Serial != "" {
+				sub = append(sub, "SN "+kd.Serial)
+			}
+			if kd.Android != "" {
+				sub = append(sub, "Android "+kd.Android)
+			}
+		}
+		row.Sub = strings.Join(sub, " · ")
+		row.Picked = r.wifi != nil && r.wifi.Serial == m.active
+		row.CanPick = r.wifi != nil && len(m.wifiRows()) > 1 && !row.Picked
+		rows = append(rows, row)
+	}
+
+	return Snapshot{
+		Version: appVersion,
+		Status:  st,
+		USB:     usb,
+		Quality: QualityState{
+			MaxSize: m.prefs.MaxSize, Bitrate: m.prefs.Bitrate, Codec: m.prefs.Codec,
+			FPS: m.prefs.FPS, NoAudio: m.prefs.NoAudio, Full: m.prefs.Fullscreen,
+			Wake: m.prefs.StayAwake, ScreenOff: m.prefs.TurnScreenOff,
+			Summary:  qualitySummary(m.prefs),
+			Bitrates: store.BitrateOptions,
+		},
+		Rows:     rows,
+		Scan:     m.scan,
+		Running:  m.running,
+		USBWire:  m.usbMir,
+		Hint:     m.hint,
+		HintTone: m.hintTone,
+		Log:      append([]string{}, m.log...),
+		Busy:     m.busy,
+		Record:   rec,
+	}
+}
+
+func (m *Model) wifiRows() []merged {
+	var out []merged
+	for _, r := range m.merged {
+		if r.wifi != nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func qualitySummary(p store.Settings) string {
+	size := p.MaxSize
+	if size == "0" {
+		size = "原生"
+	}
+	fps := p.FPS
+	if fps == "0" {
+		fps = "不限"
+	}
+	codec := strings.ToUpper(p.Codec)
+	if len(codec) == 4 {
+		codec = codec[:1] + "." + codec[1:]
+	}
+	return fmt.Sprintf("%s · %s · %s · %sFPS", size, p.Bitrate, codec, fps)
+}
+
+// sortStrings 便于日志稳定输出
+func sortStrings(in []string) []string {
+	out := append([]string{}, in...)
+	sort.Strings(out)
+	return out
+}

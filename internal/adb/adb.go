@@ -1,0 +1,212 @@
+// Package adb 封装 adb 调用：设备列表、机型属性、IP 探测、切无线。
+//
+// 设计原则（从 macOS 版踩坑得来）：
+//   - 所有调用都带超时，绝不无限等
+//   - 投屏进行中不做任何"破坏性"调用（disconnect / kill-server / tcpip），
+//     由上层 AppModel 负责守卫，这一层只提供能力
+package adb
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Client 绑定一个 adb 可执行文件与 server 端口
+type Client struct {
+	Bin string // 例如 <安装目录>\bin\adb.exe
+}
+
+// Device 是 `adb devices -l` 解析出来的一条
+type Device struct {
+	Serial  string
+	State   string // device / offline / unauthorized / unknown
+	IsUSB   bool
+	Model   string // adb 报的机型（ABR_AL00）
+	Product string // ABR-AL00
+	Device  string // HWABR-Q
+}
+
+// Online 是否可用
+func (d Device) Online() bool { return d.State == "device" }
+
+// TCP 是否是 IP:端口 形式
+func (d Device) TCP() bool { return strings.Contains(d.Serial, ":") }
+
+type runResult struct {
+	Out string
+	Err error
+}
+
+func (c Client) run(timeout time.Duration, args ...string) runResult {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.Bin, args...)
+	hideWindow(cmd)
+	out, err := cmd.CombinedOutput()
+	return runResult{Out: string(out), Err: err}
+}
+
+// Devices 跑一次 adb devices -l
+func (c Client) Devices() ([]Device, error) {
+	r := c.run(6*time.Second, "devices", "-l")
+	if r.Err != nil && strings.TrimSpace(r.Out) == "" {
+		return nil, fmt.Errorf("adb devices 失败: %v", r.Err)
+	}
+	var list []Device
+	for _, line := range strings.Split(r.Out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "List of devices") || strings.HasPrefix(line, "*") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		d := Device{Serial: fields[0], State: fields[1], IsUSB: !strings.Contains(fields[0], ":")}
+		for _, f := range fields[2:] {
+			switch {
+			case strings.HasPrefix(f, "model:"):
+				d.Model = strings.TrimPrefix(f, "model:")
+			case strings.HasPrefix(f, "product:"):
+				d.Product = strings.TrimPrefix(f, "product:")
+			case strings.HasPrefix(f, "device:"):
+				d.Device = strings.TrimPrefix(f, "device:")
+			}
+		}
+		list = append(list, d)
+	}
+	return list, nil
+}
+
+// Meta 是一台设备的机型信息
+type Meta struct {
+	SN      string
+	Brand   string
+	Model   string
+	Market  string // 市场名（HUAWEI P50）
+	Android string
+}
+
+// 市场名属性链，取第一个非空；与 macOS 版保持一致
+var marketKeys = []string{
+	"ro.product.marketname",
+	"ro.config.marketing_name",
+	"ro.vivo.market.name",
+	"ro.oppo.market.name",
+	"ro.vendor.oplus.market.enname",
+	"ro.product.oppo_model",
+	"ro.vendor.product.display",
+	"ro.vendor.product.marketname",
+	"ro.product.vendor.model",
+}
+
+var junkNames = map[string]bool{"": true, "unknown": true, "null": true, "0": true, "android": true}
+
+// FetchMeta 读 getprop；失败时返回空值而不是错误（设备可能刚好掉线）
+func (c Client) FetchMeta(serial string) Meta {
+	keys := []string{"ro.product.brand", "ro.product.model", "ro.build.version.release", "ro.serialno"}
+	keys = append(keys, marketKeys...)
+
+	script := "getprop " + strings.Join(keys, " & getprop ")
+	r := c.run(8*time.Second, "-s", serial, "shell", script)
+	m := Meta{SN: serial}
+	if strings.TrimSpace(r.Out) == "" {
+		return m
+	}
+	values := props(r.Out)
+	m.Brand = strings.TrimSpace(values["ro.product.brand"])
+	m.Model = strings.TrimSpace(values["ro.product.model"])
+	m.Android = strings.TrimSpace(values["ro.build.version.release"])
+	if sn := strings.TrimSpace(values["ro.serialno"]); sn != "" {
+		m.SN = sn
+	}
+	for _, k := range marketKeys {
+		v := strings.TrimSpace(values[k])
+		if !junkNames[strings.ToLower(v)] {
+			m.Market = v
+			break
+		}
+	}
+	if strings.HasPrefix(strings.ToLower(m.Market), "android") {
+		m.Market = ""
+	}
+	return m
+}
+
+var propRe = regexp.MustCompile(`^\[([^\]]+)\]: \[(.*)\]$`)
+
+func props(out string) map[string]string {
+	m := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if mm := propRe.FindStringSubmatch(strings.TrimSpace(line)); mm != nil {
+			m[mm[1]] = mm[2]
+		}
+	}
+	return m
+}
+
+// Shell 在设备上跑一条 shell 命令
+func (c Client) Shell(serial, script string, timeout time.Duration) string {
+	r := c.run(timeout, "-s", serial, "shell", script)
+	return r.Out
+}
+
+var inetRe = regexp.MustCompile(`inet\s+(\d+\.\d+\.\d+\.\d+)`)
+
+// WifiIPv4 读手机 wlan0 的 IPv4（走 adb shell，不扫描局域网）
+func (c Client) WifiIPv4(serial string) string {
+	out := c.Shell(serial, "ip -4 addr show wlan0 2>/dev/null || ip -4 addr show wlan1 2>/dev/null", 8*time.Second)
+	if mm := inetRe.FindStringSubmatch(out); mm != nil {
+		return mm[1]
+	}
+	// 兜底：老机型
+	out2 := c.Shell(serial, "getprop dhcp.wlan0.ipaddress", 6*time.Second)
+	ip := strings.TrimSpace(out2)
+	if net4Re.MatchString(ip) {
+		return ip
+	}
+	return ""
+}
+
+var net4Re = regexp.MustCompile(`^\d+\.\d+\.\d+\.\d+$`)
+
+// Connect 连一台 TCP 设备，返回是否连上
+func (c Client) Connect(addr string) bool {
+	r := c.run(10*time.Second, "connect", addr)
+	out := strings.ToLower(r.Out)
+	return strings.Contains(out, "connected to") && !strings.Contains(out, "failed")
+}
+
+// Disconnect 断开一台 TCP 设备
+func (c Client) Disconnect(addr string) {
+	c.run(6*time.Second, "disconnect", addr)
+}
+
+// TCPIP 让手机在 5555 端口开无线调试（会让 adbd 重启，投屏中禁止调用）
+func (c Client) TCPIP(serial string, port int) (string, bool) {
+	r := c.run(12*time.Second, "-s", serial, "tcpip", strconv.Itoa(port))
+	out := strings.TrimSpace(r.Out)
+	ok := strings.Contains(strings.ToLower(out), "restarting") || r.Err == nil
+	return out, ok
+}
+
+// KillServer 重启 adb server（会断掉所有传输，投屏中禁止调用）
+func (c Client) KillServer() {
+	c.run(8*time.Second, "kill-server")
+	c.run(8*time.Second, "start-server")
+}
+
+// PortOpen 探活一个 TCP 端口（仅用于扫描/诊断，投屏期间不要调用）
+func PortOpen(ip string, port int, timeout time.Duration) bool {
+	conn, err := dialTimeout(ip, port, timeout)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}

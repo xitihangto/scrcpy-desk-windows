@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scrcpy Desk</title>
+<style><!--CSS--></style>
+</head>
+<body>
+<div id="app" class="app">
+  <aside class="col-left">
+    <header class="brand">
+      <div class="brand-icon"><img src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect x='7' y='2' width='10' height='20' rx='2.6' fill='none' stroke='%23111' stroke-width='1.7'/><path d='M10.5 9.2 L15 12 L10.5 14.8 Z' fill='%23111'/></svg>"></div>
+      <span class="brand-name">Scrcpy Desk</span>
+      <span class="brand-tag">无线投屏</span>
+    </header>
+    <section id="cardStatus" class="card card-teal"></section>
+    <section id="cardUSB" class="card card-purple"></section>
+    <section id="cardQuality" class="card card-green"></section>
+    <section id="cardAbout" class="card card-pink"></section>
+    <div class="left-actions">
+      <button class="pill" id="btnClearIP">清除 IP 记录</button>
+      <button class="pill pill-danger" id="btnReset">重置 App</button>
+    </div>
+    <footer class="hint"><span id="hintDot" class="dot"></span><span id="hintText">软件正在初始化</span></footer>
+  </aside>
+
+  <main class="col-right">
+    <header class="toolbar">
+      <h1>控制台</h1>
+      <span id="mirrorChip" class="chip chip-hidden"></span>
+    </header>
+
+    <section class="group">
+      <h2 class="group-title">设备</h2>
+      <div id="rows" class="rows"></div>
+    </section>
+
+    <section class="group">
+      <h2 class="group-title">局域网探测</h2>
+      <div class="scan-row">
+        <span class="scan-text"><span id="scanDot" class="dot dot-ok"></span><span id="scanPhase">暂无设备</span></span>
+        <button class="pill" id="btnScan">开始探测</button>
+      </div>
+    </section>
+
+    <section class="group">
+      <h2 class="group-title">画质与参数</h2>
+      <div id="params" class="params"></div>
+    </section>
+
+    <button id="btnMirror" class="launch">▶ 启动投屏</button>
+    <div id="launchHint" class="launch-hint">需要先连接设备</div>
+
+    <section class="group log-group">
+      <h2 class="group-title">运行日志</h2>
+      <pre id="log" class="log"></pre>
+    </section>
+  </main>
+</div>
+<script src="<!--JS-->"></script>
+</body>
+</html>

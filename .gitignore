@@ -1,0 +1,4 @@
+dist/
+vendor-bin/
+*.exe
+.DS_Store

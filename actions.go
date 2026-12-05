@@ -1,0 +1,407 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"scrcpydesk/internal/adb"
+	"scrcpydesk/internal/netprobe"
+	"scrcpydesk/internal/scrcpy"
+	"scrcpydesk/internal/store"
+)
+
+// ---------- 无线连接 ----------
+
+func (m *Model) connectWireless() {
+	m.mu.Lock()
+	rec := m.record
+	busy, running := m.busy, m.running
+	m.mu.Unlock()
+	if running || busy || rec == nil {
+		return
+	}
+	m.setBusy(true)
+	defer m.setBusy(false)
+
+	addr := fmt.Sprintf("%s:%d", rec.IP, rec.Port)
+	m.logf("正在连接 %s …", addr)
+	if m.adb.Connect(addr) {
+		m.setHint("已连接 · "+addr, "ok")
+		m.logf("✅ 已连接 %s", addr)
+	} else {
+		// 一次失败后重启 adb server 再试（治 server 卡死），但投屏中绝不这么做
+		m.logf("连接失败，重启 adb server 后重试")
+		m.adb.KillServer()
+		if m.adb.Connect(addr) {
+			m.setHint("已连接 · "+addr, "ok")
+			m.logf("✅ 重启 adb 后连上 %s", addr)
+		} else {
+			m.setHint("连不上 "+addr+"：确认手机解锁、和电脑在同一 Wi-Fi", "bad")
+			m.logf("❌ 仍连不上 %s", addr)
+		}
+	}
+	m.refreshDevices(false)
+	m.flush()
+}
+
+func (m *Model) disconnectWireless() {
+	m.mu.Lock()
+	busy, running := m.busy, m.running
+	rec := m.record
+	m.mu.Unlock()
+	if busy || running || rec == nil {
+		return
+	}
+	m.setBusy(true)
+	defer m.setBusy(false)
+	addr := fmt.Sprintf("%s:%d", rec.IP, rec.Port)
+	m.adb.Disconnect(addr)
+	m.logf("已断开 %s", addr)
+	m.setHint("已断开，点「连接」可重连", "warn")
+	m.refreshDevices(false)
+	m.flush()
+}
+
+// ---------- 插线自动探测 ----------
+
+func (m *Model) autoUSBCheck() {
+	m.mu.Lock()
+	busy, running := m.busy, m.running
+	var usb *adb.Device
+	for i := range m.devices {
+		if m.devices[i].IsUSB && m.devices[i].Online() {
+			usb = &m.devices[i]
+			break
+		}
+	}
+	hasWifi := false
+	for _, d := range m.devices {
+		if !d.IsUSB && d.Online() {
+			hasWifi = true
+			break
+		}
+	}
+	m.mu.Unlock()
+	// 投屏中 / 忙 / 已有无线连接时不折腾（adb tcpip 会让 adbd 重启，掐断投屏）
+	if usb == nil || busy || running || hasWifi {
+		return
+	}
+	m.detectUSBFor(usb.Serial)
+}
+
+// detectUSB 是按钮入口
+func (m *Model) detectUSB() {
+	m.mu.Lock()
+	var serial string
+	for _, d := range m.devices {
+		if d.IsUSB && d.Online() {
+			serial = d.Serial
+			break
+		}
+	}
+	m.mu.Unlock()
+	if serial == "" {
+		m.setHint("没有检测到 USB 设备，请先插上数据线", "warn")
+		m.flush()
+		return
+	}
+	m.detectUSBFor(serial)
+}
+
+// detectUSBFor：从 USB 设备读 Wi-Fi IP → tcpip → connect → 写记录
+func (m *Model) detectUSBFor(serial string) {
+	m.mu.Lock()
+	if m.busy || m.running {
+		m.mu.Unlock()
+		return
+	}
+	m.busy = true
+	m.mu.Unlock()
+	defer m.setBusy(false)
+
+	m.logf("🔌 检测到 USB 设备 %s，开始探测 IP …", serial)
+	ip := m.adb.WifiIPv4(serial)
+	if ip == "" {
+		m.setHint("读不到手机的 Wi-Fi IP：确认手机连着 Wi-Fi", "warn")
+		m.logf("❌ 读取 wlan0 地址失败")
+		m.flush()
+		return
+	}
+	m.logf("📝 手机 Wi-Fi IP：%s", ip)
+
+	// 是否和本机同一网段，不同就走有线兜底
+	if !m.sameSubnet(ip) {
+		m.logf("🔌 手机 %s 与本机不在同一网段 → 走 USB 有线投屏", ip)
+		m.setHint("手机与电脑不在同一网段，将走 USB 有线投屏", "warn")
+		m.saveRecord(ip, serial)
+		m.flush()
+		return
+	}
+
+	if out, ok := m.adb.TCPIP(serial, 5555); ok {
+		m.logf("adb tcpip 5555 → %s", strings.TrimSpace(out))
+	} else {
+		m.logf("⚠️ adb tcpip 返回异常：%s", strings.TrimSpace(out))
+	}
+	addr := ip + ":5555"
+	time.Sleep(1200 * time.Millisecond)
+	if m.adb.Connect(addr) {
+		m.setHint("无线已连接，可以拔线了 · "+addr, "ok")
+		m.logf("✅ 已切到无线 %s", addr)
+	} else {
+		m.setHint("切无线失败，可继续用 USB 投屏", "warn")
+		m.logf("❌ connect %s 失败", addr)
+	}
+	m.saveRecord(ip, serial)
+	m.refreshDevices(false)
+	m.flush()
+}
+
+func (m *Model) saveRecord(ip, usbSerial string) {
+	rec := store.DeviceRecord{IP: ip, Port: 5555, Source: "usb", SerialUSB: usbSerial,
+		Model: m.modelOf(usbSerial)}
+	m.mu.Lock()
+	m.record = &rec
+	m.mu.Unlock()
+	m.st.SaveRecord(rec)
+	// 顺手把 SN → IP 写进缓存，后续 TCP 设备能凭 IP 认出是谁
+	if kd, ok := m.known[usbSerial]; ok {
+		kd.LastIP = ip
+		m.known[usbSerial] = kd
+		m.st.SaveKnown(m.known)
+	}
+}
+
+func (m *Model) sameSubnet(ip string) bool {
+	for _, ifc := range netprobe.LocalIPv4s() {
+		if ifc.Prefix == prefixOf(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func prefixOf(ip string) string {
+	if i := strings.LastIndex(ip, "."); i > 0 {
+		return ip[:i]
+	}
+	return ip
+}
+
+// ---------- 局域网扫描 ----------
+
+func (m *Model) scanLAN() {
+	m.mu.Lock()
+	if m.running {
+		m.mu.Unlock()
+		m.logf("⏸ 投屏进行中，禁止扫描（会干扰正在用的传输）")
+		m.flush()
+		return
+	}
+	if m.scan.Running {
+		m.mu.Unlock()
+		return
+	}
+	m.scan = ScanState{Phase: "扫描中 …", Running: true}
+	m.mu.Unlock()
+
+	ifaces := netprobe.LocalIPv4s()
+	if len(ifaces) == 0 {
+		m.logf("❌ 没有可扫描的真实局域网网卡")
+		m.mu.Lock()
+		m.scan = ScanState{Phase: "没有可用的局域网"}
+		m.mu.Unlock()
+		m.setHint("只找到虚拟网卡（VPN / 虚拟机），没有可用局域网", "warn")
+		m.flush()
+		return
+	}
+	if skipped := netprobe.Skipped(); len(skipped) > 0 {
+		m.logf("🚫 已忽略虚拟网卡：%s", strings.Join(sortStrings(skipped), ", "))
+	}
+	ifc := ifaces[0]
+	m.logf("🌐 网段：%s.0/24（%s %s）", ifc.Prefix, ifc.Name, ifc.IP)
+
+	port := 5555
+	if m.record != nil && m.record.Port != 0 {
+		port = m.record.Port
+	}
+	hits := netprobe.Scan(ifc.Prefix, port, func(done, total int) {
+		m.mu.Lock()
+		m.scan.Progress = float64(done) / float64(total)
+		m.scan.Phase = fmt.Sprintf("已扫 %d/%d", done, total)
+		m.mu.Unlock()
+		m.flush()
+	})
+
+	// 命中后逐个 adb connect + 读机型
+	var found []string
+	for _, h := range hits {
+		addr := fmt.Sprintf("%s:%d", h.IP, port)
+		if m.adb.Connect(addr) {
+			meta := m.adb.FetchMeta(addr)
+			if meta.SN != "" {
+				m.mu.Lock()
+				m.known[addr] = store.KnownDevice{Serial: meta.SN, Brand: meta.Brand,
+					Model: meta.Model, Market: meta.Market, Android: meta.Android, LastIP: h.IP}
+				m.mu.Unlock()
+				found = append(found, addr)
+				m.logf("✅ 发现 %s（%s）", m.displayName(adb.Device{Serial: addr, State: "device"}), meta.Model)
+			}
+		}
+	}
+	m.st.SaveKnown(m.known)
+
+	m.mu.Lock()
+	m.scan.Running = false
+	if len(found) == 0 {
+		m.scan = ScanState{Phase: "没发现设备"}
+		m.hint = "局域网里没扫到设备。确认手机已解锁、连着同一个 Wi-Fi，或改用插线"
+		m.hintTone = "warn"
+	} else if len(found) == 1 {
+		m.scan = ScanState{Phase: "已连上 " + found[0]}
+		m.active = found[0]
+		m.hint = "已连上 " + found[0]
+		m.hintTone = "ok"
+	} else {
+		m.scan = ScanState{Phase: fmt.Sprintf("发现 %d 台，请在列表里选用", len(found))}
+		m.hint = fmt.Sprintf("发现 %d 台设备，请点「选用」", len(found))
+		m.hintTone = "ok"
+	}
+	m.mu.Unlock()
+	m.refreshDevices(false)
+	m.flush()
+}
+
+func (m *Model) setBusy(v bool) {
+	m.mu.Lock()
+	m.busy = v
+	m.mu.Unlock()
+	m.flush()
+}
+
+// ---------- 投屏 ----------
+
+func (m *Model) startMirror() {
+	m.mu.Lock()
+	if m.running {
+		m.mu.Unlock()
+		return
+	}
+	serial := m.active
+	if serial == "" {
+		if m.record != nil {
+			serial = fmt.Sprintf("%s:%d", m.record.IP, m.record.Port)
+		}
+	}
+	prefs := m.prefs
+	m.mu.Unlock()
+	if serial == "" {
+		m.setHint("没有可用设备：请插线或先探测", "bad")
+		m.flush()
+		return
+	}
+	if _, err := os.Stat(m.scrcpyExe); err != nil {
+		m.setHint("找不到 bin\\scrcpy.exe，请检查安装是否完整", "bad")
+		m.logf("❌ 缺少 %s", m.scrcpyExe)
+		m.flush()
+		return
+	}
+
+	args := []string{"-s", serial}
+	if prefs.MaxSize != "0" {
+		args = append(args, "-m", prefs.MaxSize)
+	}
+	args = append(args, "-b", prefs.Bitrate)
+	if prefs.FPS != "0" {
+		args = append(args, "--max-fps", prefs.FPS)
+	}
+	if prefs.Codec != "h264" {
+		args = append(args, "--video-codec", prefs.Codec)
+	}
+	if prefs.NoAudio {
+		args = append(args, "--no-audio")
+	}
+	if prefs.Fullscreen {
+		args = append(args, "-f")
+	}
+	if prefs.StayAwake {
+		args = append(args, "--stay-awake")
+	}
+	if prefs.TurnScreenOff {
+		args = append(args, "-S")
+	}
+
+	isUSB := !strings.Contains(serial, ":")
+	env := append(os.Environ(),
+		"ADB="+m.adb.Bin,
+		"SCRCPY_SERVER_PATH="+m.serverPath(),
+		"SCRCPY_ICON_PATH="+m.iconPath(),
+	)
+
+	m.mu.Lock()
+	m.running = true
+	m.usbMir = isUSB
+	m.busy = false
+	m.hint = "投屏运行中，关闭投屏窗口即可结束"
+	m.hintTone = "accent"
+	m.mu.Unlock()
+	m.logf("$ scrcpy %s", strings.Join(args, " "))
+	m.flush()
+
+	r, err := scrcpy.Start(m.scrcpyExe, args, env,
+		func(line string) { m.logf("%s", line) },
+		func(code int) { m.onMirrorExit(code) })
+	if err != nil {
+		m.mu.Lock()
+		m.running = false
+		m.mu.Unlock()
+		m.setHint("启动投屏失败："+err.Error(), "bad")
+		m.logf("❌ 启动失败：%v", err)
+		m.flush()
+		return
+	}
+	m.mu.Lock()
+	m.runner = r
+	m.mu.Unlock()
+	m.flush()
+}
+
+func (m *Model) stopMirror() {
+	m.mu.Lock()
+	r := m.runner
+	m.mu.Unlock()
+	if r == nil {
+		return
+	}
+	m.logf("正在停止投屏…")
+	r.Stop()
+}
+
+func (m *Model) onMirrorExit(code int) {
+	m.mu.Lock()
+	m.running = false
+	m.usbMir = false
+	m.runner = nil
+	m.mu.Unlock()
+	if code == 0 {
+		m.logf("投屏结束（exit 0）")
+		m.hint = "已就绪 · 可投屏"
+		m.hintTone = "ok"
+	} else {
+		m.logf("⚠️ 投屏意外中断（exit %d）：设备或链路掉线", code)
+		m.hint = "投屏中断（设备或链路掉线）"
+		m.hintTone = "warn"
+	}
+	m.flush()
+	go m.refreshDevices(false)
+}
+
+func (m *Model) serverPath() string {
+	return joinPath(m.exeDir, "bin", "scrcpy-server")
+}
+
+func (m *Model) iconPath() string {
+	return joinPath(m.exeDir, "Resources", "icon.png")
+}

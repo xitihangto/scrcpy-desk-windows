@@ -1,0 +1,191 @@
+//go:build windows
+
+package main
+
+import (
+	"embed"
+	"encoding/base64"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	webview2 "github.com/jchv/go-webview2"
+	"scrcpydesk/internal/netprobe"
+)
+
+//go:embed ui
+var uiFS embed.FS
+
+func main() {
+	debug := flag.Bool("debug", false, "打开 WebView2 调试（右键菜单 / devtools）")
+	serve := flag.Bool("serve", false, "不建窗口，改用本地 HTTP + 默认浏览器（WebView2 缺失时的兜底）")
+	allowVirtual := flag.Bool("allow-virtual-nic", false, "仅调试：放行虚拟网卡（虚拟机内测试用，正式使用不要带）")
+	flag.Parse()
+
+	netprobe.AllowVirtual = *allowVirtual
+
+	html, err := readUI()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	model := NewModel(nil)
+	if *serve {
+		runServe(model, html)
+		return
+	}
+
+	w := webview2.NewWithOptions(webview2.WebViewOptions{
+		Debug:     *debug,
+		AutoFocus: true,
+		DataPath:  filepath.Join(os.Getenv("LOCALAPPDATA"), "ScrcpyDesk", "webview"),
+		WindowOptions: webview2.WindowOptions{
+			Title:  "Scrcpy Desk",
+			Width:  1010,
+			Height: 760,
+			Center: true,
+		},
+	})
+	if w == nil {
+		// WebView2 运行时缺失：退化成浏览器模式，保证还能用
+		runServe(model, html)
+		return
+	}
+	defer w.Destroy()
+
+	// 窗口图标（和 macOS 版同一张图）
+	if hwnd := w.Window(); hwnd != nil {
+		setWindowIcon(hwnd, joinPath(exeDir(), "Resources", "icon.ico"))
+	}
+
+	w.SetHtml(html)
+
+	// 前端 → Go：所有命令都走这一个入口
+	_ = w.Bind("host", func(raw string) string {
+		return model.Handle(raw)
+	})
+
+	// Go → 前端：推一份完整状态
+	model.SetEmit(func(json string) {
+		w.Dispatch(func() {
+			w.Eval("window.__push && window.__push(" + json + ")")
+		})
+	})
+
+	go model.Run()
+	w.Run()
+}
+
+func exeDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "."
+	}
+	return filepath.Dir(exe)
+}
+
+// readUI 把嵌入的 ui 目录拼成单个 HTML（样式与脚本内联，避免 about:blank 下的路径问题）
+func readUI() (string, error) {
+	sub, err := fs.Sub(uiFS, "ui")
+	if err != nil {
+		return "", err
+	}
+	css, err := fs.ReadFile(sub, "app.css")
+	if err != nil {
+		return "", err
+	}
+	js, err := fs.ReadFile(sub, "app.js")
+	if err != nil {
+		return "", err
+	}
+	body, err := fs.ReadFile(sub, "index.html")
+	if err != nil {
+		return "", err
+	}
+	// 脚本必须用 data: URI 引入：模板字符串里含有 </div> 这类序列，
+	// 直接内联会被浏览器当成 </script> 截断
+	jsB64 := base64.StdEncoding.EncodeToString(js)
+	page := string(body)
+	page = replaceOnce(page, "<!--CSS-->", string(css))
+	page = replaceOnce(page, "<!--JS-->", "data:text/javascript;base64,"+jsB64)
+	return page, nil
+}
+
+func replaceOnce(s, old, new string) string {
+	for i := 0; i+len(old) <= len(s); i++ {
+		if s[i:i+len(old)] == old {
+			return s[:i] + new + s[i+len(old):]
+		}
+	}
+	return s
+}
+
+// runServe 是兜底模式：本地 HTTP 起界面，用默认浏览器打开。
+// 只监听 127.0.0.1，不需要端口转发或鉴权。
+func runServe(model *Model, html string) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	var latest = html
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(latest))
+	})
+	mux.HandleFunc("/host", func(w http.ResponseWriter, r *http.Request) {
+		body := make([]byte, 0, 1024)
+		buf := make([]byte, 1024)
+		for {
+			n, err := r.Body.Read(buf)
+			body = append(body, buf[:n]...)
+			if err != nil {
+				break
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(model.Handle(string(body))))
+	})
+	mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			return
+		}
+		ch := make(chan string, 8)
+		model.SetEmit(func(s string) {
+			select {
+			case ch <- s:
+			default:
+			}
+		})
+		defer model.SetEmit(nil)
+		for {
+			select {
+			case s := <-ch:
+				fmt.Fprintf(w, "data: %s\n\n", s)
+				flusher.Flush()
+			case <-r.Context().Done():
+				return
+			case <-time.After(30 * time.Second):
+				fmt.Fprint(w, ": ping\n\n")
+				flusher.Flush()
+			}
+		}
+	})
+	go http.Serve(ln, mux)
+	go model.Run()
+
+	url := "http://" + addr + "/"
+	fmt.Println("Scrcpy Desk（浏览器兜底模式）:", url)
+	openURL(url)
+	select {}
+}

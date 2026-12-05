@@ -1,0 +1,251 @@
+// Scrcpy Desk（Windows）前端：只负责渲染与发命令，不含业务规则
+
+const isWebview = typeof window.host === "function";
+
+async function send(cmd) {
+  const payload = JSON.stringify(cmd);
+  if (isWebview) {
+    try { return await window.host(payload); } catch (e) { return null; }
+  }
+  try {
+    await fetch("/host", { method: "POST", body: payload });
+  } catch (e) {}
+  return null;
+}
+
+function subscribe(fn) {
+  if (isWebview) {
+    window.__push = fn;
+  } else {
+    const es = new EventSource("/events");
+    es.onmessage = (e) => { try { fn(JSON.parse(e.data)); } catch (err) {} };
+  }
+}
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+let last = null;
+let g_last = null;
+let logAutoScroll = true;
+
+// ---------- 图标 ----------
+const ICON_USB = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#EB9933" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="2.5" width="7" height="6" rx="1.6"/><path d="M12 8.5v4"/><path d="M12 12.5c-2.4 0-3.6 1.6-3.6 3.4 0 1 .3 1.8.9 2.6"/><path d="M12 12.5c2.4 0 3.6 1.6 3.6 3.4 0 1-.3 1.8-.9 2.6"/><path d="M9.3 20.5h5.4"/></svg>`;
+const ICON_WIFI = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#5C6BF2" stroke-width="2.2" stroke-linecap="round"><path d="M3 9a16 16 0 0 1 18 0"/><path d="M6.5 12.5a11 11 0 0 1 11 0"/><path d="M10 16a6 6 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1.2" fill="#5C6BF2" stroke="none"/></svg>`;
+const ICON_NONE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#DE5257" stroke-width="2.2" stroke-linecap="round"><rect x="7" y="2" width="10" height="20" rx="2.4"/><path d="M4 4l16 16"/></svg>`;
+
+function toneClass(tone) {
+  return tone === "warn" ? "dot-warn" : tone === "accent" ? "dot-accent" : tone === "bad" ? "dot-bad" : "";
+}
+
+// ---------- 左栏 ----------
+function renderStatus(s) {
+  const st = s.status;
+  const dim = !st.connected;
+  $("cardStatus").innerHTML = `
+    <div class="card-head"><span class="dot" style="background:${dim ? "#DE5257" : "#2BAD70"}"></span>
+      <span>${dim ? "未连接" : esc(st.title)}</span></div>
+    <div class="card-addr ${dim ? "dim" : ""}">${dim ? "—— —— ——" : esc(st.addr)}</div>
+    <div class="card-row">
+      <button class="pill" id="btnConnect" ${st.canConnect ? "" : "disabled"}>连接</button>
+      <button class="pill" id="btnDisconnect" ${st.canDisconnect ? "" : "disabled"}>断开</button>
+    </div>`;
+  $("btnConnect").onclick = () => send({ cmd: "connect" });
+  $("btnDisconnect").onclick = () => send({ cmd: "disconnect" });
+}
+
+function renderUSB(s) {
+  const u = s.usb;
+  $("cardUSB").innerHTML = `
+    <div class="card-head"><span style="font-size:11px">🔌</span><span>USB 插线探测</span>
+      <span class="spacer"></span><span class="card-badge">${s.record ? "已记录" : ""}</span></div>
+    <div class="card-desc" style="margin-top:6px">插上数据线会自动探测并切无线；也可点下面按钮手动重试。</div>
+    ${u.present
+      ? `<div class="card-note"><strong>${esc(u.label)}</strong> <span style="opacity:.7">${esc(u.serial)}</span></div>`
+      : `<div class="card-note">当前没有 USB 设备</div>`}
+    <button class="pill pill-wide" id="btnDetect" ${u.present && !u.busy && !s.running ? "" : "disabled"}>
+      ${u.present ? "重新探测 IP 并切无线" : "请先插上数据线"}</button>`;
+  $("btnDetect").onclick = () => send({ cmd: "detectUSB" });
+}
+
+function renderQuality(s) {
+  const q = s.quality;
+  const parts = q.summary.split(" · ");
+  $("cardQuality").innerHTML = `
+    <div class="card-head"><span>☰</span><span>当前画质</span></div>
+    <div class="chips" style="margin:8px 0 8px">${parts.map((p) => `<span class="mini-chip">${esc(p)}</span>`).join("")}</div>
+    <div class="card-desc">在右侧「画质与参数」里调整</div>`;
+}
+
+function renderAbout(s) {
+  $("cardAbout").innerHTML = `
+    <div class="card-head"><span>ⓘ</span><span>关于</span><span class="spacer"></span>
+      <span class="card-version">v${esc(s.version)}</span></div>
+    <div class="about-lines">
+      把 scrcpy 包装成图形界面：插线读 IP、切无线、挑画质、一键投屏。<br>
+      局域网探测，没连也能认出是哪台；品牌型号、画质参数、上次 IP 自动记住。
+    </div>
+    <div class="about-foot">@xitihangto · scrcpy 3.3.3 · Apache-2.0</div>`;
+}
+
+function renderHint(s) {
+  $("hintDot").className = "dot " + toneClass(s.hintTone);
+  $("hintText").textContent = s.hint;
+}
+
+// ---------- 右栏 ----------
+function renderRows(s) {
+  if (!s.rows.length) {
+    $("rows").innerHTML = `<div class="empty-row">${ICON_NONE}<span>未检测到设备</span></div>`;
+    return;
+  }
+  $("rows").innerHTML = s.rows.map((r) => {
+    const icons = [r.usb ? ICON_USB : "", r.wifi ? ICON_WIFI : ""].filter(Boolean).join("");
+    const single = (r.usb ? 1 : 0) + (r.wifi ? 1 : 0) < 2;
+    const tags = [
+      r.usb ? `<span class="tag tag-usb">USB 已连接</span>` : "",
+      r.wifi ? `<span class="tag tag-wifi">WiFi 在线</span>` : "",
+      !r.usb && !r.wifi ? `<span class="tag tag-bad">${esc(r.state)}</span>` : "",
+    ].join("");
+    const pick = r.canPick ? `<button class="pill" data-pick="${esc(s.rows.indexOf(r) >= 0 ? r.addr : "")}">选用</button>` : "";
+    return `<div class="row">
+      <div class="row-icons ${single ? "single" : ""}">${icons}</div>
+      <div class="row-main">
+        <div class="row-title">${esc(r.title)}</div>
+        <div class="row-sub">${esc(r.sub)}</div>
+      </div>
+      <div class="row-right">
+        ${r.addr ? `<span class="row-addr">${esc(r.addr)}</span>` : ""}
+        ${tags}${pick}
+      </div>
+    </div>`;
+  }).join("");
+
+  document.querySelectorAll("[data-pick]").forEach((btn) => {
+    btn.onclick = () => {
+      const addr = btn.getAttribute("data-pick");
+      const row = s.rows.find((x) => x.addr === addr);
+      if (row) send({ cmd: "choose", serial: addr });
+    };
+  });
+}
+
+function renderScan(s) {
+  const st = s.scan;
+  $("scanPhase").textContent = st.phase || "暂无设备";
+  $("btnScan").textContent = st.running ? "扫描中…" : (s.rows.some((r) => r.wifi) ? "重新探测" : "开始探测");
+  $("btnScan").disabled = st.running || s.running || s.busy;
+  $("scanDot").className = "dot " + (st.running ? "dot-accent" : "dot-ok");
+}
+
+const SIZE_OPTS = [["0", "原生"], ["1920", "1920"], ["1600", "1600"], ["1280", "1280"], ["1024", "1024"]];
+
+function seg(id, opts, value, onPick, disabled) {
+  return `<div class="seg" id="${id}">${opts.map(([v, label]) =>
+    `<button data-v="${v}" class="${String(v) === String(value) ? "on" : ""}" ${disabled ? "disabled" : ""}>${label}</button>`).join("")}</div>`;
+}
+
+function bindSeg(id, cb) {
+  const el = $(id);
+  if (!el) return;
+  el.querySelectorAll("button").forEach((b) => {
+    b.onclick = () => cb(b.getAttribute("data-v"));
+  });
+}
+
+function renderParams(s) {
+  const q = s.quality;
+  const dis = s.running || s.busy;
+  $("params").innerHTML = `
+    <div class="param"><span class="param-label">分辨率</span>
+      ${seg("segSize", SIZE_OPTS, q.maxSize, null, dis)}</div>
+    <div class="param"><span class="param-label">码率</span>
+      ${seg("segBitrate", q.bitrates.map((b) => [b, b]), q.bitrate, null, dis)}</div>
+    <div class="param"><span class="param-label">编码</span>
+      ${seg("segCodec", [["h264", "H.264"], ["h265", "H.265"]], q.codec, null, dis)}
+      <span class="param-label param-label-inline">帧率</span>
+      ${seg("segFps", [["0", "不限"], ["60", "60"], ["30", "30"]], q.fps, null, dis)}</div>
+    <div class="param"><span class="param-label">选项</span>
+      <div class="toggles">
+        <label class="toggle"><input type="checkbox" id="cbAudio" ${q.noAudio ? "checked" : ""} ${dis ? "disabled" : ""}><i></i>静音</label>
+        <label class="toggle"><input type="checkbox" id="cbFull" ${q.fullscreen ? "checked" : ""} ${dis ? "disabled" : ""}><i></i>全屏</label>
+        <label class="toggle"><input type="checkbox" id="cbWake" ${q.stayAwake ? "checked" : ""} ${dis ? "disabled" : ""}><i></i>保持唤醒</label>
+        <label class="toggle"><input type="checkbox" id="cbOff" ${q.turnScreenOff ? "checked" : ""} ${dis ? "disabled" : ""}><i></i>启动即熄屏</label>
+      </div></div>`;
+  bindSeg("segSize", (v) => send({ cmd: "setPref", key: "maxSize", value: v }));
+  bindSeg("segBitrate", (v) => send({ cmd: "setPref", key: "bitrate", value: v }));
+  bindSeg("segCodec", (v) => send({ cmd: "setPref", key: "codec", value: v }));
+  bindSeg("segFps", (v) => send({ cmd: "setPref", key: "fps", value: v }));
+  const bindCb = (id, key) => {
+    const el = $(id);
+    if (el) el.onchange = () => send({ cmd: "setPref", key, value: el.checked });
+  };
+  bindCb("cbAudio", "noAudio");
+  bindCb("cbFull", "fullscreen");
+  bindCb("cbWake", "stayAwake");
+  bindCb("cbOff", "turnScreenOff");
+}
+
+function renderLaunch(s) {
+  const btn = $("btnMirror");
+  g_last = s;
+  if (s.running) {
+    btn.textContent = "■ 停止投屏";
+    btn.disabled = false;
+    $("launchHint").textContent = "投屏窗口独立显示，关闭它即结束";
+  } else {
+    btn.textContent = "▶ 启动投屏";
+    const ready = s.status.connected || s.usb.present || s.rows.length > 0;
+    btn.disabled = !ready || s.busy;
+    $("launchHint").textContent = ready ? "将通过 " + (s.status.connected ? s.status.addr : "USB") + " 投屏" : "需要先连接设备";
+  }
+}
+
+function renderChip(s) {
+  const chip = $("mirrorChip");
+  if (s.running) {
+    chip.textContent = s.usbMirror ? "有线投屏中" : "无线投屏中";
+    chip.className = "chip";
+  } else {
+    chip.className = "chip chip-hidden";
+  }
+}
+
+function renderLog(s) {
+  const el = $("log");
+  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+  el.textContent = s.log.join("\n");
+  if (atBottom || logAutoScroll) el.scrollTop = el.scrollHeight;
+  logAutoScroll = true;
+}
+
+// ---------- 主渲染 ----------
+
+function render(s) {
+  last = s;
+  renderStatus(s);
+  renderUSB(s);
+  renderQuality(s);
+  renderAbout(s);
+  renderRows(s);
+  renderScan(s);
+  renderParams(s);
+  renderLaunch(s);
+  renderChip(s);
+  renderHint(s);
+  renderLog(s);
+}
+
+function bind() {
+  $("btnMirror").onclick = () => {
+    if (!g_last) return;
+    send({ cmd: g_last.running ? "stop" : "start" });
+  };
+  $("btnScan").onclick = () => send({ cmd: "scan" });
+  $("btnReset").onclick = () => { send({ cmd: "reset" }); };
+  $("btnClearIP").onclick = () => send({ cmd: "reset" });
+}
+
+bind();
+subscribe(render);
+send({ cmd: "hello" });
