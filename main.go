@@ -43,14 +43,17 @@ func main() {
 		return
 	}
 
+	// 逻辑尺寸 1010x760，按系统 DPI 换算成物理像素再建窗口
+	winW, winH := scaledWindowSize(1010, 760)
+
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     *debug,
 		AutoFocus: true,
 		DataPath:  filepath.Join(os.Getenv("LOCALAPPDATA"), "ScrcpyDesk", "webview"),
 		WindowOptions: webview2.WindowOptions{
 			Title:  "Scrcpy Desk",
-			Width:  1010,
-			Height: 760,
+			Width:  winW,
+			Height: winH,
 			Center: true,
 		},
 	})

@@ -15,6 +15,49 @@ func openFile(path string) { _ = exec.Command("explorer", path).Start() }
 
 func openURL(url string) { _ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start() }
 
+// scaledWindowSize 把"逻辑尺寸"换算成当前系统 DPI 下的物理像素，
+// 并按工作区留出余量。
+//
+// 背景：CreateWindowEx 收的是**物理像素**。系统缩放 300% 时，
+// 直接传 1010x760 会得到 337x253 逻辑尺寸——窗口小得几乎没法用。
+func scaledWindowSize(logicalW, logicalH int) (uint, uint) {
+	user32 := syscall.NewLazyDLL("user32.dll")
+	getDpi := user32.NewProc("GetDpiForSystem")
+	getWorkArea := user32.NewProc("SystemParametersInfoW")
+
+	dpi := uintptr(96)
+	if v, _, _ := getDpi.Call(); v > 0 {
+		dpi = v
+	}
+	scale := float64(dpi) / 96.0
+
+	w := int(float64(logicalW) * scale)
+	h := int(float64(logicalH) * scale)
+
+	// 工作区（不含任务栏），最多占 92%，避免在 300% 缩放下超出屏幕
+	var rect struct {
+		Left, Top, Right, Bottom int32
+	}
+	const spiGetWorkArea = 0x0030
+	if ok, _, _ := getWorkArea.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&rect)), 0); ok != 0 {
+		aw := int(rect.Right - rect.Left)
+		ah := int(rect.Bottom - rect.Top)
+		if aw > 0 && w > aw*92/100 {
+			w = aw * 92 / 100
+		}
+		if ah > 0 && h > ah*92/100 {
+			h = ah * 92 / 100
+		}
+	}
+	if w < 640 {
+		w = 640
+	}
+	if h < 480 {
+		h = 480
+	}
+	return uint(w), uint(h)
+}
+
 // setWindowIcon 给窗口挂图标。
 //
 // 注意尺寸：Windows 的窗口图标分 small（标题栏，16px @96dpi）与 big（任务栏 / Alt-Tab，
