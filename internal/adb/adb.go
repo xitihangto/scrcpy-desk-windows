@@ -199,6 +199,16 @@ func (c Client) KillServer() {
 	c.run(8*time.Second, "start-server")
 }
 
+// KillServerHard 关掉 adb server；若仍残留，只杀我们自己目录下的 adb.exe
+// （用路径过滤，避免波及 Android Studio 等其它工具的 adb）
+func (c Client) KillServerHard() {
+	c.KillServer()
+	ps := `Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*ScrcpyDesk*' } | Stop-Process -Force`
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
+	hideWindow(cmd)
+	_ = cmd.Run()
+}
+
 // PortOpen 探活一个 TCP 端口（仅用于扫描/诊断，投屏期间不要调用）
 func PortOpen(ip string, port int, timeout time.Duration) bool {
 	conn, err := dialTimeout(ip, port, timeout)

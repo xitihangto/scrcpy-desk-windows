@@ -58,7 +58,7 @@ function renderUSB(s) {
   const u = s.usb;
   $("cardUSB").innerHTML = `
     <div class="card-head"><span style="font-size:11px">🔌</span><span>USB 插线探测</span>
-      <span class="spacer"></span><span class="card-badge">${s.record ? "已记录" : ""}</span></div>
+      <span class="spacer"></span>${u.present ? '<span class="card-badge badge-in">已插入</span>' : ''}</div>
     <div class="card-desc" style="margin-top:6px">插上数据线会自动探测并切无线；也可点下面按钮手动重试。</div>
     ${u.present
       ? `<div class="card-note"><strong>${esc(u.label)}</strong> <span style="opacity:.7">${esc(u.serial)}</span></div>`
