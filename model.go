@@ -113,6 +113,7 @@ type Model struct {
 	running   bool
 	usbMir    bool
 	stopReq   bool // 用户主动停止：用来区分「手动停」和「意外中断」
+	paused    bool // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
 	hint      string
 	hintTone  string
 	notice    string
@@ -211,6 +212,12 @@ func (m *Model) logf(format string, args ...any) {
 // ---------- 设备刷新 ----------
 
 func (m *Model) refreshDevices(first bool) {
+	m.mu.Lock()
+	paused := m.paused
+	m.mu.Unlock()
+	if paused {
+		return // 重置后暂停自动轮询，等用户手动扫描/连接
+	}
 	list, err := m.adb.Devices()
 	if err != nil {
 		m.setHint("adb 调用失败："+err.Error(), "bad")
@@ -492,12 +499,15 @@ func (m *Model) Handle(raw string) string {
 		}
 		return `{"ok":true}`
 	case "connect":
+		m.unpause()
 		go m.connectWireless()
 	case "disconnect":
 		go m.disconnectWireless()
 	case "detectUSB":
+		m.unpause()
 		go m.detectUSB()
 	case "scan":
+		m.unpause()
 		go m.scanLAN()
 	case "start":
 		go m.startMirror()
@@ -564,6 +574,9 @@ func (m *Model) deriveHint() (string, string) {
 	if m.busy {
 		return "正在处理…", "warn"
 	}
+	if m.paused {
+		return "已重置，点「开始探测」或重启 App 重新开始", "warn"
+	}
 	if m.notice != "" && time.Since(m.noticeAt) < 6*time.Second {
 		return m.notice, m.hintTone
 	}
@@ -596,16 +609,71 @@ func (m *Model) deriveHint() (string, string) {
 }
 
 func (m *Model) resetAll() {
-	m.st.Reset()
-	m.st.Log("已重置：记录、机型缓存、画质设置全部清空")
+	// ① 断开一切连接：停投屏、断开所有无线 adb 连接
 	m.mu.Lock()
+	r := m.runner
+	var addrs []string
+	for _, d := range m.devices {
+		if d.Online() && !d.IsUSB {
+			addrs = append(addrs, d.Serial)
+		}
+	}
+	if m.record != nil {
+		a := fmt.Sprintf("%s:%d", m.record.IP, m.record.Port)
+		found := false
+		for _, x := range addrs {
+			if x == a {
+				found = true
+				break
+			}
+		}
+		if !found {
+			addrs = append(addrs, a)
+		}
+	}
+	m.paused = true // 先暂停，避免清理过程中轮询又把设备拉回来
+	m.running = false
+	m.usbMir = false
+	m.runner = nil
+	m.stopReq = false
 	m.record = nil
 	m.known = map[string]store.KnownDevice{}
 	m.prefs = store.DefaultSettings()
 	m.active = ""
+	m.devices = nil
+	m.merged = nil
+	m.scan = ScanState{}
+	m.scanFound = -1
+	m.notice = ""
 	m.mu.Unlock()
-	m.setHint("已重置，请重新插线或探测", "warn")
+
+	if r != nil {
+		r.Stop()
+	}
+	for _, a := range addrs {
+		m.adb.Disconnect(a)
+		m.logf("已断开 %s", a)
+	}
+
+	// ② 持久化归零（设置 / 记录 / 机型缓存）
+	m.st.Reset()
+
+	// ③ 停止自动行为，直到用户手动恢复
+	m.logf("🧹 已重置：连接已断开，记录 / 机型缓存 / 画质设置已清空")
+	m.logf("⏸ 自动探测已暂停：点「开始探测」或重启 App 才会重新开始")
 	m.flush()
+}
+
+// unpause 用户手动操作时恢复自动探测
+func (m *Model) unpause() {
+	m.mu.Lock()
+	was := m.paused
+	m.paused = false
+	m.mu.Unlock()
+	if was {
+		m.logf("▶️ 已恢复自动探测")
+	}
+	go m.refreshDevices(false)
 }
 
 func (m *Model) openLog() {

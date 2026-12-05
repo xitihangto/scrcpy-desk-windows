@@ -266,7 +266,10 @@ function bind() {
     if (ok) send({ cmd: "reset" });
   };
   $("btnReset").onclick = async () => {
-    const ok = await confirmBox("重置 App", "IP 记录、机型缓存、画质设置会全部清空，恢复成刚安装的状态。", "重置");
+    const ok = await confirmBox(
+      "重置 App",
+      "会断开所有连接，并清空 IP 记录、机型缓存和画质设置。重置后不会自动探测，点「开始探测」或重启 App 才会重新开始。此操作不可撤销。",
+      "重置");
     if (ok) send({ cmd: "reset" });
   };
   $("modalCancel").onclick = () => closeModal(false);
