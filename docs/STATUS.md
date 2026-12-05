@@ -32,6 +32,12 @@
 
 > 术语：下文 **para** = Parallels Desktop（用户嫌原名拼写反人类，统一简称 para）
 
+## 与 macOS 版的已知差异（**别乱改**）
+
+- **禁用按钮样式**：macOS 版刚改成"深灰字 + 较实灰底"（黑色 45% 字 / 白 52% 底）；
+  Windows 版是 CSS 的 `opacity + saturation` 实现，用户确认"现在就是完美状态"，**保持不动**。
+  改之前先问。
+
 ## 待办
 
 - [ ] Parallels 复测：字体清晰度、USB 直连稳定性
