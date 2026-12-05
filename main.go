@@ -83,6 +83,7 @@ func main() {
 
 	// 窗口关掉后收尾：结束投屏进程 + 关掉 adb server（否则 adb.exe 会一直驻留后台）
 	model.Shutdown()
+	os.Exit(0)
 }
 
 func exeDir() string {

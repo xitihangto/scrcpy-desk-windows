@@ -154,6 +154,12 @@ func (m *Model) Run() {
 	m.logDiagnostics()
 	m.refreshDevices(true)
 	m.flush()
+
+	// 启动后如果一台在线设备都没有，自动扫一次局域网（和 macOS 版行为一致）
+	if !m.hasOnlineDevice() {
+		m.logf("启动时没找到在线设备，自动探测局域网…")
+		go m.scanLAN()
+	}
 	t := time.NewTicker(2 * time.Second)
 	for {
 		select {
@@ -289,6 +295,17 @@ func (m *Model) refreshDevices(first bool) {
 		m.setHint("已就绪 · 可投屏", "ok")
 	}
 	m.autoUSBCheck()
+}
+
+func (m *Model) hasOnlineDevice() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, d := range m.devices {
+		if d.Online() {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Model) knownByIP(ip string) (store.KnownDevice, bool) {
@@ -588,6 +605,11 @@ func (m *Model) snapshot() Snapshot {
 		rec = fmt.Sprintf("上次记录 %s:%d", m.record.IP, m.record.Port)
 	}
 
+	hint, tone := m.hint, m.hintTone
+	if !m.running && !st.Connected && len(m.merged) == 0 && !m.busy {
+		hint, tone = "未检测到设备，插线或点「开始探测」", "warn"
+	}
+
 	scan := m.scan
 	if scan.Phase == "" {
 		if st.Connected {
@@ -652,8 +674,8 @@ func (m *Model) snapshot() Snapshot {
 		Scan:     scan,
 		Running:  m.running,
 		USBWire:  m.usbMir,
-		Hint:     m.hint,
-		HintTone: m.hintTone,
+		Hint:     hint,
+		HintTone: tone,
 		Log:      append([]string{}, m.log...),
 		Busy:     m.busy,
 		Record:   rec,

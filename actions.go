@@ -283,10 +283,11 @@ func (m *Model) Shutdown() {
 	if r != nil {
 		r.Stop()
 	}
+	m.logf("开始退出清理：停投屏、关 adb server")
 	if _, err := os.Stat(m.adb.Bin); err == nil {
 		m.adb.KillServer()
-		m.logf("已退出：投屏进程与 adb server 均已关闭")
 	}
+	m.logf("已退出：投屏进程与 adb server 均已关闭")
 }
 
 func (m *Model) setBusy(v bool) {
