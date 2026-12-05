@@ -392,6 +392,11 @@ func (m *Model) startMirror() {
 	m.hint = "投屏运行中，关闭投屏窗口即可结束"
 	m.hintTone = "accent"
 	m.mu.Unlock()
+	if prefs.NoAudio {
+		m.logf("音频：已静音（--no-audio），不会有声音")
+	} else {
+		m.logf("音频：开启（未加 --no-audio；若仍无声请看下面的 scrcpy 输出）")
+	}
 	m.logf("$ scrcpy %s", strings.Join(args, " "))
 	m.flush()
 
