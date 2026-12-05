@@ -1,0 +1,50 @@
+{
+  "RT_GROUP_ICON": {
+    "APP": {
+      "0000": [
+        "icon16.png",
+        "icon24.png",
+        "icon32.png",
+        "icon48.png",
+        "icon64.png",
+        "icon128.png",
+        "icon256.png"
+      ]
+    }
+  },
+  "RT_MANIFEST": {
+    "#1": {
+      "0409": {
+        "identity": {
+          "name": "ScrcpyDesk",
+          "version": "0.1.0.0"
+        },
+        "description": "Scrcpy Desk",
+        "minimum-os": "win10",
+        "execution-level": "as invoker",
+        "dpi-awareness": "per monitor v2",
+        "long-path-aware": true,
+        "use-common-controls-v6": true
+      }
+    }
+  },
+  "RT_VERSION": {
+    "#1": {
+      "0000": {
+        "fixed": {
+          "file_version": "0.1.0.0",
+          "product_version": "0.1.0.0"
+        },
+        "info": {
+          "0409": {
+            "CompanyName": "xitihangto",
+            "FileDescription": "Scrcpy Desk",
+            "ProductName": "Scrcpy Desk",
+            "LegalCopyright": "Apache-2.0",
+            "OriginalFilename": "ScrcpyDesk.exe"
+          }
+        }
+      }
+    }
+  }
+}
