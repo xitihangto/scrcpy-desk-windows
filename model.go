@@ -235,7 +235,11 @@ func (m *Model) refreshDevices(first bool) {
 			Market: meta.Market, Android: meta.Android,
 		}
 		changed = true
-		m.logf("🏷 已识别 %s（%s） · Android %s", m.displayName(d), meta.Model, meta.Android)
+		if meta.Model != "" || meta.Market != "" {
+			m.logf("🏷 已识别 %s（%s） · Android %s", m.displayName(d), meta.Model, meta.Android)
+		} else {
+			m.logf("🏷 已识别 %s（读不到机型属性）", d.Serial)
+		}
 	}
 	if changed {
 		m.st.SaveKnown(m.known)

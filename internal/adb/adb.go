@@ -109,11 +109,9 @@ var junkNames = map[string]bool{"": true, "unknown": true, "null": true, "0": tr
 
 // FetchMeta 读 getprop；失败时返回空值而不是错误（设备可能刚好掉线）
 func (c Client) FetchMeta(serial string) Meta {
-	keys := []string{"ro.product.brand", "ro.product.model", "ro.build.version.release", "ro.serialno"}
-	keys = append(keys, marketKeys...)
-
-	script := "getprop " + strings.Join(keys, " & getprop ")
-	r := c.run(8*time.Second, "-s", serial, "shell", script)
+	// 注意：`getprop 某个key` 只输出值；只有不带参数才输出 "[key]: [value]"。
+	// 之前按 key 逐个查再按 "[k]: [v]" 解析，结果全是空 —— 这里改成一次读全量。
+	r := c.run(10*time.Second, "-s", serial, "shell", "getprop")
 	m := Meta{SN: serial}
 	if strings.TrimSpace(r.Out) == "" {
 		return m
