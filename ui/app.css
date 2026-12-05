@@ -44,8 +44,8 @@ html, body {
 /* ---------- 左栏 ---------- */
 
 .col-left {
-  width: 274px;
-  flex: 0 0 274px;
+  width: 250px;
+  flex: 0 0 250px;
   display: flex;
   flex-direction: column;
   gap: 12px;
