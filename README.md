@@ -5,6 +5,18 @@
 把 scrcpy 的日常操作（插线读 IP → 切无线 → 调画质 → 投屏）包成图形界面。
 真正的投屏能力全部来自 [scrcpy](https://github.com/Genymobile/scrcpy)（Apache-2.0）。
 
+## 接手开发
+
+新机器从 clone 到跑起来：见 **[docs/SETUP.md](docs/SETUP.md)**（依赖、构建、目录结构、代码地图）。
+
+```powershell
+git clone <本仓库地址> ScrcpyDesk-Windows
+cd ScrcpyDesk-Windows
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1        # 一次性初始化
+powershell -ExecutionPolicy Bypass -File scripts\build-native.ps1 # 编译
+dist\run\ScrcpyDesk.exe
+```
+
 ## 快速开始（在 Windows 上测）
 
 1. 解压 `dist/ScrcpyDesk-Windows-amd64.zip`（或 `-arm64.zip`）到任意目录，**不要只复制 exe**
