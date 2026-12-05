@@ -144,10 +144,13 @@ html, body {
 .left-actions .pill { flex: 1; }
 
 .hint {
-  display: flex; align-items: center; gap: 6px;
+  display: flex; align-items: flex-start; gap: 6px;
   font-size: 10.5px; color: var(--text-2);
-  padding: 2px 2px 0;
+  padding: 2px 2px 6px;
+  line-height: 1.5;
 }
+.hint .dot { margin-top: 4px; flex: 0 0 auto; }
+#hintText { word-break: break-word; }
 .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
 .dot-warn { background: var(--warn); }
 .dot-accent { background: var(--accent); }
