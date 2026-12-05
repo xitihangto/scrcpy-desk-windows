@@ -263,16 +263,30 @@ func (m *Model) refreshDevices(first bool) {
 	m.mu.Lock()
 	m.devices = clean
 	m.merged = m.buildMerged(clean)
-	// 单台在线且没有选择过 → 自动选中
-	if len(m.merged) == 1 {
-		var serial string
-		if m.merged[0].wifi != nil {
-			serial = m.merged[0].wifi.Serial
-		} else if m.merged[0].usb != nil {
-			serial = m.merged[0].usb.Serial
+	// 目标选择：**无线优先，USB 兜底**
+	// 只要有任何一台无线在线，就把 active 指向它；
+	// 只有完全没有无线时，才用 USB 的序列号。
+	var wifiSerial, usbSerial string
+	for _, d := range clean {
+		if !d.Online() {
+			continue
 		}
-		if serial != "" && m.active == "" {
-			m.active = serial
+		if !d.IsUSB && wifiSerial == "" {
+			wifiSerial = d.Serial
+		}
+		if d.IsUSB && usbSerial == "" {
+			usbSerial = d.Serial
+		}
+	}
+	switch {
+	case wifiSerial != "":
+		// 无线在线就用无线；除非用户手动选过某一台无线
+		if m.active == "" || !strings.Contains(m.active, ":") {
+			m.active = wifiSerial
+		}
+	case usbSerial != "":
+		if m.active == "" {
+			m.active = usbSerial
 		}
 	}
 	running := m.running

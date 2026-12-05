@@ -305,7 +305,14 @@ func (m *Model) startMirror() {
 		m.mu.Unlock()
 		return
 	}
+	// Wi-Fi 优先、USB 兜底：能走无线就不走线
 	serial := m.active
+	for _, d := range m.devices {
+		if d.Online() && !d.IsUSB {
+			serial = d.Serial
+			break
+		}
+	}
 	if serial == "" {
 		if m.record != nil {
 			serial = fmt.Sprintf("%s:%d", m.record.IP, m.record.Port)
