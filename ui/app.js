@@ -81,9 +81,12 @@ function renderAbout(s) {
   $("cardAbout").innerHTML = `
     <div class="card-head"><span>ⓘ</span><span>关于</span><span class="spacer"></span>
       <span class="card-version">v${esc(s.version)}</span></div>
-    <div class="about-lines">
-      把 scrcpy 包装成图形界面：插线读 IP、切无线、挑画质、一键投屏。<br>
-      局域网探测，没连也能认出是哪台；品牌型号、画质参数、上次 IP 自动记住。
+    <div class="about-body">
+      <div class="about-lines">把 scrcpy 包装成图形界面：插线读 IP、切无线、挑画质、一键投屏。</div>
+      <div class="about-bullets">
+        <div class="about-bullet"><i>✓</i><span>局域网探测 + mDNS，没连也能认出是哪台</span></div>
+        <div class="about-bullet"><i>✓</i><span>品牌型号、画质参数、上次 IP 自动记住</span></div>
+      </div>
     </div>
     <div class="about-foot">@xitihangto · scrcpy 3.3.3 · Apache-2.0</div>`;
 }

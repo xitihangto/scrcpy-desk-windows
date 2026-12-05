@@ -134,7 +134,23 @@ html, body {
   padding: 3px 7px; border-radius: 6px;
 }
 
-.about-lines { font-size: 10.5px; line-height: 1.6; color: rgba(255,255,255,.92); margin-top: 6px; }
+/* 描述区：在「标题 ↔ 底部信息」之间垂直居中，卡片高度变化时自动跟随 */
+.about-body {
+  flex: 1 1 auto;
+  display: flex; flex-direction: column; justify-content: center;
+  gap: 6px; padding: 4px 0; min-height: 0;
+}
+.about-lines { font-size: 10.5px; line-height: 1.6; color: rgba(255,255,255,.92); }
+.about-bullets { display: flex; flex-direction: column; gap: 2px; }
+.about-bullet {
+  display: flex; gap: 5px;
+  font-size: 10.5px; line-height: 1.55;
+  color: rgba(255,255,255,.88);
+}
+.about-bullet i {
+  flex: 0 0 10px; width: 10px; font-style: normal;
+  color: rgba(255,255,255,.88);   /* 与文字同色 */
+}
 .about-foot { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 10px; color: rgba(255,255,255,.75); }
 
 .pill {
