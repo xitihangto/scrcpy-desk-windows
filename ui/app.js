@@ -246,6 +246,24 @@ function bind() {
   $("btnClearIP").onclick = () => send({ cmd: "reset" });
 }
 
+// 前端错误也写回后端日志，方便在没有 devtools 的情况下定位
+window.onerror = function (msg, src, line, col) {
+  try { send({ cmd: "jsError", value: msg + " @" + line + ":" + col }); } catch (e) {}
+};
+
 bind();
 subscribe(render);
-send({ cmd: "hello" });
+
+// 首屏：主动拉一次（不依赖后端推送）
+async function pullOnce() {
+  try {
+    const raw = await send({ cmd: "snapshot" });
+    if (raw && raw.length > 2) {
+      const snap = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (snap && snap.version) render(snap);
+    }
+  } catch (e) {}
+}
+pullOnce();
+// 兜底轮询：即使推送通道失效，界面也能自己更新
+setInterval(pullOnce, 2000);

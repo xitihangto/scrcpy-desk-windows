@@ -426,6 +426,14 @@ func (m *Model) Handle(raw string) string {
 		return errJSON("命令格式错误")
 	}
 	switch req.Cmd {
+	case "snapshot":
+		// 前端主动拉一次状态：不依赖 Eval 推送，首屏更可靠
+		return m.snapshotJSON()
+	case "jsError":
+		if msg, _ := req.Value.(string); msg != "" {
+			m.logf("⚠️ 前端错误：%s", msg)
+		}
+		return `{"ok":true}`
 	case "connect":
 		go m.connectWireless()
 	case "disconnect":
