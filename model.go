@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -146,13 +147,35 @@ func NewModel(emit func(string)) *Model {
 
 // Run 主循环：每 2 秒刷新一次
 func (m *Model) Run() {
-	m.logf("Scrcpy Desk %s 启动", appVersion)
+	m.logf("Scrcpy Desk %s 启动（%s）", appVersion, runtime.GOARCH)
+	m.logDiagnostics()
 	m.refreshDevices(true)
 	m.flush()
 	t := time.NewTicker(2 * time.Second)
 	for range t.C {
 		m.refreshDevices(false)
 		m.flush()
+	}
+}
+
+// logDiagnostics 把关键路径是否就绪写进日志，方便用户第一时间定位"缺文件"
+func (m *Model) logDiagnostics() {
+	type item struct{ name, path string }
+	items := []item{
+		{"adb", m.adb.Bin},
+		{"scrcpy", m.scrcpyExe},
+		{"scrcpy-server", m.serverPath()},
+		{"icon", m.iconPath()},
+	}
+	for _, it := range items {
+		if _, err := os.Stat(it.path); err != nil {
+			m.logf("⚠️ 缺少 %s：%s", it.name, it.path)
+		}
+	}
+	if _, err := os.Stat(m.adb.Bin); err == nil {
+		m.logf("✅ 环境就绪，数据目录 %s", m.st.LogPath())
+	} else {
+		m.logf("⚠️ 找不到内嵌 adb，尝试使用 PATH 里的 adb")
 	}
 }
 
