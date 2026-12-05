@@ -41,6 +41,7 @@ macOS 版在 `../ScrcpyDesk/`（SwiftUI），已发布到 v0.10.4，所有产品
 | **投屏没有声音** | macOS 版同机同 scrcpy 有声音；Windows 版音频线程在跑、缓冲统计正常，但音量合成器电平不动 | **疑似 SDL 回落到 dummy 驱动**。已支持 `SDL_AUDIODRIVER` 环境变量实验（wasapi / directsound / winmm），未验证完 |
 | USB 直通不稳 | para/UTM 里插线有时能接管有时不能 | 环境问题，非本程序；真机不会有 |
 | 字体清晰度 | UTM 下模糊，para 下清晰 | 环境问题，已解决 |
+| 系统缩放改不了 | Windows 设置里的缩放比例是灰的 | **Windows 未激活** 导致，不是我们的问题；应用必须自己按 DPI 适配（见 §六.9） |
 
 **接手第一步就测音频**：真机上跑一次，如果直接有声，说明就是虚拟机虚拟声卡的锅，代码不用改。
 
@@ -151,7 +152,14 @@ go build -trimpath -ldflags "-s -w -H=windowsgui" -o dist\ScrcpyDesk.exe .
 7. **Windows 图标不需要 80% 安全区**
    macOS 那套 824/1024 留白在 Windows 上会显得小一圈，现在用 100% 铺满的图。
 
-8. **adb 退出清理**
+8. **初始窗口尺寸必须按 DPI 换算**
+   `CreateWindowEx` 收的是**物理像素**。写死 `1010×760` 时：
+   100% 缩放下等于 1010×760（正常），300% 缩放下只等于 337×253（小到没法用）。
+   现在用 `GetDpiForSystem()` 取缩放比换算，并用 `SPI_GETWORKAREA` 限制在 92% 以内、下限 640×480。
+   > 补充：Windows 未激活时，系统设置里的"缩放比例"是灰的、改不了。这不是故障，
+   > 正是**应用必须自己适配 DPI** 的理由——不要指望用户去改系统缩放。
+
+9. **adb 退出清理**
    `kill-server` 之后用 `tasklist` 快查，只有确实残留才拉 PowerShell 按路径杀
    （无脑调 PowerShell 会让关窗口要等 5 秒）。
 
