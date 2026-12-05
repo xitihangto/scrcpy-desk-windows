@@ -64,9 +64,8 @@ func main() {
 		setWindowIcon(hwnd, joinPath(exeDir(), "Resources", "icon.ico"))
 	}
 
-	w.SetHtml(html)
-
-	// 前端 → Go：所有命令都走这一个入口
+	// 绑定必须早于页面加载：晚绑的话页面里的 window.host 是 undefined，
+	// 前端会以为自己在普通浏览器里，从而走错分支（实测就是这个坑）
 	_ = w.Bind("host", func(raw string) string {
 		return model.Handle(raw)
 	})
@@ -78,6 +77,7 @@ func main() {
 		})
 	})
 
+	w.SetHtml(html)
 	go model.Run()
 	w.Run()
 }

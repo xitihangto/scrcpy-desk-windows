@@ -1,6 +1,6 @@
 // Scrcpy Desk（Windows）前端：只负责渲染与发命令，不含业务规则
 
-const isWebview = typeof window.host === "function";
+let isWebview = false;   // 由 boot() 探测后决定（WebView2 的绑定可能晚于页面加载）
 
 async function send(cmd) {
   const payload = JSON.stringify(cmd);
@@ -252,7 +252,6 @@ window.onerror = function (msg, src, line, col) {
 };
 
 bind();
-subscribe(render);
 
 // 首屏：主动拉一次（不依赖后端推送）
 async function pullOnce() {
@@ -264,6 +263,27 @@ async function pullOnce() {
     }
   } catch (e) {}
 }
-pullOnce();
-// 兜底轮询：即使推送通道失效，界面也能自己更新
-setInterval(pullOnce, 2000);
+
+// 等宿主绑定出现（WebView2 里 window.host 可能晚几百毫秒才注入）
+let tries = 0;
+function boot() {
+  tries++;
+  if (typeof window.host !== "function") {
+    if (tries < 40) {
+      setTimeout(boot, 200);
+    } else {
+      // 8 秒还没拿到宿主绑定：把原因直接写在界面上，别让用户面对一片空白
+      const t = document.getElementById("hintText");
+      if (t) t.textContent = "前端未连上后端（host 未就绪），请把日志发给开发者";
+      const d = document.getElementById("hintDot");
+      if (d) d.className = "dot dot-bad";
+    }
+    return;
+  }
+  isWebview = true;
+  subscribe(render);
+  pullOnce();
+  setInterval(pullOnce, 2000);   // 兜底轮询：推送坏了也能更新
+  return;
+}
+boot();
