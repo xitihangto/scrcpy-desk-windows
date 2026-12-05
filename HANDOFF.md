@@ -189,13 +189,19 @@ macOS 版不受此限，它没有中间层，出问题就是真问题。
 
 ---
 
-## 八、本地 git 状态
+## 八、git 与仓库
 
 ```
-分支 main，约 25 个提交，未设远端（用户要求验证通过前不推 GitHub）
+私有仓库：https://github.com/xitihangto/scrcpy-desk-windows
+分支：main
 ```
 
-`dist/` 与 `vendor-bin/` 已 gitignore；交付物是 `dist/*.zip`。
+- **私有**，用于多台机器之间同步代码（避免 U 盘来回拷）
+- `dist/` 与 `vendor-bin/` 已 gitignore：产物和 scrcpy 二进制不进仓库，
+  新机器用 `scripts/fetch-scrcpy.sh` 或 `scripts/setup.ps1` 重新拉
+- 接手步骤见 [docs/SETUP.md](docs/SETUP.md)
+- **公开发布前请先与用户确认**：用户要求"初始公开版本必须是验证过可用的状态"，
+  现在这个仓库是私有的工作区，不代表可以直接开源
 
 ---
 
