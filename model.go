@@ -128,8 +128,7 @@ type Model struct {
 }
 
 // NewModel 创建并加载持久化状态
-func NewModel(emit func(string)) *Model {
-	st := store.Open()
+func NewModel(st *store.Store, emit func(string)) *Model {
 	m := &Model{
 		st:       st,
 		prefs:    st.LoadSettings(),
@@ -192,7 +191,9 @@ func (m *Model) logDiagnostics() {
 		}
 	}
 	if _, err := os.Stat(m.adb.Bin); err == nil {
-		m.logf("✅ 环境就绪，数据目录 %s", m.st.LogPath())
+		m.logf("✅ 环境就绪")
+		m.logf("   数据目录：%s", store.Dir())
+		m.logf("   日志文件：%s", m.st.LogPath())
 	} else {
 		m.logf("⚠️ 找不到内嵌 adb，尝试使用 PATH 里的 adb")
 	}

@@ -72,6 +72,7 @@ type Store struct {
 	mu      sync.Mutex
 	dir     string
 	logFile *os.File
+	logPath string // 非空时覆盖默认的 last.log 位置（测试版放桌面）
 }
 
 // Open 打开数据目录
@@ -80,6 +81,43 @@ func Open() *Store {
 }
 
 func (s *Store) path(name string) string { return filepath.Join(s.dir, name) }
+
+// UseDesktopLog 把日志文件改到桌面，方便测试时直接拖取
+func (s *Store) UseDesktopLog(name string) {
+	if dir := DesktopDir(); dir != "" {
+		s.mu.Lock()
+		s.logPath = filepath.Join(dir, name)
+		s.mu.Unlock()
+	}
+}
+
+// logTarget 返回当前日志文件路径
+func (s *Store) logTarget() string {
+	if s.logPath != "" {
+		return s.logPath
+	}
+	return s.path("last.log")
+}
+
+// DesktopDir 返回桌面目录；OneDrive 重定向的也能认
+func DesktopDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	candidates := []string{
+		filepath.Join(home, "Desktop"),
+		filepath.Join(home, "OneDrive", "Desktop"),
+		filepath.Join(home, "OneDrive", "桌面"),
+		filepath.Join(home, "桌面"),
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && st.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
 
 // LoadSettings 读设置，缺失时返回默认值，并做一次取值收敛
 func (s *Store) LoadSettings() Settings {
@@ -161,7 +199,7 @@ func (s *Store) Reset() {
 func (s *Store) Log(line string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := s.path("last.log")
+	p := s.logTarget()
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return
@@ -172,7 +210,12 @@ func (s *Store) Log(line string) {
 }
 
 // LogPath 给"打开日志"用
-func (s *Store) LogPath() string { return s.path("last.log") }
+func (s *Store) LogPath() string {
+	if s.logPath != "" {
+		return s.logPath
+	}
+	return s.path("last.log")
+}
 
 func trimLog(p string) {
 	info, err := os.Stat(p)

@@ -17,10 +17,17 @@ import (
 
 	webview2 "github.com/jchv/go-webview2"
 	"scrcpydesk/internal/netprobe"
+	"scrcpydesk/internal/store"
 )
 
 //go:embed ui
 var uiFS embed.FS
+
+// buildChannel 由构建脚本注入：
+//
+//	dev（默认）→ 日志放桌面，方便测试时直接拖取
+//	release      → 日志放 %APPDATA%\ScrcpyDesk\
+var buildChannel = "dev"
 
 func main() {
 	debug := flag.Bool("debug", false, "打开 WebView2 调试（右键菜单 / devtools）")
@@ -35,7 +42,12 @@ func main() {
 		log.Fatal(err)
 	}
 
-	model := NewModel(nil)
+	st := store.Open()
+	if buildChannel != "release" {
+		// 测试版：日志直接落到桌面，方便拖取
+		st.UseDesktopLog("ScrcpyDesk-测试日志.log")
+	}
+	model := NewModel(st, nil)
 	if *serve {
 		runServe(model, html)
 		return
