@@ -364,6 +364,9 @@ func (m *Model) startMirror() {
 	if prefs.Codec != "h264" {
 		args = append(args, "--video-codec", prefs.Codec)
 	}
+	if drv := os.Getenv("SDL_AUDIODRIVER"); drv != "" {
+		m.logf("SDL 音频驱动被指定为：%s", drv)
+	}
 	if prefs.NoAudio {
 		args = append(args, "--no-audio")
 	}
