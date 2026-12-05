@@ -379,6 +379,12 @@ func (m *Model) startMirror() {
 	if scrcpyVerbose {
 		args = append(args, "-V", "verbose")
 	}
+	// 允许通过环境变量追加 scrcpy 参数，方便在不解包重编的情况下做实验
+	// 例：set SCRCPY_EXTRA_ARGS=--audio-source=mic
+	if extra := strings.TrimSpace(os.Getenv("SCRCPY_EXTRA_ARGS")); extra != "" {
+		m.logf("附加参数（SCRCPY_EXTRA_ARGS）：%s", extra)
+		args = append(args, strings.Fields(extra)...)
+	}
 
 	isUSB := !strings.Contains(serial, ":")
 	env := append(os.Environ(),
