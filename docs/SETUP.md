@@ -39,12 +39,21 @@ dist\ScrcpyDesk.exe
 
 | 文件 | 内容 |
 |---|---|
-| `last.log` | 运行日志（带时间戳，超过 512KB 自动裁剪） |
 | `settings.json` | 画质参数 |
 | `device.json` | 上次连接的设备 |
 | `known.json` | 机型缓存 |
 
-**出问题先看 `last.log`**，第一行会写启动架构，接着是环境自检。
+**日志位置按构建渠道区分**（`-X main.buildChannel`）：
+
+| 渠道 | 日志路径 |
+|---|---|
+| `dev`（默认，`scripts/build.sh` 打的就是这个） | **桌面** `ScrcpyDesk-测试日志.log` |
+| `release` | `%APPDATA%\ScrcpyDesk\last.log` |
+
+测试版放桌面是为了方便直接拖取，不用去翻 AppData。
+日志带时间戳，超过 512KB 自动裁到末尾 128KB；启动时会把两个路径都写进日志。
+
+**出问题先看日志**，开头是环境自检（adb / scrcpy / 图标路径是否齐全）。
 
 ---
 

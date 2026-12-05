@@ -223,6 +223,9 @@ macOS 版不受此限，它没有中间层，出问题就是真问题。
 ```
 
 - **私有**，用于多台机器之间同步代码（避免 U 盘来回拷）
+- **日志位置分渠道**：`dev` 构建（`scripts/build.sh` 默认）把日志写到**桌面**
+  `ScrcpyDesk-测试日志.log`，方便测试拖取；`release` 构建用 `%APPDATA%\ScrcpyDesk\last.log`。
+  渠道由 `-X main.buildChannel=dev|release` 注入，默认 dev。
 - `dist/` 与 `vendor-bin/` 已 gitignore：产物和 scrcpy 二进制不进仓库，
   新机器用 `scripts/fetch-scrcpy.sh` 或 `scripts/setup.ps1` 重新拉
 - 接手步骤见 [docs/SETUP.md](docs/SETUP.md)
