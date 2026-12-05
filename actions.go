@@ -103,9 +103,30 @@ func (m *Model) detectUSB() {
 	}
 	m.mu.Unlock()
 	if serial == "" {
-		m.setHint("没有检测到 USB 设备，请先插上数据线", "warn")
-		m.flush()
-		return
+		// 资源管理器能看到手机、adb 却看不到 —— 常见于 adb server 起得太早或驱动没装好。
+		// 先重启一次 server 再试；仍失败就把系统侧的设备状态写进日志，方便定位。
+		m.logf("adb 里没有 USB 设备，重启 adb server 后重试…")
+		m.adb.KillServer()
+		time.Sleep(1200 * time.Millisecond)
+		m.refreshDevices(false)
+		m.mu.Lock()
+		for _, d := range m.devices {
+			if d.IsUSB && d.Online() {
+				serial = d.Serial
+				break
+			}
+		}
+		m.mu.Unlock()
+		if serial == "" {
+			if pnp := adb.PnPStatus(); pnp != "" {
+				m.logf("系统侧设备状态：\n%s", pnp)
+			} else {
+				m.logf("系统侧没找到 Android/HUAWEI 相关设备（可能被其它驱动占用）")
+			}
+			m.setHint("adb 看不到手机：检查手机上「USB 调试」是否开启并已授权", "warn")
+			m.flush()
+			return
+		}
 	}
 	m.detectUSBFor(serial)
 }

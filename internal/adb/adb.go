@@ -199,6 +199,21 @@ func (c Client) KillServer() {
 	c.run(8*time.Second, "start-server")
 }
 
+// PnPStatus 用 PowerShell 列出系统里与安卓相关的设备状态，用于诊断
+// "资源管理器能看到手机，但 adb 看不到" 这类问题（多半是驱动）。
+func PnPStatus() string {
+	ps := `Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | ` +
+		`Where-Object { $_.FriendlyName -match 'Android|ADB|HUAWEI|HDB|Composite' } | ` +
+		`Select-Object Status,Class,FriendlyName | Format-Table -AutoSize | Out-String -Width 200`
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
+	hideWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 // KillServerHard 关掉 adb server。
 //
 // 顺序上"能快就快"：kill-server 通常几百毫秒就干净了，

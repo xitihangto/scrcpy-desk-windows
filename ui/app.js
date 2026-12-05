@@ -236,14 +236,39 @@ function render(s) {
   renderLog(s);
 }
 
+// 轻量确认框（WebView2 里 window.confirm 行为不可靠）
+let modalResolve = null;
+function confirmBox(title, body, okText) {
+  return new Promise((resolve) => {
+    modalResolve = resolve;
+    $("modalTitle").textContent = title;
+    $("modalBody").textContent = body;
+    $("modalOk").textContent = okText || "确认";
+    $("modal").classList.remove("modal-hidden");
+  });
+}
+function closeModal(ok) {
+  $("modal").classList.add("modal-hidden");
+  if (modalResolve) { modalResolve(ok); modalResolve = null; }
+}
+
 function bind() {
   $("btnMirror").onclick = () => {
     if (!g_last) return;
     send({ cmd: g_last.running ? "stop" : "start" });
   };
   $("btnScan").onclick = () => send({ cmd: "scan" });
-  $("btnReset").onclick = () => { send({ cmd: "reset" }); };
-  $("btnClearIP").onclick = () => send({ cmd: "reset" });
+  $("btnClearIP").onclick = async () => {
+    const ok = await confirmBox("清除 IP 记录", "会忘掉上次连接的设备地址，下次需要重新插线或探测。", "清除");
+    if (ok) send({ cmd: "reset" });
+  };
+  $("btnReset").onclick = async () => {
+    const ok = await confirmBox("重置 App", "IP 记录、机型缓存、画质设置会全部清空，恢复成刚安装的状态。", "重置");
+    if (ok) send({ cmd: "reset" });
+  };
+  $("modalCancel").onclick = () => closeModal(false);
+  $("modalOk").onclick = () => closeModal(true);
+  $("modal").onclick = (e) => { if (e.target === $("modal")) closeModal(false); };
 }
 
 // 前端错误也写回后端日志，方便在没有 devtools 的情况下定位
