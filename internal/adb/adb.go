@@ -199,14 +199,32 @@ func (c Client) KillServer() {
 	c.run(8*time.Second, "start-server")
 }
 
-// KillServerHard 关掉 adb server；若仍残留，只杀我们自己目录下的 adb.exe
-// （用路径过滤，避免波及 Android Studio 等其它工具的 adb）
+// KillServerHard 关掉 adb server。
+//
+// 顺序上"能快就快"：kill-server 通常几百毫秒就干净了，
+// 只有确认还有残留时才拉起 PowerShell（它启动就要 1~2 秒，
+// 之前每次退出都无脑调用，导致关窗口后要等 5 秒 adb 才消失）。
 func (c Client) KillServerHard() {
 	c.KillServer()
+	if !adbStillRunning() {
+		return
+	}
+	// 只杀我们自己目录下的 adb.exe，避免波及 Android Studio 等其它工具
 	ps := `Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*ScrcpyDesk*' } | Stop-Process -Force`
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
 	hideWindow(cmd)
 	_ = cmd.Run()
+}
+
+// adbStillRunning 用 tasklist 快速判断（比 PowerShell 快一个数量级）
+func adbStillRunning() bool {
+	cmd := exec.Command("tasklist", "/FI", "IMAGENAME eq adb.exe", "/NH")
+	hideWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(out)), "adb.exe")
 }
 
 // PortOpen 探活一个 TCP 端口（仅用于扫描/诊断，投屏期间不要调用）
