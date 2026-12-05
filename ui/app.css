@@ -44,14 +44,16 @@ html, body {
 /* ---------- 左栏 ---------- */
 
 .col-left {
-  width: 322px;
-  flex: 0 0 322px;
+  width: 274px;
+  flex: 0 0 274px;
   display: flex;
   flex-direction: column;
   gap: 12px;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;     /* hover 放大不应产生横向滚动条 */
   scrollbar-width: thin;
+  padding: 0 3px 0 0;     /* 给右侧按钮的 hover 缩放留余量 */
 }
 
 /* 关于卡片自适应撑满剩余高度（与 macOS 版一致），底部信息贴卡片底 */
@@ -85,7 +87,7 @@ html, body {
 
 .card {
   border-radius: var(--radius-card);
-  padding: 11px 12px 12px;
+  padding: 10px 11px 11px;
   color: #fff;
   position: relative;
   box-shadow: 0 1px 3px rgba(0,0,0,.10);
@@ -153,8 +155,8 @@ html, body {
 .pill-wide { width: 100%; padding: 6px 9px; }
 .pill-danger { color: var(--bad); }
 
-.left-actions { display: flex; gap: 8px; }
-.left-actions .pill { flex: 1; }
+.left-actions { display: flex; gap: 10px; padding: 1px 4px; }
+.left-actions .pill { flex: 1 1 0; min-width: 0; }
 
 .hint {
   display: flex; align-items: flex-start; gap: 6px;
