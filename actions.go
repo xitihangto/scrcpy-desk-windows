@@ -376,6 +376,9 @@ func (m *Model) startMirror() {
 	if prefs.TurnScreenOff {
 		args = append(args, "-S")
 	}
+	if scrcpyVerbose {
+		args = append(args, "-V", "verbose")
+	}
 
 	isUSB := !strings.Contains(serial, ":")
 	env := append(os.Environ(),

@@ -18,6 +18,9 @@ import (
 
 const appVersion = "0.1.0"
 
+// scrcpyVerbose 由 --scrcpy-debug 打开，排查音频/渲染问题时用
+var scrcpyVerbose bool
+
 // ---------- 发给前端的状态 ----------
 
 type QualityState struct {
