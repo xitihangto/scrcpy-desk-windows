@@ -277,18 +277,12 @@ func (m *Model) scanLAN() {
 	m.mu.Lock()
 	m.scan.Running = false
 	if len(found) == 0 {
-		m.scan = ScanState{Phase: "没发现设备"}
-		m.hint = "局域网里没扫到设备。确认手机已解锁、连着同一个 Wi-Fi，或改用插线"
-		m.hintTone = "warn"
+		m.scanFound = 0
 	} else if len(found) == 1 {
-		m.scan = ScanState{Phase: "已连上 " + found[0]}
+		m.scanFound = 1
 		m.active = found[0]
-		m.hint = "已连上 " + found[0]
-		m.hintTone = "ok"
 	} else {
-		m.scan = ScanState{Phase: fmt.Sprintf("发现 %d 台，请在列表里选用", len(found))}
-		m.hint = fmt.Sprintf("发现 %d 台设备，请点「选用」", len(found))
-		m.hintTone = "ok"
+		m.scanFound = len(found)
 	}
 	m.mu.Unlock()
 	m.refreshDevices(false)
@@ -364,9 +358,6 @@ func (m *Model) startMirror() {
 	if prefs.Codec != "h264" {
 		args = append(args, "--video-codec", prefs.Codec)
 	}
-	if drv := os.Getenv("SDL_AUDIODRIVER"); drv != "" {
-		m.logf("SDL 音频驱动被指定为：%s", drv)
-	}
 	if prefs.NoAudio {
 		args = append(args, "--no-audio")
 	}
@@ -378,15 +369,6 @@ func (m *Model) startMirror() {
 	}
 	if prefs.TurnScreenOff {
 		args = append(args, "-S")
-	}
-	if scrcpyVerbose {
-		args = append(args, "-V", "verbose")
-	}
-	// 允许通过环境变量追加 scrcpy 参数，方便在不解包重编的情况下做实验
-	// 例：set SCRCPY_EXTRA_ARGS=--audio-source=mic
-	if extra := strings.TrimSpace(os.Getenv("SCRCPY_EXTRA_ARGS")); extra != "" {
-		m.logf("附加参数（SCRCPY_EXTRA_ARGS）：%s", extra)
-		args = append(args, strings.Fields(extra)...)
 	}
 
 	isUSB := !strings.Contains(serial, ":")
@@ -404,11 +386,6 @@ func (m *Model) startMirror() {
 	m.hint = "投屏运行中，关闭投屏窗口即可结束"
 	m.hintTone = "accent"
 	m.mu.Unlock()
-	if prefs.NoAudio {
-		m.logf("音频：已静音（--no-audio），不会有声音")
-	} else {
-		m.logf("音频：开启（未加 --no-audio；若仍无声请看下面的 scrcpy 输出）")
-	}
 	m.logf("$ scrcpy %s", strings.Join(args, " "))
 	m.flush()
 
@@ -454,16 +431,11 @@ func (m *Model) onMirrorExit(code int) {
 	m.mu.Unlock()
 	if manual {
 		m.logf("已停止投屏")
-		m.hint = "已就绪 · 可投屏"
-		m.hintTone = "ok"
 	} else if code == 0 {
 		m.logf("投屏结束（exit 0）")
-		m.hint = "已就绪 · 可投屏"
-		m.hintTone = "ok"
 	} else {
 		m.logf("⚠️ 投屏意外中断（exit %d）：设备或链路掉线", code)
-		m.hint = "投屏中断（设备或链路掉线）"
-		m.hintTone = "warn"
+		m.setHint("投屏中断（设备或链路掉线）", "warn")
 	}
 	m.flush()
 	go m.refreshDevices(false)

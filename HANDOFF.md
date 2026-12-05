@@ -38,7 +38,7 @@ macOS 版在 `../ScrcpyDesk/`（SwiftUI），已发布到 v0.10.4，所有产品
 
 | 问题 | 现象 | 判断 |
 |---|---|---|
-| **投屏没有声音** | macOS 版同机同 scrcpy 有声音；Windows 版音频线程在跑、缓冲统计正常，但音量合成器电平不动 | **疑似 SDL 回落到 dummy 驱动**。已支持 `SDL_AUDIODRIVER` 环境变量实验（wasapi / directsound / winmm），未验证完 |
+| **投屏没有声音** | macOS 版同机同 scrcpy 有声音；Windows 版音频线程在跑、缓冲统计正常，但音量合成器电平不动 | **疑似 SDL 回落到 dummy 驱动**。代码里的调试开关已移除，交接后如需排查请自行加 `-V verbose` |
 | USB 直通不稳 | para/UTM 里插线有时能接管有时不能 | 环境问题，非本程序；真机不会有 |
 | 字体清晰度 | UTM 下模糊，para 下清晰 | 环境问题，已解决 |
 | 系统缩放改不了 | Windows 设置里的缩放比例是灰的 | **Windows 未激活** 导致，不是我们的问题；应用必须自己按 DPI 适配（见 §六.9） |
@@ -181,7 +181,8 @@ macOS 版不受此限，它没有中间层，出问题就是真问题。
 ## 七、接手后建议的下一步
 
 1. **在真机上跑一次 `dist/ScrcpyDesk-Windows-amd64.zip`**，先确认音频与 USB 是否自然正常
-2. 若音频仍无声：试 `SDL_AUDIODRIVER=wasapi / directsound / winmm`，再决定是否写死
+2. 若音频仍无声：在临时构建里给 scrcpy 加 `-V verbose` 看 `[Audio]` 日志；
+   也可设环境变量 `SDL_AUDIODRIVER` 试 `wasapi / directsound / winmm`（程序会把宿主环境整体传给 scrcpy）
 3. 补齐功能：多设备场景、扫描在「已连接」状态下的行为、托盘/最小化（未做）
 4. 排版与仓库：本地 git 尚无远端，**按用户要求先不建 GitHub 仓库**，等确认可用后再建
 5. 版本号仍是 `0.1.0`，界面里的「关于」卡片也是这个值

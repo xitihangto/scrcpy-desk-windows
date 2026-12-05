@@ -18,9 +18,6 @@ import (
 
 const appVersion = "0.1.0"
 
-// scrcpyVerbose 由 --scrcpy-debug 打开，排查音频/渲染问题时用
-var scrcpyVerbose bool
-
 // ---------- 发给前端的状态 ----------
 
 type QualityState struct {
@@ -108,17 +105,20 @@ type Model struct {
 	record *store.DeviceRecord
 	known  map[string]store.KnownDevice
 
-	devices  []adb.Device
-	merged   []merged
-	log      []string
-	scan     ScanState
-	busy     bool
-	running  bool
-	usbMir   bool
-	stopReq  bool // 用户主动停止：用来区分「手动停」和「意外中断」
-	hint     string
-	hintTone string
-	active   string // 当前选中的 serial
+	devices   []adb.Device
+	merged    []merged
+	log       []string
+	scan      ScanState
+	busy      bool
+	running   bool
+	usbMir    bool
+	stopReq   bool // 用户主动停止：用来区分「手动停」和「意外中断」
+	hint      string
+	hintTone  string
+	notice    string
+	noticeAt  time.Time
+	scanFound int    // -1 = 还没扫过
+	active    string // 当前选中的 serial
 
 	emit     func(string)
 	emitMu   sync.Mutex
@@ -363,6 +363,16 @@ func (m *Model) displayName(d adb.Device) string {
 			return name
 		}
 	}
+	if ip := strings.SplitN(d.Serial, ":", 2)[0]; strings.Contains(d.Serial, ":") {
+		if kd, ok := m.knownByIP(ip); ok {
+			if kd.Market != "" {
+				return kd.Market
+			}
+			if name := strings.TrimSpace(kd.Brand + " " + kd.Model); name != "" {
+				return name
+			}
+		}
+	}
 	if d.Model != "" {
 		return strings.ReplaceAll(d.Model, "_", "-")
 	}
@@ -541,9 +551,48 @@ func (m *Model) setPref(key string, v any) {
 
 func (m *Model) setHint(text, tone string) {
 	m.mu.Lock()
-	m.hint = text
-	m.hintTone = tone
+	m.notice = text
+	m.noticeAt = time.Now()
 	m.mu.Unlock()
+}
+
+// deriveHint 按优先级推导底部文案（与 macOS 版的 updateHint 保持一致）
+func (m *Model) deriveHint() (string, string) {
+	if m.running {
+		return "投屏运行中，关闭投屏窗口即可结束", "accent"
+	}
+	if m.busy {
+		return "正在处理…", "warn"
+	}
+	if m.notice != "" && time.Since(m.noticeAt) < 6*time.Second {
+		return m.notice, m.hintTone
+	}
+	connected, usbPresent, wifiCount, total := false, false, 0, len(m.merged)
+	for _, d := range m.devices {
+		if !d.Online() {
+			continue
+		}
+		if d.IsUSB {
+			usbPresent = true
+		} else {
+			connected = true
+			wifiCount++
+		}
+	}
+	switch {
+	case connected && usbPresent:
+		return "无线已连通，可以拔线了", "ok"
+	case usbPresent && !connected:
+		return "检测到 USB 设备，正在准备切无线", "warn"
+	case wifiCount > 1:
+		return fmt.Sprintf("%d 台在线，请选一台", wifiCount), "ok"
+	case connected:
+		return "已就绪 · 可投屏", "ok"
+	case total > 0:
+		return "设备离线，点「连接」重连", "warn"
+	default:
+		return "未检测到设备，插线或点「开始探测」", "warn"
+	}
 }
 
 func (m *Model) resetAll() {
@@ -623,18 +672,19 @@ func (m *Model) snapshot() Snapshot {
 		rec = fmt.Sprintf("上次记录 %s:%d", m.record.IP, m.record.Port)
 	}
 
-	hint, tone := m.hint, m.hintTone
-	if !m.running && !st.Connected && len(m.merged) == 0 && !m.busy {
-		hint, tone = "未检测到设备，插线或点「开始探测」", "warn"
-	}
+	hint, tone := m.deriveHint()
 
+	// 探测区文案同样由状态推导，避免和设备列表打架
 	scan := m.scan
-	if scan.Phase == "" {
-		if st.Connected {
-			scan.Phase = "已连上 " + st.Addr
-		} else {
-			scan.Phase = "暂无设备"
-		}
+	switch {
+	case scan.Running:
+		scan.Phase = fmt.Sprintf("扫描中 %d%%", int(scan.Progress*100))
+	case st.Connected:
+		scan.Phase = "已连上 " + st.Addr
+	case m.scanFound == 0:
+		scan.Phase = "没发现设备"
+	default:
+		scan.Phase = "暂无设备"
 	}
 
 	rows := make([]RowState, 0, len(m.merged))

@@ -26,11 +26,9 @@ func main() {
 	debug := flag.Bool("debug", false, "打开 WebView2 调试（右键菜单 / devtools）")
 	serve := flag.Bool("serve", false, "不建窗口，改用本地 HTTP + 默认浏览器（WebView2 缺失时的兜底）")
 	allowVirtual := flag.Bool("allow-virtual-nic", false, "仅调试：放行虚拟网卡（虚拟机内测试用，正式使用不要带）")
-	scrcpyDebug := flag.Bool("scrcpy-debug", false, "让 scrcpy 输出 verbose 日志（排查音频/渲染问题用）")
 	flag.Parse()
 
 	netprobe.AllowVirtual = *allowVirtual
-	scrcpyVerbose = *scrcpyDebug
 
 	html, err := readUI()
 	if err != nil {
