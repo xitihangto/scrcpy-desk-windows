@@ -30,6 +30,8 @@
 
 **Windows 未激活**：不影响字体渲染，已排除。
 
+> 术语：下文 **para** = Parallels Desktop（用户嫌原名拼写反人类，统一简称 para）
+
 ## 待办
 
 - [ ] Parallels 复测：字体清晰度、USB 直连稳定性
