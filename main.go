@@ -4,7 +4,6 @@ package main
 
 import (
 	"embed"
-	"encoding/base64"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -13,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	webview2 "github.com/jchv/go-webview2"
@@ -108,12 +108,12 @@ func readUI() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// 脚本必须用 data: URI 引入：模板字符串里含有 </div> 这类序列，
-	// 直接内联会被浏览器当成 </script> 截断
-	jsB64 := base64.StdEncoding.EncodeToString(js)
+	// JS 里有 </div> 这类字符串，直接内联会被 HTML 解析器当成 </script> 截断，
+	// 所以把 </ 统一转义成 <\/ —— 在 JS 字符串里等价，解析器却不会被骗
+	jsSafe := strings.ReplaceAll(string(js), "</", "<\\/")
 	page := string(body)
 	page = replaceOnce(page, "<!--CSS-->", string(css))
-	page = replaceOnce(page, "<!--JS-->", "data:text/javascript;base64,"+jsB64)
+	page = replaceOnce(page, "<!--JS-->", jsSafe)
 	return page, nil
 }
 
