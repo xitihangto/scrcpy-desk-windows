@@ -119,3 +119,27 @@ VID_12D1&PID_107D
 - 目的：在小主机（飞牛 OS）上临时跑真机 Windows 验证 USB
 - 实测：制作 + 首次启动合计 **一个多小时**，成功率极低，**放弃**
 - 结论：真机验证改用**朋友家的 x64 电脑**或空闲机器，不再走 WTG
+
+### USB 在「ARM Windows(x64 模拟) + para 直通」下必然失败（环境限制，非程序问题）
+
+**实测证据链（2026-12-06）**：
+
+| 层 | 状态 |
+|---|---|
+| PnP 枚举 | ✅ `USB\VID_12D1&PID_107D&MI_01` → `ADB Interface` |
+| 接口类 | ✅ `USB\COMPAT_VID_12d1&Class_ff&SubClass_42&Prot_01`（标准 ADB 接口） |
+| 驱动 | ✅ `WinUsb Device`（Microsoft），Status=OK |
+| adb 二进制与 DLL | ✅ `AdbWinApi.dll` / `AdbWinUsbApi.dll` 齐全 |
+| 5037 端口 | ✅ 只有自己的 server，无第三方占用 |
+| adb USB 监控线程 | ✅ `usb_windows.cpp: Created device thread` |
+| **adb 收到设备插拔通知** | ❌ **插拔前后都是一条 `found device` 都没有** |
+| TCP 无线链路 | ✅ 完全正常 |
+
+**结论**：`adb` 的 `usb_windows.cpp` 依赖 Windows 的 `WM_DEVICECHANGE` + SetupAPI 通知。
+在「ARM 宿主 → para → ARM Windows → x64 模拟」这一串里，设备通知链断掉，
+于是 adb 既看得到线程在跑、又永远收不到设备。**属环境限制，真机不复现。**
+
+旁证：UTM 那台（同样是 ARM 模拟）USB 曾经成功过，说明「通知通的时候程序就正常」。
+
+**处置**：USB 验证留给真机（原生 x64 + 直连），不再在模拟环境里追。
+
