@@ -80,3 +80,42 @@
 ## 未推送到 GitHub
 
 按约定：本地 git 仓库（`ScrcpyDesk-Windows/`）先不推，等用户排版、确认可用后再建远端。
+
+## 实机踩坑笔记（2026-12-06）
+
+### 华为 HDB / HiSuite 模式会抢走 USB（Windows 上几乎必然）
+
+| 平台 | HDB 开着时的表现 |
+|---|---|
+| **macOS** | **永远不被抢**，ADB 接口照常出现 |
+| **Windows** | **基本一定被抢**（小概率不抢）：USB 被枚举成 HiSuite 复合设备，只有 WPD + 大容量存储，**没有 ADB 接口** |
+
+被抢时的 PnP 特征：
+
+```
+VID_12D1&PID_107D
+  MI_00 → Class = WPD              （照片/媒体）
+  MI_01 → Class = USB 大容量存储    （存储）
+  ✗ 没有 ADB Interface
+```
+
+关闭之后立刻正常：
+
+```
+VID_12D1&PID_107D
+  MI_01 → Class = USBDevice  FriendlyName = ADB Interface   ✅
+```
+
+**处理办法（手机端）**：
+
+1. 开发者选项 → 关闭「允许 HiSuite 通过 HDB 连接设备」
+2. USB 连接方式选「传输文件 / 传照片」
+3. 确认「USB 调试」开启，拔插后允许授权
+
+> 这也是为什么同样的手机在 Mac 上插上就能用、在 Windows 上却怎么都认不到。
+
+### 已放弃：U 盘版 Windows To Go
+
+- 目的：在小主机（飞牛 OS）上临时跑真机 Windows 验证 USB
+- 实测：制作 + 首次启动合计 **一个多小时**，成功率极低，**放弃**
+- 结论：真机验证改用**朋友家的 x64 电脑**或空闲机器，不再走 WTG
