@@ -30,7 +30,7 @@ pack() {
   local out="$DIST/ScrcpyDesk-Windows-$arch"
   echo "== 编译 windows/$goarch"
   ( cd "$ROOT" && GOOS=windows GOARCH="$goarch" go build -trimpath \
-      -ldflags "-s -w -X main.buildVersion=$VER" -o "$out/ScrcpyDesk.exe" . )
+      -ldflags "-s -w -H=windowsgui" -o "$out/ScrcpyDesk.exe" . )
   mkdir -p "$out/bin" "$out/Resources"
   for f in "${SC_FILES[@]}"; do
     if [ -f "$VENDOR/$f" ]; then cp "$VENDOR/$f" "$out/bin/"; fi

@@ -274,6 +274,20 @@ func (m *Model) scanLAN() {
 	m.flush()
 }
 
+// Shutdown 退出前的清理：停投屏、关 adb server，别在后台留东西
+func (m *Model) Shutdown() {
+	m.mu.Lock()
+	r := m.runner
+	m.mu.Unlock()
+	if r != nil {
+		r.Stop()
+	}
+	if _, err := os.Stat(m.adb.Bin); err == nil {
+		m.adb.KillServer()
+		m.logf("已退出：投屏进程与 adb server 均已关闭")
+	}
+}
+
 func (m *Model) setBusy(v bool) {
 	m.mu.Lock()
 	m.busy = v
