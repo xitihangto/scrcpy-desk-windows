@@ -116,8 +116,10 @@ type Model struct {
 	hintTone string
 	active   string // 当前选中的 serial
 
-	emit   func(string)
-	emitMu sync.Mutex
+	emit     func(string)
+	emitMu   sync.Mutex
+	stopCh   chan struct{}
+	stopOnce sync.Once
 }
 
 // NewModel 创建并加载持久化状态
@@ -129,6 +131,7 @@ func NewModel(emit func(string)) *Model {
 		record:   st.LoadRecord(),
 		known:    st.LoadKnown(),
 		hint:     "软件正在初始化",
+		stopCh:   make(chan struct{}),
 		hintTone: "warn",
 		emit:     emit,
 	}
@@ -152,9 +155,14 @@ func (m *Model) Run() {
 	m.refreshDevices(true)
 	m.flush()
 	t := time.NewTicker(2 * time.Second)
-	for range t.C {
-		m.refreshDevices(false)
-		m.flush()
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-t.C:
+			m.refreshDevices(false)
+			m.flush()
+		}
 	}
 }
 
@@ -580,6 +588,15 @@ func (m *Model) snapshot() Snapshot {
 		rec = fmt.Sprintf("上次记录 %s:%d", m.record.IP, m.record.Port)
 	}
 
+	scan := m.scan
+	if scan.Phase == "" {
+		if st.Connected {
+			scan.Phase = "已连上 " + st.Addr
+		} else {
+			scan.Phase = "暂无设备"
+		}
+	}
+
 	rows := make([]RowState, 0, len(m.merged))
 	for _, r := range m.merged {
 		row := RowState{Key: r.key}
@@ -632,7 +649,7 @@ func (m *Model) snapshot() Snapshot {
 			Bitrates: store.BitrateOptions,
 		},
 		Rows:     rows,
-		Scan:     m.scan,
+		Scan:     scan,
 		Running:  m.running,
 		USBWire:  m.usbMir,
 		Hint:     m.hint,

@@ -276,6 +276,7 @@ func (m *Model) scanLAN() {
 
 // Shutdown 退出前的清理：停投屏、关 adb server，别在后台留东西
 func (m *Model) Shutdown() {
+	m.stopOnce.Do(func() { close(m.stopCh) }) // 先停 2 秒轮询，否则它会再拉起 adb
 	m.mu.Lock()
 	r := m.runner
 	m.mu.Unlock()
