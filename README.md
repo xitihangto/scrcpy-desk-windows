@@ -17,6 +17,33 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native.ps1 # 编译
 dist\run\ScrcpyDesk.exe
 ```
 
+## ⚠️ 重要：首次使用前必须先装手机驱动
+
+> **这是本程序最常见的“装了却认不到手机”的原因。**
+> Windows 不自带 Android 的 ADB 驱动，默认会给手机接口装一个微软通用驱动
+> （`WinUsb Device`），**adb 无法通过它识别设备**。
+> 表现：资源管理器能看到手机，但程序里「当前没有 USB 设备」。
+
+**解决办法：安装手机厂商官方的电脑助手软件，它会一并装好 ADB 驱动。**
+
+| 品牌 | 软件名称 | 官网 / 下载 |
+|---|---|---|
+| 华为 / 荣耀（HDB 机型） | **华为手机助手 HiSuite** | https://consumer.huawei.com/cn/support/hisuite/ |
+| 小米 / 红米 | **小米手机助手** | https://zhushou.xiaomi.com/ |
+| OPPO / 一加 / realme | **OPPO 手机助手** | https://zs.oppo.com/ |
+| vivo / iQOO | **vivo 手机助手**（安装时勾选「运行 adb 驱动安装」） | https://zs.vivo.com/ |
+| 三星 | **Samsung Smart Switch**（S 换机助手） | https://www.samsung.com.cn/support/apps-services/what-is-samsung-smart-switch |
+| 通用（任何安卓机） | **Google USB Driver**（需手动改 INF 加厂商 VID） | https://developer.android.com/studio/run/device |
+
+**华为手机的一个小技巧**：把 USB 用途改成「传输文件」时，手机会自动挂载一个只读光驱，
+里面就带「华为手机助手安装向导」，双击装完即可，不用去官网下。
+
+装完驱动后 **不需要重插或重启**，`adb` 会立刻认出设备。
+
+**注意**：部分机型（如华为）还必须在「开发者选项」里
+**关闭「允许 HiSuite 通过 HDB 连接设备」**，否则 USB 会被 HDB 抢走，只剩 MTP，
+ADB 接口不会出现。
+
 ## 快速开始（在 Windows 上测）
 
 1. 解压 `dist/ScrcpyDesk-Windows-amd64.zip`（或 `-arm64.zip`）到任意目录，**不要只复制 exe**
