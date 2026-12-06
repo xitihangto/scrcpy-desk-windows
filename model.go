@@ -16,7 +16,7 @@ import (
 	"scrcpydesk/internal/store"
 )
 
-const appVersion = "0.1.1"
+const appVersion = "0.1.2"
 
 // ---------- 发给前端的状态 ----------
 
