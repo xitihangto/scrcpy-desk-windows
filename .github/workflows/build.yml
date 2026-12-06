@@ -1,0 +1,119 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  # ---------- 编译校验：每次 push / PR 都跑 ----------
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goarch: amd64
+            arch: amd64
+          - goarch: arm64
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download scrcpy binaries
+        shell: pwsh
+        run: |
+          $ver = "3.3.3"
+          $vendor = "vendor-bin"
+          $target = Join-Path $vendor "scrcpy-win64\scrcpy-win64-v$ver"
+          if (-not (Test-Path $target)) {
+            New-Item -ItemType Directory -Force -Path $vendor | Out-Null
+            $zip = Join-Path $vendor "scrcpy-win64-v$ver.zip"
+            Invoke-WebRequest -Uri "https://github.com/Genymobile/scrcpy/releases/download/v$ver/scrcpy-win64-v$ver.zip" -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath (Join-Path $vendor "scrcpy-win64") -Force
+          }
+
+      - name: Vet
+        env:
+          GOOS: windows
+          GOARCH: ${{ matrix.goarch }}
+        run: go vet ./...
+
+      - name: Build
+        shell: pwsh
+        env:
+          GOOS: windows
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { "0.0.0-dev" }
+          $out = "dist/ScrcpyDesk-Windows-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path "$out/bin", "$out/Resources" | Out-Null
+
+          go build -trimpath -ldflags "-s -w -H=windowsgui -X main.buildChannel=release" -o "$out/ScrcpyDesk.exe" .
+
+          $scVer = "3.3.3"
+          $vendor = "vendor-bin/scrcpy-win64/scrcpy-win64-v$scVer"
+          $files = @("adb.exe","AdbWinApi.dll","AdbWinUsbApi.dll","scrcpy.exe","SDL2.dll",
+                     "avcodec-61.dll","avformat-61.dll","avutil-59.dll","swresample-5.dll","swscale-8.dll",
+                     "libusb-1.0.dll","scrcpy-server","icon.png")
+          foreach ($f in $files) {
+            $src = Join-Path $vendor $f
+            if (Test-Path $src) { Copy-Item $src (Join-Path "$out/bin" $f) }
+          }
+          Copy-Item "Resources/icon.ico" "$out/Resources/"
+          Copy-Item "Resources/icon.png" "$out/Resources/"
+          Copy-Item "Resources/icon.ico" "$out/"
+
+          Compress-Archive -Path $out -DestinationPath "dist/ScrcpyDesk-Windows-${{ matrix.arch }}.zip" -Force
+          Get-Item "dist/ScrcpyDesk-Windows-${{ matrix.arch }}.zip" | Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScrcpyDesk-Windows-${{ matrix.arch }}
+          path: dist/ScrcpyDesk-Windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------- 打 tag 时创建 Release ----------
+  release:
+    name: Publish Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd artifacts
+          ls -lh
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt
+          generate_release_notes: true
+          draft: false
+          prerelease: false

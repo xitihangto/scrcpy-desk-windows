@@ -1,16 +1,18 @@
 # Scrcpy Desk（Windows 版）
 
-> 状态：**初步 demo**，尚未发布。界面按 macOS 版 1:1 复刻，功能正在补齐。
+> 状态：**可用的初步版本**。界面按 macOS 版 1:1 复刻，核心功能已验证通过，后续持续打磨。
 
 把 scrcpy 的日常操作（插线读 IP → 切无线 → 调画质 → 投屏）包成图形界面。
 真正的投屏能力全部来自 [scrcpy](https://github.com/Genymobile/scrcpy)（Apache-2.0）。
 
 ## 接手开发
 
-新机器从 clone 到跑起来：见 **[docs/SETUP.md](docs/SETUP.md)**（依赖、构建、目录结构、代码地图）。
+**先读 [START-HERE.md](START-HERE.md)**（给接手者/Agent 的第一封信），
+再按需深入 [docs/SETUP.md](docs/SETUP.md)（依赖、构建、目录结构、代码地图）与
+[HANDOFF.md](HANDOFF.md)（完整交接）。
 
 ```powershell
-git clone <本仓库地址> ScrcpyDesk-Windows
+git clone https://github.com/xitihangto/scrcpy-desk-windows.git ScrcpyDesk-Windows
 cd ScrcpyDesk-Windows
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1        # 一次性初始化
 powershell -ExecutionPolicy Bypass -File scripts\build-native.ps1 # 编译
@@ -135,3 +137,13 @@ scripts/build.sh 0.1.0       # 交叉编译 amd64 + arm64，产出 dist/*.zip
 ## 许可
 
 Apache-2.0。内嵌的 scrcpy / adb 遵循各自上游许可。
+
+## 发版
+
+**所有发布包都由 CI 构建，本地不产出发布物。**
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+CI 会自动编译 amd64 / arm64、打入官方 scrcpy 3.3.3、创建 Release 并附 `SHA256SUMS.txt`。

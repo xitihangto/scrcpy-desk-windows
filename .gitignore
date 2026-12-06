@@ -1,4 +1,14 @@
+# 构建产物
 dist/
 vendor-bin/
 *.exe
+*.zip
+
+# 系统
 .DS_Store
+Thumbs.db
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
