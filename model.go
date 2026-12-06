@@ -289,6 +289,16 @@ func (m *Model) refreshDevices(first bool) {
 			usbSerial = d.Serial
 		}
 	}
+	// 当前 active 是否还处于"在线"状态（关键：断网/拔线后必须失效）
+	activeAlive := false
+	if m.active != "" {
+		for _, d := range clean {
+			if d.Online() && d.Serial == m.active {
+				activeAlive = true
+				break
+			}
+		}
+	}
 	switch {
 	case wifiSerial != "":
 		// 无线在线就用无线；除非用户手动选过某一台无线
@@ -296,9 +306,14 @@ func (m *Model) refreshDevices(first bool) {
 			m.active = wifiSerial
 		}
 	case usbSerial != "":
-		if m.active == "" {
+		// 无线全没了：若 active 还停在一个已经掉线的地址上，必须切成 USB，
+		// 否则会出现"双在线时断开 WiFi，投屏按钮能点却投不出画面"
+		if m.active == "" || !activeAlive {
 			m.active = usbSerial
 		}
+	case m.active != "" && !activeAlive:
+		// 一个在线的都没有，active 也失效了 → 清掉，避免拿旧地址去投屏
+		m.active = ""
 	}
 	running := m.running
 	m.mu.Unlock()

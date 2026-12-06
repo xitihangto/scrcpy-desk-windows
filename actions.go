@@ -320,18 +320,42 @@ func (m *Model) startMirror() {
 		m.mu.Unlock()
 		return
 	}
-	// Wi-Fi 优先、USB 兜底：能走无线就不走线
-	serial := m.active
+	// 选目标设备（语义与 macOS 版 targetDevice 一致）：
+	//   ① active 且当前仍在线 → 用它
+	//   ② 否则：第一台在线的无线
+	//   ③ 再否则：第一台在线的 USB（兜底）
+	//   ④ 都没有：退回上次记录的 IP
+	// 关键点：**每次启动都重新校验 active 是否还活着**，
+	// 避免"双在线时断开 WiFi，active 还停在旧无线地址"导致投不出画面。
+	serial := ""
+	activeAlive := false
 	for _, d := range m.devices {
-		if d.Online() && !d.IsUSB {
-			serial = d.Serial
+		if d.Online() && d.Serial == m.active {
+			activeAlive = true
 			break
 		}
 	}
+	if activeAlive {
+		serial = m.active
+	}
 	if serial == "" {
-		if m.record != nil {
-			serial = fmt.Sprintf("%s:%d", m.record.IP, m.record.Port)
+		for _, d := range m.devices {
+			if d.Online() && !d.IsUSB {
+				serial = d.Serial
+				break
+			}
 		}
+	}
+	if serial == "" {
+		for _, d := range m.devices {
+			if d.Online() && d.IsUSB {
+				serial = d.Serial
+				break
+			}
+		}
+	}
+	if serial == "" && m.record != nil {
+		serial = fmt.Sprintf("%s:%d", m.record.IP, m.record.Port)
 	}
 	prefs := m.prefs
 	m.mu.Unlock()
