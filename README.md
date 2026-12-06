@@ -117,7 +117,7 @@ ScrcpyDesk-Windows-amd64\
 
 ```bash
 scripts/fetch-scrcpy.sh      # 拉 scrcpy 官方 win64 包到 vendor-bin/
-scripts/build.sh 0.1.0       # 交叉编译 amd64 + arm64，产出 dist/*.zip
+scripts/build.sh 0.1.1       # 交叉编译 amd64 + arm64，产出 dist/*.zip（参数是版本号）
 ```
 
 纯 Go 实现（`github.com/jchv/go-webview2`），**不需要 mingw/cgo**，在 macOS 上直接交叉编译。
@@ -142,8 +142,26 @@ Apache-2.0。内嵌的 scrcpy / adb 遵循各自上游许可。
 
 **所有发布包都由 CI 构建，本地不产出发布物。**
 
+### 发版前必做：检查 README 一致性
+
+> 每次发版前**必须**通读一遍 README，确认没有与当前版本/实际行为不符的内容。
+> 常见要查的点：
+> - 版本号示例（上面 `build.sh 0.1.1`、下面 `git tag v0.1.1`）
+> - 截图是否还是旧版本界面
+> - 功能描述有没有已经改掉/新增的
+> - 下载链接、系统要求
+>
+> 这一步和 macOS 版的做法一致：**文档不准，比没有文档更糟。**
+
+### 发版步骤
+
+1. 把 `model.go` 里的 `appVersion` 改成新版本号（如 `0.1.2`）
+2. 通读 README，按上面的清单核对一遍
+3. 更新 `docs/ui-preview.png`（界面有变化时用真实截图）
+4. 提交并打 tag：
+
 ```bash
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.1.2 && git push origin v0.1.2
 ```
 
 CI 会自动编译 amd64 / arm64、打入官方 scrcpy 3.3.3、创建 Release 并附 `SHA256SUMS.txt`。
