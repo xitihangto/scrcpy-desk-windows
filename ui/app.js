@@ -261,10 +261,9 @@ function bind() {
     send({ cmd: g_last.running ? "stop" : "start" });
   };
   $("btnScan").onclick = () => send({ cmd: "scan" });
-  $("btnClearIP").onclick = async () => {
-    const ok = await confirmBox("清除 IP 记录", "会忘掉上次连接的设备地址，下次需要重新插线或探测。", "清除");
-    if (ok) send({ cmd: "reset" });
-  };
+  $("btnShortcuts").onclick = () => openShortcuts();
+  $("shortcutClose").onclick = () => closeShortcuts();
+  $("shortcutModal").onclick = (e) => { if (e.target === $("shortcutModal")) closeShortcuts(); };
   $("btnReset").onclick = async () => {
     const ok = await confirmBox(
       "重置 App",
@@ -318,3 +317,42 @@ function boot() {
   return;
 }
 boot();
+
+// ---------- 快捷操作弹窗 ----------
+
+const SHORTCUTS = [
+  { icon: `↩`, label: "返回", code: 4, key: "Alt+B" },
+  { icon: `⌂`, label: "回桌面", code: 3, key: "Alt+H" },
+  { icon: `≣`, label: "最近任务", code: 187, key: "Alt+S" },
+  { icon: `⟳`, label: "旋转屏幕", code: 0, key: "Alt+← / →", rotate: true },
+  { icon: `＋`, label: "音量加", code: 24, key: "Alt+↑" },
+  { icon: `－`, label: "音量减", code: 25, key: "Alt+↓" },
+];
+
+function openShortcuts() {
+  const body = $("shortcutBody");
+  const items = SHORTCUTS.map((s) => {
+    return `<button class="sc-item" data-code="${s.code}" data-rotate="${s.rotate ? 1 : 0}" data-label="${s.label}">
+      <span class="sc-icon">${s.icon}</span>
+      <span class="sc-label">${s.label}</span>
+      <span class="sc-key">${s.key}</span>
+    </button>`;
+  }).join("");
+  body.innerHTML = `<div class="sc-grid">${items}</div>`;
+  $("shortcutModal").classList.remove("modal-hidden");
+
+  body.querySelectorAll(".sc-item").forEach((b) => {
+    b.onclick = () => {
+      if (b.dataset.rotate === "1") {
+        send({ cmd: "rotate" });
+      } else {
+        send({ cmd: "keyevent", key: b.dataset.label, value: parseInt(b.dataset.code) });
+      }
+      closeShortcuts();
+    };
+  });
+}
+
+function closeShortcuts() {
+  $("shortcutModal").classList.add("modal-hidden");
+}

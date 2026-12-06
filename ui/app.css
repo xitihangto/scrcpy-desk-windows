@@ -351,3 +351,32 @@ html, body {
 .modal-title { font-size: 13px; font-weight: 700; margin-bottom: 8px; }
 .modal-body { font-size: 11.5px; color: var(--text-2); line-height: 1.6; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+/* ---------- 快捷操作弹窗 ---------- */
+.shortcut-card { width: 360px; }
+.sc-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.sc-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 12px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(0,0,0,.04);
+  cursor: pointer;
+  font-family: inherit;
+}
+.sc-item:hover { background: rgba(0,0,0,.08); }
+.sc-item:active { background: rgba(0,0,0,.12); }
+.sc-icon { font-size: 18px; line-height: 1; }
+.sc-label { font-size: 12px; font-weight: 600; color: #1f2328; }
+.sc-key {
+  font-size: 10px;
+  color: #6b7280;
+  font-family: "SF Mono", Menlo, Consolas, monospace;
+}

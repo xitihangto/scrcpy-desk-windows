@@ -541,6 +541,10 @@ func (m *Model) Handle(raw string) string {
 		m.resetAll()
 	case "openLog":
 		m.openLog()
+	case "keyevent":
+		go m.sendKey(req.Key, req.Value)
+	case "rotate":
+		go m.toggleRotation()
 	}
 	return `{"ok":true}`
 }

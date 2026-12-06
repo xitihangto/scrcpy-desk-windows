@@ -472,3 +472,69 @@ func (m *Model) serverPath() string {
 func (m *Model) iconPath() string {
 	return joinPath(m.exeDir, "Resources", "icon.png")
 }
+
+// ---------- 快捷操作（主窗口内，发送按键给手机） ----------
+
+// commandSerial 选出当前可用于发命令的设备地址（优先无线、其次 USB、最后记录）
+func (m *Model) commandSerial() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, d := range m.devices {
+		if d.Online() && !d.IsUSB {
+			return d.Serial
+		}
+	}
+	for _, d := range m.devices {
+		if d.Online() && d.IsUSB {
+			return d.Serial
+		}
+	}
+	if m.record != nil {
+		return fmt.Sprintf("%s:%d", m.record.IP, m.record.Port)
+	}
+	return ""
+}
+
+// sendKey 给手机发一个 Android 按键（input keyevent）。
+// key: 显示名（如 "返回"），value: keycode。
+// 投屏期间安全：只发 shell input，不碰 adb 连接。
+func (m *Model) sendKey(key string, value any) {
+	serial := m.commandSerial()
+	if serial == "" {
+		m.logf("⚠️ 快捷键 %s 无可用设备", key)
+		return
+	}
+	code := 0
+	switch v := value.(type) {
+	case float64:
+		code = int(v)
+	case string:
+		fmt.Sscanf(v, "%d", &code)
+	}
+	if code == 0 {
+		m.logf("⚠️ 快捷键 %s 缺少 keycode", key)
+		return
+	}
+	_ = m.adb.Shell(serial, fmt.Sprintf("input keyevent %d", code), 6*time.Second)
+	m.logf("⌨️ %s", key)
+}
+
+// toggleRotation 切换手机横竖屏
+func (m *Model) toggleRotation() {
+	serial := m.commandSerial()
+	if serial == "" {
+		m.logf("⚠️ 旋转无可用设备")
+		return
+	}
+	cur := strings.TrimSpace(m.adb.Shell(serial, "settings get system user_rotation", 6*time.Second))
+	next := "1"
+	if cur == "1" {
+		next = "0"
+	}
+	_ = m.adb.Shell(serial, "settings put system user_rotation "+next, 6*time.Second)
+	if next == "1" {
+		m.logf("🔄 已切横屏")
+	} else {
+		m.logf("🔄 已切竖屏")
+	}
+}
