@@ -143,3 +143,50 @@ VID_12D1&PID_107D
 
 **处置**：USB 验证留给真机（原生 x64 + 直连），不再在模拟环境里追。
 
+## 华为 USB 认不到设备的真正原因（2026-12-06 已定位，结论待补完）
+
+**根因：Windows 给 ADB 接口分配了微软通用 `WinUsb Device` 驱动，它没有注册 adb
+枚举设备所需的接口 GUID。**
+
+现象（非常有迷惑性）：
+
+| 检查项 | 结果 |
+|---|---|
+| PnP 能看到 `ADB Interface` | ✅ Status=OK |
+| 接口类 `Class_ff&SubClass_42&Prot_01` | ✅ 标准 ADB 接口 |
+| `AdbWinApi.dll` / `AdbWinUsbApi.dll` | ✅ 齐全 |
+| adb 版本 | ✅ 官方 1.0.41 / 36.0.0 |
+| adb USB 线程 | ✅ `usb_windows.cpp: Created device thread` |
+| `adb devices -l` | ❌ 永远只有无线 |
+| `DEVPKEY_Device_DriverDesc` | ❗ **WinUsb Device / Microsoft** |
+
+**解决（实测有效）**：装 **HiSuite**（手机用「传输文件」模式连上时，
+手机会自动挂载一个只读光驱，里面自带「华为手机助手安装向导」）。
+
+装完 **无需重插、无需重启 adb、无需重启系统**，adb 立刻就能认到设备：
+
+```
+FPP0221914004477    device
+```
+
+**为什么热生效**：HiSuite 安装程序会把 `MI_01` 的驱动换绑成 `Android ADB Interface`
+并触发设备重扫描，所以不用等下次插拔。
+
+### 排查顺序（下次直接照这个走）
+
+1. 看驱动名：
+   ```
+   Get-PnpDevice -PresentOnly | Where-Object { $_.FriendlyName -like '*ADB*' } |
+     Get-PnpDeviceProperty -KeyName DEVPKEY_Device_DriverDesc, DEVPKEY_Device_DriverProvider |
+     Format-List
+   ```
+2. 若是 `WinUsb Device` / `Microsoft` → 装 HiSuite
+3. 装完立刻 `adb devices -l` 验证
+4. 验证通过后 HiSuite 可卸载，驱动通常保留（卸载后再测一次确认）
+
+### 待补充
+
+- [ ] **para 环境下是否同样适用**（用户怀疑 para 也能靠装 HiSuite 解决；
+      若成立，说明"装 HiSuite"是跨虚拟化方案的通用解法，与直通方式无关）
+- [ ] 飞牛直通 + HiSuite 这一组合的长期稳定性（长时间投屏是否掉）
+
