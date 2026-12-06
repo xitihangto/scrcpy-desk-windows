@@ -33,10 +33,16 @@ dist\run\ScrcpyDesk.exe
 | OPPO / 一加 / realme | **OPPO 手机助手** | https://zs.oppo.com/ |
 | vivo / iQOO | **vivo 手机助手**（安装时勾选「运行 adb 驱动安装」） | https://zs.vivo.com/ |
 | 三星 | **Samsung Smart Switch**（S 换机助手） | https://www.samsung.com.cn/support/apps-services/what-is-samsung-smart-switch |
-| 通用（任何安卓机） | **Google USB Driver**（需手动改 INF 加厂商 VID） | https://developer.android.com/studio/run/device |
+| 其他品牌 | 装该品牌的官方电脑助手即可（名字一般叫「XX 手机助手」） | 搜「品牌名 + 手机助手」 |
 
-**华为手机的一个小技巧**：把 USB 用途改成「传输文件」时，手机会自动挂载一个只读光驱，
+**最简单的做法：装你自己品牌的助手就行**，不用管什么 INF、VID——那都是开发者的活。
+
+**华为手机的小技巧**：把 USB 用途改成「传输文件」时，手机会自动挂载一个只读光驱，
 里面就带「华为手机助手安装向导」，双击装完即可，不用去官网下。
+
+> 如果你的品牌找不到官方助手（少见），才需要手动装 Google USB Driver：
+> 那是开发者工具，需要改 INF 文件加厂商 ID，[这里](https://developer.android.com/studio/run/device)有说明。
+> 一般用户不用理会这一条。
 
 装完驱动后 **不需要重插或重启**，`adb` 会立刻认出设备。
 
