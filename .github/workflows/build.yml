@@ -47,7 +47,9 @@ jobs:
         env:
           GOOS: windows
           GOARCH: ${{ matrix.goarch }}
-        run: go vet ./...
+        # 关闭 unsafeptr 误报：Win32 窗口过程回调把 lParam(uintptr) 转结构体指针是必需的，
+        # vet 无法识别回调边界，会误报 possible misuse of unsafe.Pointer
+        run: go vet -unsafeptr=false ./...
 
       - name: Build
         shell: pwsh
