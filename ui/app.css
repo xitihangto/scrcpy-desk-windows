@@ -225,12 +225,12 @@ html, body {
 .group { display: flex; flex-direction: column; gap: 6px; }
 .group-title { font-size: 11px; font-weight: 600; color: var(--text-2); margin: 0 0 0 2px; }
 
-.rows, .params, .scan-row, .log {
+.rows, .params, .scan-row, .log, .lan-rows {
   background: #fff;
   border: 1px solid var(--line);
   border-radius: var(--radius-group);
 }
-.rows { overflow: hidden; }
+.rows, .lan-rows { overflow: hidden; }
 
 .row {
   display: flex; align-items: center; gap: 8px;
@@ -380,3 +380,69 @@ html, body {
   color: #6b7280;
   font-family: "SF Mono", Menlo, Consolas, monospace;
 }
+
+/* ---------- 1号卡：设备具象化 ---------- */
+.hero-name {
+  font-size: 15px; font-weight: 700; color: #fff;
+  margin-top: 4px; line-height: 1.25;
+}
+.hero-name.hero-empty { color: rgba(255,255,255,.88); font-size: 14px; }
+.hero-detail {
+  font-size: 10px; color: rgba(255,255,255,.80);
+  font-family: "SF Mono", Menlo, Consolas, monospace;
+  margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.hero-conn {
+  display: flex; align-items: center; gap: 5px;
+  margin-top: 8px; font-size: 12px; font-weight: 600;
+  color: rgba(255,255,255,.92);
+  font-family: "SF Mono", Menlo, Consolas, monospace;
+}
+.hero-hint { font-size: 10px; color: rgba(255,255,255,.75); margin-top: 6px; }
+.hero-redetect {
+  font-size: 10px; font-weight: 600; padding: 4px 8px;
+}
+
+/* ---------- 局域网分组行 ---------- */
+.lan-row {
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(0,0,0,.06);
+}
+.lan-row:last-child { border-bottom: 0; }
+.lan-title {
+  font-size: 12px; font-weight: 600; color: #1f2328;
+  display: flex; align-items: center; gap: 6px;
+}
+.lan-current {
+  font-size: 10px; font-weight: 600; color: #2BAD70;
+}
+.lan-sub {
+  font-size: 10px; color: #6b7280;
+  font-family: "SF Mono", Menlo, Consolas, monospace;
+  margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.lan-empty {
+  font-size: 12px; color: #6b7280; padding: 12px;
+}
+
+/* 1号卡初始态占位：与有设备态高度一致 */
+.hero-placeholder { color: rgba(255,255,255,.55) !important; }
+.hero-hint-strong {
+  font-weight: 600 !important;
+  color: rgba(255,255,255,.78) !important;
+}
+
+/* 关于卡：在 GitHub 上查看 按钮（同 macOS 风格：白底黑字） */
+.about-github {
+  width: 100%;
+  margin-top: 8px;
+  padding: 5px 0;
+  border: 0; cursor: pointer;
+  font-family: inherit; font-size: 10.5px; font-weight: 600;
+  color: rgba(0,0,0,.85);
+  background: linear-gradient(to bottom, rgba(255,255,255,.96), rgba(255,255,255,.88));
+  border-radius: 7px;
+  box-shadow: inset 0 0 0 0.8px rgba(120,40,90,.26);
+  transition: transform .16s cubic-bezier(.3,1.4,.5,1);
+}
+.about-github:active { transform: scale(.98); }

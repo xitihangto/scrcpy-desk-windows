@@ -77,6 +77,7 @@ func main() {
 	// 窗口图标（和 macOS 版同一张图）
 	if hwnd := w.Window(); hwnd != nil {
 		setWindowIcon(hwnd, joinPath(exeDir(), "Resources", "icon.ico"))
+		model.setHWND(hwnd)
 	}
 
 	// 绑定必须早于页面加载：晚绑的话页面里的 window.host 是 undefined，

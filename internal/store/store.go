@@ -187,6 +187,13 @@ func (s *Store) SaveKnown(m map[string]KnownDevice) {
 }
 
 // Reset 清空所有数据（对应「重置 App」）
+// ClearLog 删日志文件并清空（重置用）
+func (s *Store) ClearLog() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = os.Remove(s.logTarget())
+}
+
 func (s *Store) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

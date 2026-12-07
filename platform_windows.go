@@ -94,3 +94,19 @@ func setWindowIcon(hwnd unsafe.Pointer, icoPath string) {
 		sendMessage.Call(uintptr(hwnd), WM_SETICON, ICON_BIG, big)
 	}
 }
+
+// resizeWindowHeight 保持宽度/左上角不变，改窗口高度（物理像素）
+func resizeWindowHeight(hwnd unsafe.Pointer, height int) {
+	user32 := syscall.NewLazyDLL("user32.dll")
+	getWindowRect := user32.NewProc("GetWindowRect")
+	setWindowPos := user32.NewProc("SetWindowPos")
+	var r struct{ Left, Top, Right, Bottom int32 }
+	if ok, _, _ := getWindowRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&r))); ok == 0 {
+		return
+	}
+	w := int(r.Right - r.Left)
+	const swpNoZOrder = 0x0004
+	const swpNoActivate = 0x0010
+	setWindowPos.Call(uintptr(hwnd), 0, uintptr(r.Left), uintptr(r.Top),
+		uintptr(w), uintptr(height), swpNoZOrder|swpNoActivate)
+}

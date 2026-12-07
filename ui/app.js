@@ -26,6 +26,7 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 let last = null;
+let lastScanRunning = false;
 let g_last = null;
 let logAutoScroll = true;
 
@@ -41,17 +42,29 @@ function toneClass(tone) {
 // ---------- 左栏 ----------
 function renderStatus(s) {
   const st = s.status;
-  const dim = !st.connected;
+  const dotColor = st.dot === "ok" ? "#2BAD70" : st.dot === "warn" ? "#EB9933" : "rgba(255,255,255,.55)";
+  let body = "";
+  if (st.hasDevice) {
+    const detail = [st.model, st.sn ? "SN " + st.sn : "", st.android ? "Android " + st.android : ""]
+      .filter(Boolean).join(" · ");
+    const connIcon = st.isUsb ? ICON_USB : ICON_WIFI;
+    const connText = st.isUsb ? "USB 有线 · " + esc(st.addr) : esc(st.addr);
+    body = `
+      <div class="hero-name">${esc(st.name)}</div>
+      ${detail ? `<div class="hero-detail">${esc(detail)}</div>` : ""}
+      <div class="hero-conn">${connIcon}<span>${connText}</span></div>`;
+  } else {
+    body = `
+      <div class="hero-name hero-empty">${st.undecided ? "多台设备，请在下表选用" : "未连接"}</div>
+      <div class="hero-detail hero-placeholder">暂无型号</div>
+      <div class="hero-conn hero-hint-strong">点右上角「重新探测」或插线开始</div>`;
+  }
   $("cardStatus").innerHTML = `
-    <div class="card-head"><span class="dot" style="background:${dim ? "#DE5257" : "#2BAD70"}"></span>
-      <span>${dim ? "未连接" : esc(st.title)}</span></div>
-    <div class="card-addr ${dim ? "dim" : ""}">${dim ? "—— —— ——" : esc(st.addr)}</div>
-    <div class="card-row">
-      <button class="pill" id="btnConnect" ${st.canConnect ? "" : "disabled"}>连接</button>
-      <button class="pill" id="btnDisconnect" ${st.canDisconnect ? "" : "disabled"}>断开</button>
-    </div>`;
-  $("btnConnect").onclick = () => send({ cmd: "connect" });
-  $("btnDisconnect").onclick = () => send({ cmd: "disconnect" });
+    <div class="card-head"><span class="dot" style="background:${dotColor}"></span>
+      <span>${esc(st.title)}</span><span class="spacer"></span>
+      <button class="pill hero-redetect" id="btnRedetect">重新探测</button></div>
+    ${body}`;
+  $("btnRedetect").onclick = () => send({ cmd: "redetect" });
 }
 
 function renderUSB(s) {
@@ -59,13 +72,10 @@ function renderUSB(s) {
   $("cardUSB").innerHTML = `
     <div class="card-head"><span style="font-size:11px">🔌</span><span>USB 插线探测</span>
       <span class="spacer"></span>${u.present ? '<span class="card-badge badge-in">已插入</span>' : ''}</div>
-    <div class="card-desc" style="margin-top:6px">插上数据线会自动探测并切无线；也可点下面按钮手动重试。</div>
+    <div class="card-desc" style="margin-top:6px">插上数据线会自动探测并切无线。</div>
     ${u.present
       ? `<div class="card-note"><strong>${esc(u.label)}</strong> <span style="opacity:.7">${esc(u.serial)}</span></div>`
-      : `<div class="card-note">当前没有 USB 设备</div>`}
-    <button class="pill pill-wide" id="btnDetect" ${u.present && !u.busy && !s.running ? "" : "disabled"}>
-      ${u.present ? "重新探测 IP 并切无线" : "请先插上数据线"}</button>`;
-  $("btnDetect").onclick = () => send({ cmd: "detectUSB" });
+      : `<div class="card-note">当前没有 USB 设备</div>`}`;
 }
 
 function renderQuality(s) {
@@ -88,7 +98,9 @@ function renderAbout(s) {
         <div class="about-bullet"><i>✓</i><span>品牌型号、画质参数、上次 IP 自动记住</span></div>
       </div>
     </div>
-    <div class="about-foot">@xitihangto · scrcpy 3.3.3 · Apache-2.0</div>`;
+    <div class="about-foot">@xitihangto · scrcpy 3.3.3 · Apache-2.0</div>
+    <button class="about-github" id="btnRepo">↗ 在 GitHub 上查看</button>`;
+  $("btnRepo").onclick = () => send({ cmd: "openRepo" });
 }
 
 function renderHint(s) {
@@ -134,11 +146,20 @@ function renderRows(s) {
 }
 
 function renderScan(s) {
-  const st = s.scan;
-  $("scanPhase").textContent = st.phase || "暂无设备";
-  $("btnScan").textContent = st.running ? "扫描中…" : (s.rows.some((r) => r.wifi) ? "重新探测" : "开始探测");
-  $("btnScan").disabled = st.running || s.running || s.busy;
-  $("scanDot").className = "dot " + (st.running ? "dot-accent" : "dot-ok");
+  const rows = s.lanRows || [];
+  const box = $("lanRows");
+  if (!rows.length) {
+    // 初始态：无设备/重置后
+    box.innerHTML = `<div class="lan-empty">未发现在线设备</div>`;
+    return;
+  }
+  box.innerHTML = rows.map((r) => `
+    <div class="lan-row">
+      <div class="lan-main">
+        <div class="lan-title">${esc(r.title)}${r.current ? '<span class="lan-current">当前选定</span>' : ""}</div>
+        <div class="lan-sub">${esc(r.addr)}${r.sub ? " · " + esc(r.sub) : ""}</div>
+      </div>
+    </div>`).join("");
 }
 
 const SIZE_OPTS = [["0", "原生"], ["1920", "1920"], ["1600", "1600"], ["1280", "1280"], ["1024", "1024"]];
@@ -195,12 +216,10 @@ function renderLaunch(s) {
   if (s.running) {
     btn.textContent = "■ 停止投屏";
     btn.disabled = false;
-    $("launchHint").textContent = "投屏窗口独立显示，关闭它即结束";
   } else {
     btn.textContent = "▶ 启动投屏";
-    const ready = s.status.connected || s.usb.present || s.rows.length > 0;
+    const ready = s.status.hasDevice || s.usb.present || s.rows.length > 0;
     btn.disabled = !ready || s.busy;
-    $("launchHint").textContent = ready ? "将通过 " + (s.status.connected ? s.status.addr : "USB") + " 投屏" : "需要先连接设备";
   }
 }
 
@@ -226,6 +245,11 @@ function renderLog(s) {
 
 function render(s) {
   last = s;
+  // 探测结束（scan running → false）时，通知后端按行数调整窗口高度
+  if (lastScanRunning && !s.scan.running) {
+    setTimeout(() => send({ cmd: "fitWindow" }), 300);
+  }
+  lastScanRunning = s.scan.running;
   renderStatus(s);
   renderUSB(s);
   renderQuality(s);
@@ -260,7 +284,6 @@ function bind() {
     if (!g_last) return;
     send({ cmd: g_last.running ? "stop" : "start" });
   };
-  $("btnScan").onclick = () => send({ cmd: "scan" });
   $("btnShortcuts").onclick = () => openShortcuts();
   $("shortcutClose").onclick = () => closeShortcuts();
   $("shortcutModal").onclick = (e) => { if (e.target === $("shortcutModal")) closeShortcuts(); };

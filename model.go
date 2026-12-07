@@ -10,13 +10,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"scrcpydesk/internal/adb"
 	"scrcpydesk/internal/scrcpy"
 	"scrcpydesk/internal/store"
 )
 
-const appVersion = "0.1.2"
+const appVersion = "0.1.3"
 
 // ---------- 发给前端的状态 ----------
 
@@ -35,8 +36,16 @@ type QualityState struct {
 
 type StatusState struct {
 	Connected     bool   `json:"connected"`
-	Title         string `json:"title"`
+	Title         string `json:"title"` // 1号卡顶部状态："即将投屏的设备"/"多台设备在线"/"暂无设备"
 	Addr          string `json:"addr"`
+	Name          string `json:"name"` // 选中设备显示名
+	Model         string `json:"model"`
+	SN            string `json:"sn"`
+	Android       string `json:"android"`
+	IsUSB         bool   `json:"isUsb"`     // 选中设备是否走 USB
+	HasDevice     bool   `json:"hasDevice"` // 是否已选中一台设备
+	Undecided     bool   `json:"undecided"` // 多台在线但未选定
+	Dot           string `json:"dot"`       // ok/warn/none
 	CanConnect    bool   `json:"canConnect"`
 	CanDisconnect bool   `json:"canDisconnect"`
 }
@@ -81,6 +90,18 @@ type Snapshot struct {
 	Log      []string     `json:"log"`
 	Busy     bool         `json:"busy"`
 	Record   string       `json:"record"`
+	LanRows  []LanRow     `json:"lanRows"` // 局域网分组：纯无线设备列表（在线 + 扫描）
+}
+
+// LanRow 局域网分组的一行（纯无线设备）
+type LanRow struct {
+	Addr    string `json:"addr"`
+	SN      string `json:"sn"`
+	Title   string `json:"title"`
+	Sub     string `json:"sub"`
+	Current bool   `json:"current"` // 是否是当前投屏目标（绿字"当前选定"）
+	State   string `json:"state"`
+	Online  bool   `json:"online"`
 }
 
 // ---------- 模型 ----------
@@ -120,6 +141,8 @@ type Model struct {
 	noticeAt  time.Time
 	scanFound int    // -1 = 还没扫过
 	active    string // 当前选中的 serial
+
+	hwnd unsafe.Pointer // 主窗口句柄（自适应高度用）
 
 	emit     func(string)
 	emitMu   sync.Mutex
@@ -525,6 +548,16 @@ func (m *Model) Handle(raw string) string {
 	case "scan":
 		m.unpause()
 		go m.scanLAN()
+	case "fitWindow":
+		m.fitWindow()
+	case "redetect":
+		// 三合一总探测：刷新设备 + 扫描局域网（1 号卡「重新探测」按钮）
+		m.unpause()
+		m.logf("🔄 重新探测（设备 + 局域网 + USB）…")
+		go func() {
+			m.refreshDevices(false)
+			m.scanLAN()
+		}()
 	case "start":
 		go m.startMirror()
 	case "stop":
@@ -539,6 +572,8 @@ func (m *Model) Handle(raw string) string {
 		m.flush()
 	case "reset":
 		m.resetAll()
+	case "openRepo":
+		openURL("https://github.com/xitihangto/scrcpy-desk-windows")
 	case "openLog":
 		m.openLog()
 	case "keyevent":
@@ -675,10 +710,23 @@ func (m *Model) resetAll() {
 		m.logf("已断开 %s", a)
 	}
 
-	// ② 持久化归零（设置 / 记录 / 机型缓存）
+	// ② 持久化归零（设置 / 记录 / 机型缓存 / 日志）
 	m.st.Reset()
+	m.st.ClearLog()
+	m.mu.Lock()
+	m.log = nil
+	m.mu.Unlock()
 
-	// ③ 停止自动行为，直到用户手动恢复
+	// ③ 窗口恢复初始高度（重置 = 回到刚安装的大小）
+	m.mu.Lock()
+	hwnd := m.hwnd
+	m.mu.Unlock()
+	if hwnd != nil {
+		_, physH := scaledWindowSize(1010, 760)
+		resizeWindowHeight(hwnd, int(physH))
+	}
+
+	// ④ 停止自动行为，直到用户手动恢复
 	m.logf("🧹 已重置：连接已断开，记录 / 机型缓存 / 画质设置已清空")
 	m.logf("⏸ 自动探测已暂停：点「开始探测」或重启 App 才会重新开始")
 	m.flush()
@@ -723,27 +771,88 @@ func (m *Model) snapshotJSON() string {
 	return string(b)
 }
 
+// setHWND 保存主窗口句柄（main 里窗口建好后调用）
+func (m *Model) setHWND(h unsafe.Pointer) {
+	m.mu.Lock()
+	m.hwnd = h
+	m.mu.Unlock()
+}
+
+// fitWindow 按设备行/局域网行数量调整窗口高度（行数 >1 时增高，叠加）。
+// 与 macOS 的 fitWindowToRows 逻辑一致。
+func (m *Model) fitWindow() {
+	m.mu.Lock()
+	if m.hwnd == nil {
+		m.mu.Unlock()
+		return
+	}
+	devRows := len(m.merged)
+	lanRows := 0
+	for _, r := range m.merged {
+		if r.wifi != nil {
+			lanRows++
+		}
+	}
+	hwnd := m.hwnd
+	m.mu.Unlock()
+
+	extra := max0(devRows-1) + max0(lanRows-1)
+	logical := 760 + extra*42 // 逻辑像素：基准 760 + 每多一行 42
+	_, physH := scaledWindowSize(1010, logical)
+	resizeWindowHeight(hwnd, int(physH))
+}
+
+func max0(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
 func (m *Model) snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	st := StatusState{Title: "未连接", Addr: "—— —— ——"}
-	if rec := m.record; rec != nil {
-		st.Addr = fmt.Sprintf("%s:%d", rec.IP, rec.Port)
-	}
-	for _, r := range m.merged {
-		if r.wifi != nil && r.wifi.Online() {
-			st.Connected = true
-			st.Title = "无线已连接"
-			st.Addr = r.wifi.Serial
-			break
+	// ---- 1 号卡：当前选中设备的具象化 ----
+	st := StatusState{}
+	// 找 active 对应的在线设备（USB 或 无线）
+	var selDev *adb.Device
+	if m.active != "" {
+		for i := range m.devices {
+			if m.devices[i].Serial == m.active && m.devices[i].Online() {
+				selDev = &m.devices[i]
+				break
+			}
 		}
 	}
-	if !st.Connected && m.active != "" {
-		st.Addr = m.active
+	if selDev != nil {
+		st.HasDevice = true
+		st.Connected = true
+		st.Name = m.displayName(*selDev)
+		st.IsUSB = selDev.IsUSB
+		st.Addr = selDev.Serial
+		if kd, ok := m.known[selDev.Serial]; ok {
+			st.Model, st.SN, st.Android = kd.Model, kd.Serial, kd.Android
+		} else if ip := strings.SplitN(selDev.Serial, ":", 2)[0]; strings.Contains(selDev.Serial, ":") {
+			if kd, ok := m.knownByIP(ip); ok {
+				st.Model, st.SN, st.Android = kd.Model, kd.Serial, kd.Android
+			}
+		}
+		st.Title = "即将投屏的设备"
+		st.Dot = "ok"
+		st.CanDisconnect = !m.busy && !m.running
+	} else {
+		// 没有选中设备
+		if m.wifiCount() > 1 {
+			st.Undecided = true
+			st.Title = "多台设备在线"
+			st.Dot = "warn"
+		} else {
+			st.Title = "暂无设备"
+			st.Dot = "none"
+		}
+		st.CanConnect = !m.busy && !m.running && !m.devicesOnline()
 	}
-	st.CanConnect = !m.busy && !m.running && !st.Connected
-	st.CanDisconnect = !m.busy && !m.running && st.Connected
 
 	usb := USBState{Busy: m.busy, Present: false}
 	for _, d := range m.devices {
@@ -815,9 +924,54 @@ func (m *Model) snapshot() Snapshot {
 		rows = append(rows, row)
 	}
 
+	// ---- 局域网分组：纯无线设备列表（在线优先） ----
+	var lanRows []LanRow
+	for _, r := range m.merged {
+		if r.wifi == nil {
+			continue
+		}
+		w := r.wifi
+		lr := LanRow{
+			Addr:    w.Serial,
+			Online:  w.Online(),
+			State:   w.State,
+			Title:   m.displayName(*w),
+			Current: w.Serial == m.active && w.Online(), // 当前投屏目标才绿字
+		}
+		sub := []string{}
+		if kd, ok := m.known[w.Serial]; ok {
+			lr.SN = kd.Serial
+			if kd.Model != "" {
+				sub = append(sub, kd.Model)
+			}
+			if kd.Serial != "" {
+				sub = append(sub, "SN "+kd.Serial)
+			}
+			if kd.Android != "" {
+				sub = append(sub, "Android "+kd.Android)
+			}
+		} else if ip := strings.SplitN(w.Serial, ":", 2)[0]; strings.Contains(w.Serial, ":") {
+			if kd, ok := m.knownByIP(ip); ok {
+				lr.SN = kd.Serial
+				if kd.Model != "" {
+					sub = append(sub, kd.Model)
+				}
+				if kd.Serial != "" {
+					sub = append(sub, "SN "+kd.Serial)
+				}
+				if kd.Android != "" {
+					sub = append(sub, "Android "+kd.Android)
+				}
+			}
+		}
+		lr.Sub = strings.Join(sub, " · ")
+		lanRows = append(lanRows, lr)
+	}
+
 	return Snapshot{
 		Version: appVersion,
 		Status:  st,
+		LanRows: lanRows,
 		USB:     usb,
 		Quality: QualityState{
 			MaxSize: m.prefs.MaxSize, Bitrate: m.prefs.Bitrate, Codec: m.prefs.Codec,
@@ -836,6 +990,27 @@ func (m *Model) snapshot() Snapshot {
 		Busy:     m.busy,
 		Record:   rec,
 	}
+}
+
+// wifiCount 在线无线设备数（=有 wifi 且 online 的行数）
+func (m *Model) wifiCount() int {
+	n := 0
+	for _, r := range m.merged {
+		if r.wifi != nil && r.wifi.Online() {
+			n++
+		}
+	}
+	return n
+}
+
+// devicesOnline 是否有任何在线设备
+func (m *Model) devicesOnline() bool {
+	for _, d := range m.devices {
+		if d.Online() {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Model) wifiRows() []merged {
