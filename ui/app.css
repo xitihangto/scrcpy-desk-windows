@@ -37,7 +37,7 @@ html, body {
 .app {
   display: flex;
   height: 100vh;
-  padding: 14px;
+  padding: 14px 14px 15px 14px;
   gap: 14px;
 }
 
@@ -188,7 +188,10 @@ html, body {
   line-height: 1.5;
 }
 .hint .dot { margin-top: 4px; flex: 0 0 auto; }
-#hintText { word-break: break-word; }
+#hintText {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  flex: 1 1 auto; min-width: 0;
+}
 .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
 .dot-warn { background: var(--warn); }
 .dot-accent { background: var(--accent); }
@@ -197,11 +200,10 @@ html, body {
 /* ---------- 右栏 ---------- */
 
 .col-right {
-  flex: 1; min-width: 0;
+  flex: 1; min-width: 0; min-height: 0;
   display: flex; flex-direction: column;
   gap: 12px;
-  overflow-y: auto;
-  scrollbar-width: thin;
+  overflow: hidden;   /* 整栏不滚动：高度不准时由日志框弹性吸收 */
 }
 
 .toolbar {
@@ -317,7 +319,7 @@ html, body {
 
 .launch-hint { text-align: center; font-size: 10.5px; color: var(--text-2); margin-top: -6px; }
 
-.log-group { flex: 1; min-height: 160px; }
+.log-group { flex: 1; min-height: 0; overflow: hidden; }
 .log {
   flex: 1;
   margin: 0; padding: 10px;
@@ -326,7 +328,7 @@ html, body {
   color: #3A3A3C;
   overflow-y: auto;
   white-space: pre-wrap; word-break: break-all;
-  min-height: 150px;
+  min-height: 0;
   user-select: text;
 }
 
@@ -350,7 +352,7 @@ html, body {
 }
 .modal-title { font-size: 13px; font-weight: 700; margin-bottom: 8px; }
 .modal-body { font-size: 11.5px; color: var(--text-2); line-height: 1.6; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; position: relative; }
 
 /* ---------- 快捷操作弹窗 ---------- */
 .shortcut-card { width: 360px; }
@@ -446,3 +448,54 @@ html, body {
   transition: transform .16s cubic-bezier(.3,1.4,.5,1);
 }
 .about-github:active { transform: scale(.98); }
+
+/* ---------- 已选胶囊：浅彩呼吸渐变 + 2px 彩色流转边框 ---------- */
+.picked-capsule {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  font-family: inherit;
+  font-size: 11.5px; font-weight: 600;   /* 与 .pill 一致 */
+  color: rgba(0,0,0,.86);
+  padding: 5px 9px;                      /* 与 .pill 一致 */
+  border-radius: var(--radius-btn);      /* 8px，与 .pill 一致 */
+  background: rgba(255,255,255,.94);
+  box-shadow: 0 1px 2px rgba(0,0,0,.12); /* 与 .pill 一致 */
+}
+/* 2px 彩色流转边框：用伪元素 conic-gradient 旋转 */
+.picked-capsule::before {
+  content: "";
+  position: absolute; inset: 0;
+  border-radius: var(--radius-btn);
+  padding: 2px;                    /* 边框粗细 */
+  background: conic-gradient(from 0deg,
+      rgb(92,107,242), rgb(230,89,191), rgb(77,204,179), rgb(92,107,242));
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+          mask-composite: exclude;
+  animation: picked-spin 3s linear infinite;
+  pointer-events: none;
+}
+@keyframes picked-spin {
+  to { --a: 360deg; }
+}
+/* conic-gradient 无法直接用 keyframes 转，用 filter hue-rotate 近似"流转" */
+.picked-capsule::before {
+  animation: picked-hue 4s linear infinite;
+}
+@keyframes picked-hue {
+  from { filter: hue-rotate(0deg); }
+  to   { filter: hue-rotate(360deg); }
+}
+
+/* 快捷面板底部提示文字 */
+.shortcut-note {
+  font-size: 11.5px;
+  letter-spacing: 0.5px;
+  color: #ff4f66;                 /* 粉 */
+  position: absolute;
+  left: 50%; top: 50%;
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
+  pointer-events: none;
+}

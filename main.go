@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"strconv"
 	"time"
 
 	webview2 "github.com/jchv/go-webview2"
@@ -29,10 +30,17 @@ var uiFS embed.FS
 //	release      → 日志放 %APPDATA%\ScrcpyDesk\
 var buildChannel = "dev"
 
+// defaultDemo 编译注入：双击即模拟 N 台
+var defaultDemo = "0"
+
+
 func main() {
 	debug := flag.Bool("debug", false, "打开 WebView2 调试（右键菜单 / devtools）")
 	serve := flag.Bool("serve", false, "不建窗口，改用本地 HTTP + 默认浏览器（WebView2 缺失时的兜底）")
 	allowVirtual := flag.Bool("allow-virtual-nic", false, "仅调试：放行虚拟网卡（虚拟机内测试用，正式使用不要带）")
+	defDemoN := 0
+	if v, err := strconv.Atoi(defaultDemo); err == nil { defDemoN = v }
+	demoN := flag.Int("demo", defDemoN, "演示模式：模拟 N 台在线设备")
 	flag.Parse()
 
 	netprobe.AllowVirtual = *allowVirtual
@@ -44,17 +52,20 @@ func main() {
 
 	st := store.Open()
 	if buildChannel != "release" {
-		// 测试版：日志直接落到桌面，方便拖取
-		st.UseDesktopLog("ScrcpyDesk-测试日志.log")
+		// 测试版：日志落到 exe 同目录（= 宿主共享桌面目录），宿主可直接读
+		if exe, err := os.Executable(); err == nil {
+			st.SetLogDir(filepath.Dir(exe), "ScrcpyDesk-测试日志.log")
+		}
 	}
 	model := NewModel(st, nil)
+	model.demoN = *demoN
 	if *serve {
 		runServe(model, html)
 		return
 	}
 
-	// 逻辑尺寸 1010x760，按系统 DPI 换算成物理像素再建窗口
-	winW, winH := scaledWindowSize(1010, 760)
+	// 初始窗口 = 1900x1400 物理
+	winW, winH := scaledWindowSizeNoClamp(1900, 1376)
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     *debug,
@@ -78,6 +89,13 @@ func main() {
 	if hwnd := w.Window(); hwnd != nil {
 		setWindowIcon(hwnd, joinPath(exeDir(), "Resources", "icon.ico"))
 		model.setHWND(hwnd)
+		// 窗口布局稳定后记录初始总尺寸（供 fitWindow 用），再锁最小尺寸
+		time.AfterFunc(800*time.Millisecond, func() {
+			model.captureInitSize()
+			if w, h := windowRectPhysical(hwnd); w > 0 && h > 0 {
+				setMinWindowSize(hwnd, w, h) // 用稳定后的总尺寸当最小
+			}
+		})
 	}
 
 	// 绑定必须早于页面加载：晚绑的话页面里的 window.host 是 undefined，

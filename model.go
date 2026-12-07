@@ -17,7 +17,7 @@ import (
 	"scrcpydesk/internal/store"
 )
 
-const appVersion = "0.1.3"
+const appVersion = "0.1.4"
 
 // ---------- 发给前端的状态 ----------
 
@@ -143,6 +143,9 @@ type Model struct {
 	active    string // 当前选中的 serial
 
 	hwnd unsafe.Pointer // 主窗口句柄（自适应高度用）
+	demoN int           // >0：演示模式
+	animSeq int         // 窗口高度动画序号（防并发动画打架）
+	initW, initH int32  // 初始窗口总尺寸（像素），fitWindow 以此为准
 
 	emit     func(string)
 	emitMu   sync.Mutex
@@ -178,6 +181,10 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 // Run 主循环：每 2 秒刷新一次
 func (m *Model) Run() {
 	m.logf("Scrcpy Desk %s 启动（%s）", appVersion, runtime.GOARCH)
+	if m.demoN > 0 {
+		m.runDemo(m.demoN)
+		return
+	}
 	m.logDiagnostics()
 	m.refreshDevices(true)
 	m.flush()
@@ -624,13 +631,13 @@ func (m *Model) setHint(text, tone string) {
 // deriveHint 按优先级推导底部文案（与 macOS 版的 updateHint 保持一致）
 func (m *Model) deriveHint() (string, string) {
 	if m.running {
-		return "投屏运行中，关闭投屏窗口即可结束", "accent"
+		return "投屏中，关闭投屏窗口即结束", "accent"
 	}
 	if m.busy {
 		return "正在处理…", "warn"
 	}
 	if m.paused {
-		return "已重置，点「开始探测」或重启 App 重新开始", "warn"
+		return "已重置，点「重新探测」重新开始", "warn"
 	}
 	if m.notice != "" && time.Since(m.noticeAt) < 6*time.Second {
 		return m.notice, m.hintTone
@@ -717,13 +724,19 @@ func (m *Model) resetAll() {
 	m.log = nil
 	m.mu.Unlock()
 
-	// ③ 窗口恢复初始高度（重置 = 回到刚安装的大小）
+	// ③ 窗口恢复初始尺寸（重置 = 回到刚安装的大小，用记录的初始总尺寸）
 	m.mu.Lock()
 	hwnd := m.hwnd
+	iw, ih := m.initW, m.initH
 	m.mu.Unlock()
 	if hwnd != nil {
-		_, physH := scaledWindowSize(1010, 760)
-		resizeWindowHeight(hwnd, int(physH))
+		if iw <= 0 || ih <= 0 {
+			w, h := windowRectPhysical(hwnd)
+			iw, ih = int32(w), int32(h)
+		}
+		if iw > 0 && ih > 0 {
+			resizeWindowSize(hwnd, int(iw), int(ih))
+		}
 	}
 
 	// ④ 停止自动行为，直到用户手动恢复
@@ -778,6 +791,24 @@ func (m *Model) setHWND(h unsafe.Pointer) {
 	m.mu.Unlock()
 }
 
+// captureInitSize 在窗口布局稳定后记录初始总尺寸（作为 fitWindow 基准）
+func (m *Model) captureInitSize() {
+	m.mu.Lock()
+	hwnd := m.hwnd
+	m.mu.Unlock()
+	if hwnd == nil {
+		return
+	}
+	w, h := windowRectPhysical(hwnd)
+	if w <= 0 || h <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.initW, m.initH = int32(w), int32(h)
+	m.mu.Unlock()
+	m.logf("📏 记录初始窗口总尺寸 = %dx%d", w, h)
+}
+
 // fitWindow 按设备行/局域网行数量调整窗口高度（行数 >1 时增高，叠加）。
 // 与 macOS 的 fitWindowToRows 逻辑一致。
 func (m *Model) fitWindow() {
@@ -787,20 +818,64 @@ func (m *Model) fitWindow() {
 		return
 	}
 	devRows := len(m.merged)
-	lanRows := 0
-	for _, r := range m.merged {
-		if r.wifi != nil {
-			lanRows++
-		}
-	}
 	hwnd := m.hwnd
+	initW, initH := m.initW, m.initH
 	m.mu.Unlock()
 
-	extra := max0(devRows-1) + max0(lanRows-1)
-	logical := 760 + extra*42 // 逻辑像素：基准 760 + 每多一行 42
-	_, physH := scaledWindowSize(1010, logical)
-	resizeWindowHeight(hwnd, int(physH))
+	if hwnd == nil {
+		return
+	}
+	if initW == 0 || initH == 0 {
+		// 还没 capture 到稳定尺寸 → 用当前窗口尺寸兜底并锁定
+		w, h := windowRectPhysical(hwnd)
+		initW, initH = int32(w), int32(h)
+		m.mu.Lock()
+		m.initW, m.initH = initW, initH
+		m.mu.Unlock()
+	}
+	// 前 3 行 = 初始尺寸；≥4 行起在初始总高上加行（每行 72 物理）
+	extra := max0(devRows - 3)
+	targetH := int(initH) + extra*72
+	m.logf("📐 fitWindow: 设备行=%d extra=%d 初始=%dx%d 目标总高=%d", devRows, extra, initW, initH, targetH)
+	m.animateWindowHeight(hwnd, int(initW), targetH)
 }
+
+// animateWindowHeight 把窗口高度从当前值平滑过渡到 targetH（约 220ms、每帧几像素）
+func (m *Model) animateWindowHeight(hwnd unsafe.Pointer, totalW, targetH int) {
+	_, curH := windowRectPhysical(hwnd)
+	if curH == targetH {
+		resizeWindowSize(hwnd, totalW, targetH)
+		return
+	}
+	// 记录本次动画的 token，期间有新动画则中止旧的
+	m.mu.Lock()
+	m.animSeq++
+	seq := m.animSeq
+	m.mu.Unlock()
+
+	go func() {
+		const frames = 30   // 帧数
+		const tick = 17     // ms/帧（约 500ms 总时长）
+		startH := curH
+		for i := 1; i <= frames; i++ {
+			m.mu.Lock()
+			if seq != m.animSeq || m.hwnd == nil {   // 有新动画或窗口没了 → 中止
+				m.mu.Unlock()
+				return
+			}
+			m.mu.Unlock()
+			// easeOutCubic 缓动
+			t := float64(i) / float64(frames)
+			eased := 1 - pow3(1-t)
+			h := startH + int(float64(targetH-startH)*eased)
+			resizeWindowSize(hwnd, totalW, h)
+			time.Sleep(tick * time.Millisecond)
+		}
+		resizeWindowSize(hwnd, totalW, targetH)
+	}()
+}
+
+func pow3(x float64) float64 { return x * x * x }
 
 func max0(v int) int {
 	if v < 0 {
@@ -1044,4 +1119,40 @@ func sortStrings(in []string) []string {
 	out := append([]string{}, in...)
 	sort.Strings(out)
 	return out
+}
+
+
+// runDemo 演示：造 N 台在线无线设备
+func (m *Model) runDemo(n int) {
+	type fixture struct{ sn, brand, model, android, ip, market string }
+	pool := []fixture{
+		{"FPP0221914004477", "HUAWEI", "ABR-AL00", "12", "192.168.1.34", "HUAWEI P50"},
+		{"8f3a2b1c", "Xiaomi", "23013RK75C", "14", "192.168.1.51", "Xiaomi 13"},
+		{"8048701117040", "SHARP", "LCD-xxDEM6A", "7.0.0", "192.168.1.62", "SHARP LCD-xxDEM6A"},
+		{"ZY22abcxyz", "motorola", "XT2243-2", "13", "192.168.1.73", "moto X40"},
+		{"R58NABCDEFG", "samsung", "SM-S918B", "14", "192.168.1.84", "Galaxy S23 Ultra"},
+	}
+	if n > len(pool) { n = len(pool) }
+	m.mu.Lock()
+	m.devices = nil
+	m.known = map[string]store.KnownDevice{}
+	for i := 0; i < n; i++ {
+		f := pool[i]
+		m.devices = append(m.devices, adb.Device{Serial: f.ip + ":5555", State: "device", IsUSB: false, Model: f.model, Product: f.model})
+		m.known[f.sn] = store.KnownDevice{Serial: f.sn, Brand: f.brand, Model: f.model, Market: f.market, Android: f.android, LastIP: f.ip}
+	}
+	m.merged = m.buildMerged(m.devices)
+	if len(m.devices) > 0 { m.active = m.devices[0].Serial }
+	m.mu.Unlock()
+	m.logf("🧪 DEMO：模拟 %d 台在线设备", n)
+	m.flush()
+	time.AfterFunc(1500*time.Millisecond, func() { m.fitWindow() })
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stopCh: return
+		case <-t.C: m.flush()
+		}
+	}
 }

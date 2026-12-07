@@ -82,6 +82,13 @@ func Open() *Store {
 
 func (s *Store) path(name string) string { return filepath.Join(s.dir, name) }
 
+// SetLogDir 把日志文件固定到指定目录（调试：放 exe 同目录，宿主可直接读）
+func (s *Store) SetLogDir(dir, name string) {
+	s.mu.Lock()
+	s.logPath = filepath.Join(dir, name)
+	s.mu.Unlock()
+}
+
 // UseDesktopLog 把日志文件改到桌面，方便测试时直接拖取
 func (s *Store) UseDesktopLog(name string) {
 	if dir := DesktopDir(); dir != "" {

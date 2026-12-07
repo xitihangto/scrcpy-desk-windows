@@ -33,6 +33,7 @@ let logAutoScroll = true;
 // ---------- 图标 ----------
 const ICON_USB = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#EB9933" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="2.5" width="7" height="6" rx="1.6"/><path d="M12 8.5v4"/><path d="M12 12.5c-2.4 0-3.6 1.6-3.6 3.4 0 1 .3 1.8.9 2.6"/><path d="M12 12.5c2.4 0 3.6 1.6 3.6 3.4 0 1-.3 1.8-.9 2.6"/><path d="M9.3 20.5h5.4"/></svg>`;
 const ICON_WIFI = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#5C6BF2" stroke-width="2.2" stroke-linecap="round"><path d="M3 9a16 16 0 0 1 18 0"/><path d="M6.5 12.5a11 11 0 0 1 11 0"/><path d="M10 16a6 6 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1.2" fill="#5C6BF2" stroke="none"/></svg>`;
+const ICON_REFRESH = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#1f2328" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:3px"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`;
 const ICON_NONE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#DE5257" stroke-width="2.2" stroke-linecap="round"><rect x="7" y="2" width="10" height="20" rx="2.4"/><path d="M4 4l16 16"/></svg>`;
 
 function toneClass(tone) {
@@ -62,7 +63,7 @@ function renderStatus(s) {
   $("cardStatus").innerHTML = `
     <div class="card-head"><span class="dot" style="background:${dotColor}"></span>
       <span>${esc(st.title)}</span><span class="spacer"></span>
-      <button class="pill hero-redetect" id="btnRedetect">重新探测</button></div>
+      <button class="pill hero-redetect" id="btnRedetect">${ICON_REFRESH}重新探测</button></div>
     ${body}`;
   $("btnRedetect").onclick = () => send({ cmd: "redetect" });
 }
@@ -96,6 +97,7 @@ function renderAbout(s) {
       <div class="about-bullets">
         <div class="about-bullet"><i>✓</i><span>局域网探测 + mDNS，没连也能认出是哪台</span></div>
         <div class="about-bullet"><i>✓</i><span>品牌型号、画质参数、上次 IP 自动记住</span></div>
+        <div class="about-bullet"><i>✓</i><span>USB 插线自动切无线，拔线后照常投</span></div>
       </div>
     </div>
     <div class="about-foot">@xitihangto · scrcpy 3.3.3 · Apache-2.0</div>
@@ -122,7 +124,12 @@ function renderRows(s) {
       r.wifi ? `<span class="tag tag-wifi">WiFi 在线</span>` : "",
       !r.usb && !r.wifi ? `<span class="tag tag-bad">${esc(r.state)}</span>` : "",
     ].join("");
-    const pick = r.canPick ? `<button class="pill" data-pick="${esc(s.rows.indexOf(r) >= 0 ? r.addr : "")}">选用</button>` : "";
+    let pick = "";
+    if (r.picked) {
+      pick = `<span class="picked-capsule">已选</span>`;
+    } else if (r.canPick) {
+      pick = `<button class="pill" data-pick="${esc(r.addr)}">选用</button>`;
+    }
     return `<div class="row">
       <div class="row-icons ${single ? "single" : ""}">${icons}</div>
       <div class="row-main">
@@ -145,22 +152,6 @@ function renderRows(s) {
   });
 }
 
-function renderScan(s) {
-  const rows = s.lanRows || [];
-  const box = $("lanRows");
-  if (!rows.length) {
-    // 初始态：无设备/重置后
-    box.innerHTML = `<div class="lan-empty">未发现在线设备</div>`;
-    return;
-  }
-  box.innerHTML = rows.map((r) => `
-    <div class="lan-row">
-      <div class="lan-main">
-        <div class="lan-title">${esc(r.title)}${r.current ? '<span class="lan-current">当前选定</span>' : ""}</div>
-        <div class="lan-sub">${esc(r.addr)}${r.sub ? " · " + esc(r.sub) : ""}</div>
-      </div>
-    </div>`).join("");
-}
 
 const SIZE_OPTS = [["0", "原生"], ["1920", "1920"], ["1600", "1600"], ["1280", "1280"], ["1024", "1024"]];
 
@@ -255,7 +246,6 @@ function render(s) {
   renderQuality(s);
   renderAbout(s);
   renderRows(s);
-  renderScan(s);
   renderParams(s);
   renderLaunch(s);
   renderChip(s);
@@ -371,7 +361,7 @@ function openShortcuts() {
       } else {
         send({ cmd: "keyevent", key: b.dataset.label, value: parseInt(b.dataset.code) });
       }
-      closeShortcuts();
+      // 点按钮只发命令，不关闭弹窗；关闭用「关闭」按钮
     };
   });
 }
