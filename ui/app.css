@@ -34,6 +34,17 @@ html, body {
   user-select: none;
 }
 
+/* 标题栏与内容区之间的极细分隔线（贯穿窗口、随窗口宽度自适应） */
+body::before {
+  content: "";
+  position: fixed;
+  top: 0; left: 0; right: 0;
+  height: 1px;
+  background: #D8D8DC;
+  z-index: 9999;
+  pointer-events: none;
+}
+
 .app {
   display: flex;
   height: 100vh;
@@ -314,7 +325,8 @@ html, body {
   padding: 11px;
   border-radius: var(--radius-launch);
   background: linear-gradient(180deg, #5C6BF2, #4A57DB);
-  box-shadow: 0 4px 14px rgba(92,107,242,.28);
+  /* 去掉外发光晕染：低显存/GPU 异常时半透明阴影会被渲染成黑圈 */
+  box-shadow: none;
   transition: filter .14s;
 }
 .launch:hover { filter: brightness(.9); }
