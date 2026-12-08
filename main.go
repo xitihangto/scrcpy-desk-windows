@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"strconv"
 	"time"
 
 	webview2 "github.com/jchv/go-webview2"
@@ -30,17 +29,12 @@ var uiFS embed.FS
 //	release      → 日志放 %APPDATA%\ScrcpyDesk\
 var buildChannel = "dev"
 
-// defaultDemo 编译注入：双击即模拟 N 台
-var defaultDemo = "0"
 
 
 func main() {
 	debug := flag.Bool("debug", false, "打开 WebView2 调试（右键菜单 / devtools）")
 	serve := flag.Bool("serve", false, "不建窗口，改用本地 HTTP + 默认浏览器（WebView2 缺失时的兜底）")
 	allowVirtual := flag.Bool("allow-virtual-nic", false, "仅调试：放行虚拟网卡（虚拟机内测试用，正式使用不要带）")
-	defDemoN := 0
-	if v, err := strconv.Atoi(defaultDemo); err == nil { defDemoN = v }
-	demoN := flag.Int("demo", defDemoN, "演示模式：模拟 N 台在线设备")
 	flag.Parse()
 
 	netprobe.AllowVirtual = *allowVirtual
@@ -58,7 +52,6 @@ func main() {
 		}
 	}
 	model := NewModel(st, nil)
-	model.demoN = *demoN
 	if *serve {
 		runServe(model, html)
 		return

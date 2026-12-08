@@ -226,7 +226,21 @@ func (m *Model) scanLAN() {
 		return
 	}
 	m.scan = ScanState{Phase: "扫描中 …", Running: true}
+	m.scanStage = "scanning"
+	m.scanStartAt = time.Now()
+	// 进探测态：清空设备列表、禁止 prune/自动重连（与 macOS 一致）
+	m.redetecting = true
+	m.progressFilling = false
+	m.devices = nil
+	m.active = ""          // 1 号卡也清空，扫描期间显示默认状态
+	m.merged = nil
+	m.rawScanned = 0
+	m.scanShown = 0
+	m.scanStartAt = time.Now()
+	m.display75At = time.Time{}
 	m.mu.Unlock()
+	m.startScanDisplayTicker()
+	m.flush()
 
 	ifaces := netprobe.LocalIPv4s()
 	if len(ifaces) == 0 {
@@ -248,19 +262,63 @@ func (m *Model) scanLAN() {
 	if m.record != nil && m.record.Port != 0 {
 		port = m.record.Port
 	}
-	hits := netprobe.Scan(ifc.Prefix, port, func(done, total int) {
+	m.mu.Lock()
+	m.scanTotalUI = 254
+	m.mu.Unlock()
+	// 文案与 macOS 一致：无命中时"扫描 x.x.x.1-254 的 5555 …"，有命中时"发现 N 个 adb 端口，继续扫…"
+	m.mu.Lock()
+	m.scan.Phase = fmt.Sprintf("扫描 %s.1-254 的 %d …", ifc.Prefix, port)
+	m.mu.Unlock()
+	m.flush()
+	hits := netprobe.Scan(ifc.Prefix, port, func(done, total, found int) {
 		m.mu.Lock()
-		m.scan.Progress = float64(done) / float64(total)
-		m.scan.Phase = fmt.Sprintf("已扫 %d/%d", done, total)
+		m.rawScanned = done
+		m.scanTotalUI = total
+		if found > 0 {
+			m.scan.Phase = fmt.Sprintf("发现 %d 个 adb 端口，继续扫…", found)
+		}
 		m.mu.Unlock()
 		m.flush()
 	})
 
-	// 命中后逐个 adb connect + 读机型
+	// 先补完进度条（2 秒节奏 + 0.25s 停留），再进入识别阶段
+	m.mu.Lock()
+	m.scan.Running = false
+	m.mu.Unlock()
+	m.finishScanProgress()
+
+	// 进度条走完之后，才切到「正在识别 N 台设备」
 	var found []string
+	if len(hits) > 0 {
+		m.mu.Lock()
+		m.scan.Phase = fmt.Sprintf("正在识别 %d 台设备", len(hits))
+		m.showFinishing = false      // 立刻从「正在结束扫描」切过来
+		m.scanStage = "identifying"
+		m.mu.Unlock()
+		m.flush()
+	}
+	identifyStart := time.Now()
 	for _, h := range hits {
 		addr := fmt.Sprintf("%s:%d", h.IP, port)
-		if m.adb.Connect(addr) {
+		m.logf("识别 %s …", addr)
+		// 先断开旧 transport：WiFi 已断时 adb server 里可能还留着僵尸连接，
+		// 不先断会"连上"旧记录，导致刚断网也能识别出设备
+		m.adb.Disconnect(addr)
+		connected := m.adb.Connect(addr)
+		// 关键：connect 成功不代表真在线（WiFi 刚断时会返回 already connected）。
+		// 必须再查 adb devices，确认状态是 device 才算识别成功。
+		online := false
+		if connected {
+			if list, err := m.adb.Devices(); err == nil {
+				for _, d := range list {
+					if d.Serial == addr && d.Online() {
+						online = true
+					}
+				}
+			} else {
+			}
+		}
+		if online {
 			meta := m.adb.FetchMeta(addr)
 			if meta.SN != "" {
 				m.mu.Lock()
@@ -268,24 +326,51 @@ func (m *Model) scanLAN() {
 					Model: meta.Model, Market: meta.Market, Android: meta.Android, LastIP: h.IP}
 				m.mu.Unlock()
 				found = append(found, addr)
-				m.logf("✅ 发现 %s（%s）", m.displayName(adb.Device{Serial: addr, State: "device"}), meta.Model)
+				m.logf("→ %s（device）", m.displayName(adb.Device{Serial: addr, State: "device"}))
 			}
+		} else {
+			m.logf("→ 端口未开或已离线")
 		}
 	}
 	m.st.SaveKnown(m.known)
 
-	m.mu.Lock()
-	m.scan.Running = false
+	// 「正在识别 N 台设备」至少停留 1 秒
+	if el := time.Since(identifyStart).Seconds(); el < 1.0 {
+		time.Sleep(time.Duration((1.0 - el) * float64(time.Second)))
+	}
 	if len(found) == 0 {
+		m.mu.Lock()
 		m.scanFound = 0
-	} else if len(found) == 1 {
+		m.scan.Phase = "没发现设备"
+		m.redetecting = false
+		m.progressFilling = false
+		m.scanStage = ""
+		m.mu.Unlock()
+		m.setHint("局域网没扫到设备，请解锁手机", "warn")
+		m.logf("探测结束：0 台")
+		m.flush()
+		return
+	}
+	m.mu.Lock()
+	if len(found) == 1 {
 		m.scanFound = 1
 		m.active = found[0]
 	} else {
 		m.scanFound = len(found)
 	}
+	// 用扫描结果直接构建设备列表（以扫描为准，不依赖 adb 里的残留记录）
+	devs := make([]adb.Device, 0, len(found))
+	for _, addr := range found {
+		devs = append(devs, adb.Device{Serial: addr, State: "device", IsUSB: false})
+	}
+	m.devices = devs
+	m.merged = m.buildMerged(devs)
+	m.redetecting = false
+	m.progressFilling = false
+	m.scanStage = ""
 	m.mu.Unlock()
-	m.refreshDevices(false)
+	// 扫描结果为准：不再 refreshDevices，否则 adb 里的残留 transport 会把
+	// 刚扫描为空的结果又填回来（"幽灵设备"）。设备列表已由识别阶段写入。
 	m.flush()
 }
 
@@ -410,11 +495,50 @@ func (m *Model) startMirror() {
 	m.hint = "投屏运行中，关闭投屏窗口即可结束"
 	m.hintTone = "accent"
 	m.mu.Unlock()
-	m.logf("$ scrcpy %s", strings.Join(args, " "))
+	// 只记录"用户关心"的参数，不打印原始命令行
+	paramParts := []string{}
+	if m.prefs.MaxSize == "0" {
+		paramParts = append(paramParts, "📐 原生分辨率")
+	} else {
+		paramParts = append(paramParts, "📐 "+m.prefs.MaxSize)
+	}
+	paramParts = append(paramParts, "📊 "+m.prefs.Bitrate)
+	if m.prefs.Codec == "h265" {
+		paramParts = append(paramParts, "🎞 H.265")
+	} else {
+		paramParts = append(paramParts, "🎞 H.264")
+	}
+	if m.prefs.FPS == "0" {
+		paramParts = append(paramParts, "⚡ 不限帧率")
+	} else {
+		paramParts = append(paramParts, "⚡ "+m.prefs.FPS+"FPS")
+	}
+	if m.prefs.NoAudio {
+		paramParts = append(paramParts, "🔇 静音")
+	}
+	if m.prefs.Fullscreen {
+		paramParts = append(paramParts, "🖥 全屏")
+	}
+	if m.prefs.StayAwake {
+		paramParts = append(paramParts, "☕ 保持唤醒")
+	}
+	if m.prefs.TurnScreenOff {
+		paramParts = append(paramParts, "🌙 启动即熄屏")
+	}
+	via := "无线"
+	if isUSB {
+		via = "USB"
+	}
+	m.logf("🚀 开始投屏（%s %s）", via, serial)
+	m.logf("   %s", strings.Join(paramParts, " · "))
 	m.flush()
 
 	r, err := scrcpy.Start(m.scrcpyExe, args, env,
-		func(line string) { m.logf("%s", line) },
+		func(line string) {
+			if friendly, ok := friendlyScrcpyLine(line); ok {
+				m.logf("%s", friendly)
+			}
+		},
 		func(code int) { m.onMirrorExit(code) })
 	if err != nil {
 		m.mu.Lock()
@@ -456,9 +580,9 @@ func (m *Model) onMirrorExit(code int) {
 	if manual {
 		m.logf("已停止投屏")
 	} else if code == 0 {
-		m.logf("投屏结束（exit 0）")
+		m.logf("⏹ 投屏已结束")
 	} else {
-		m.logf("⚠️ 投屏意外中断（exit %d）：设备或链路掉线", code)
+		m.logf("⚠️ 投屏意外中断：设备或链路掉线")
 		m.setHint("投屏中断（设备或链路掉线）", "warn")
 	}
 	m.flush()
@@ -537,4 +661,136 @@ func (m *Model) toggleRotation() {
 	} else {
 		m.logf("🔄 已切竖屏")
 	}
+}
+
+// startScanDisplayTicker 显示进度钟：scanShown 平滑追赶 rawScanned（减速曲线），
+// 并记录显示值到达 75% 的时刻。
+func (m *Model) startScanDisplayTicker() {
+	m.mu.Lock()
+	if m.displayTickerOn {
+		m.mu.Unlock()
+		return
+	}
+	m.displayTickerOn = true
+	total := m.scanTotalUI
+	if total <= 0 {
+		total = 254
+	}
+	m.scanStartAt = time.Now()
+	m.mu.Unlock()
+
+	// 进度条固定 2 秒走完 0→100%（不跟真实扫描进度），尾部减速（easeOut）
+	go func() {
+		startAt := time.Now()
+		for {
+			m.mu.Lock()
+			if !m.displayTickerOn {
+				m.mu.Unlock()
+				return
+			}
+			t := time.Since(startAt).Seconds() / 2.0
+			if t > 1 {
+				t = 1
+			}
+			eased := 1 - (1-t)*(1-t)
+			v := int(float64(total) * eased)
+			if v < 1 {
+				v = 1
+			}
+			if v > total {
+				v = total
+			}
+			m.scanShown = v
+			m.scan.Progress = float64(v) / float64(total)
+			// 进度条视觉到 75% 立刻切「正在结束扫描」
+			if m.display75At.IsZero() && v >= int(float64(total)*0.75) {
+				m.display75At = time.Now()
+				m.showFinishing = true
+			}
+			done := t >= 1
+			m.mu.Unlock()
+			m.flush()
+			if done {
+				m.mu.Lock()
+				m.displayTickerOn = false
+				m.mu.Unlock()
+				return
+			}
+			time.Sleep(16 * time.Millisecond)
+		}
+	}()
+}
+
+// finishScanProgress 扫描真结束：剩余进度按"整条 2 秒"的节奏补完（减速），
+// 100% 停留 0.25 秒再收起。保证视觉上永远是完整的 2 秒过程。
+func (m *Model) finishScanProgress() {
+	m.mu.Lock()
+	m.displayTickerOn = false
+	m.progressFilling = true
+	m.scanStage = "finishing"
+	total := m.scanTotalUI
+	if total <= 0 {
+		total = 254
+	}
+	cur := m.scanShown
+	elapsed := time.Since(m.scanStartAt).Seconds()
+	m.mu.Unlock()
+
+	// 0.25 秒停留后收尾
+	holdThenDone := func() {
+		time.Sleep(250 * time.Millisecond)
+		m.mu.Lock()
+		m.scanShown = total
+		m.scan.Progress = 1
+		m.mu.Unlock()
+		m.flush()
+	}
+
+	if cur >= total {
+		holdThenDone()
+		return
+	}
+
+	remainTime := 2.0 - elapsed
+	if remainTime < 0.15 {
+		remainTime = 0.15
+	}
+	steps := int(remainTime / (1.0 / 60.0))
+	if steps < 6 {
+		steps = 6
+	}
+	for i := 1; i <= steps; i++ {
+		f := float64(i) / float64(steps)
+		eased := 1 - (1-f)*(1-f)
+		v := cur + int(float64(total-cur)*eased)
+		m.mu.Lock()
+		m.scanShown = v
+		m.scan.Progress = float64(v) / float64(total)
+		m.mu.Unlock()
+		m.flush()
+		time.Sleep(time.Second / 60)
+	}
+	holdThenDone()
+}
+
+// friendlyScrcpyLine 从 scrcpy 输出里只提取两条对用户有用的信息，其余一律丢弃。
+// （scrcpy 的日志绝大多数是程序员向的，不该出现在用户界面）
+func friendlyScrcpyLine(raw string) (string, bool) {
+	line := strings.TrimSpace(raw)
+	if line == "" {
+		return "", false
+	}
+	// 投屏服务已起来 → 设备名 + Android 版本
+	if i := strings.Index(line, "[server] INFO: Device: "); i >= 0 {
+		return "✅ 投屏已启动：" + line[i+len("[server] INFO: Device: "):], true
+	}
+	// 画面尺寸
+	if i := strings.Index(line, "INFO: Texture: "); i >= 0 {
+		return "📺 画面尺寸 " + line[i+len("INFO: Texture: "):], true
+	}
+	// 致命错误才提示
+	if strings.Contains(line, "ERROR:") {
+		return "❌ " + strings.ReplaceAll(line, "ERROR: ", ""), true
+	}
+	return "", false
 }

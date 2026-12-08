@@ -17,7 +17,7 @@ import (
 	"scrcpydesk/internal/store"
 )
 
-const appVersion = "0.1.4"
+const appVersion = "0.1.5"
 
 // ---------- 发给前端的状态 ----------
 
@@ -71,9 +71,14 @@ type RowState struct {
 }
 
 type ScanState struct {
-	Phase    string  `json:"phase"`
-	Running  bool    `json:"running"`
-	Progress float64 `json:"progress"`
+	Phase     string  `json:"phase"`
+	Running   bool    `json:"running"`
+	Progress  float64 `json:"progress"`
+	Filling   bool    `json:"filling"`   // 扫描结束、进度条还在补到 100%
+	Redetect  bool    `json:"redetect"`  // 探测中（不显示缓存设备）
+	Pending   bool    `json:"pending"`   // 还没扫过（启动初期），避免闪"未检测到设备"
+	Stage     string  `json:"stage"`     // scanning / finishing / identifying / ""
+	Identifying bool  `json:"identifying"` // 识别阶段：进度条改为彩色流动
 }
 
 type Snapshot struct {
@@ -140,10 +145,20 @@ type Model struct {
 	notice    string
 	noticeAt  time.Time
 	scanFound int    // -1 = 还没扫过
+	// 探测进度显示（UI 用）：真实进度写 rawScanned，显示值 scanShown 平滑追赶
+	rawScanned     int
+	scanShown      int
+	scanTotalUI    int
+	scanStartAt    time.Time
+	display75At    time.Time
+	displayTickerOn bool
+	progressFilling bool      // 扫描已结束、进度条还在补到 100%
+	showFinishing   bool      // 补间后才显示「正在结束扫描…」
+	scanStage       string    // 扫描阶段：scanning / finishing / identifying / ""（完成）
+	redetecting     bool      // 扫描期间：不 prune、不显示缓存设备、不自动重连
 	active    string // 当前选中的 serial
 
 	hwnd unsafe.Pointer // 主窗口句柄（自适应高度用）
-	demoN int           // >0：演示模式
 	animSeq int         // 窗口高度动画序号（防并发动画打架）
 	initW, initH int32  // 初始窗口总尺寸（像素），fitWindow 以此为准
 
@@ -164,6 +179,7 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 		stopCh:   make(chan struct{}),
 		hintTone: "warn",
 		emit:     emit,
+		scanFound: -1,      // 还没扫过（避免启动瞬间显示"未检测到设备"）
 	}
 	exe, err := os.Executable()
 	if err == nil {
@@ -181,19 +197,15 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 // Run 主循环：每 2 秒刷新一次
 func (m *Model) Run() {
 	m.logf("Scrcpy Desk %s 启动（%s）", appVersion, runtime.GOARCH)
-	if m.demoN > 0 {
-		m.runDemo(m.demoN)
-		return
-	}
 	m.logDiagnostics()
-	m.refreshDevices(true)
 	m.flush()
 
-	// 启动后如果一台在线设备都没有，自动扫一次局域网（和 macOS 版行为一致）
-	if !m.hasOnlineDevice() {
-		m.logf("启动时没找到在线设备，自动探测局域网…")
-		go m.scanLAN()
-	}
+	// 初始化直接复用「重新探测」的流程（与按钮完全一致），不再单独拼一套
+	m.logf("🚀 启动初始化：重新探测（设备 + 局域网 + USB）…")
+	go func() {
+		m.refreshDevices(false)
+		m.scanLAN()
+	}()
 	t := time.NewTicker(2 * time.Second)
 	for {
 		select {
@@ -396,13 +408,15 @@ func (m *Model) modelOf(serial string) string {
 }
 
 func (m *Model) snOf(serial string) string {
-	if kd, ok := m.known[serial]; ok {
+	if kd, ok := m.known[serial]; ok && kd.Serial != "" {
 		return kd.Serial
 	}
 	if !strings.Contains(serial, ":") {
 		return serial
 	}
-	return ""
+	// TCP 设备：缓存里还没有 SN 时，用 IP 作为稳定 key（不能返回空，
+	// 否则同一台设备在"有缓存/无缓存"两种刷新之间会切换 key，导致列表行反复重建）
+	return serial
 }
 
 // displayName 市场名优先，代号兜底（与 macOS 版一致）
@@ -836,7 +850,6 @@ func (m *Model) fitWindow() {
 	// 前 3 行 = 初始尺寸；≥4 行起在初始总高上加行（每行 72 物理）
 	extra := max0(devRows - 3)
 	targetH := int(initH) + extra*72
-	m.logf("📐 fitWindow: 设备行=%d extra=%d 初始=%dx%d 目标总高=%d", devRows, extra, initW, initH, targetH)
 	m.animateWindowHeight(hwnd, int(initW), targetH)
 }
 
@@ -890,9 +903,11 @@ func (m *Model) snapshot() Snapshot {
 
 	// ---- 1 号卡：当前选中设备的具象化 ----
 	st := StatusState{}
+	// 探测期间（scanning/finishing/identifying）1 号卡保持默认态，等列表一起出现
+	scanningNow := m.scanStage == "scanning" || m.scanStage == "finishing" || m.scanStage == "identifying"
 	// 找 active 对应的在线设备（USB 或 无线）
 	var selDev *adb.Device
-	if m.active != "" {
+	if !scanningNow && m.active != "" {
 		for i := range m.devices {
 			if m.devices[i].Serial == m.active && m.devices[i].Online() {
 				selDev = &m.devices[i]
@@ -946,17 +961,25 @@ func (m *Model) snapshot() Snapshot {
 
 	hint, tone := m.deriveHint()
 
-	// 探测区文案同样由状态推导，避免和设备列表打架
+	// 探测区文案（与 macOS 一致）：扫描中显示过程文案，补间阶段"正在结束扫描…"
 	scan := m.scan
+	scan.Filling = m.progressFilling
+	scan.Redetect = m.redetecting
+	scan.Pending = m.scanFound == -1 && !scan.Running && !m.progressFilling
+	scan.Stage = m.scanStage
+	scan.Identifying = m.scanStage == "identifying"
 	switch {
 	case scan.Running:
-		scan.Phase = fmt.Sprintf("扫描中 %d%%", int(scan.Progress*100))
-	case st.Connected:
-		scan.Phase = "已连上 " + st.Addr
+		// 保留扫描过程文案（scanPhase 由 actions.go 写入）
+		if scan.Phase == "" {
+			scan.Phase = "探测中…"
+		}
+	case m.progressFilling:
+		if m.showFinishing {
+			scan.Phase = "正在结束扫描…"
+		}
 	case m.scanFound == 0:
 		scan.Phase = "没发现设备"
-	default:
-		scan.Phase = "暂无设备"
 	}
 
 	rows := make([]RowState, 0, len(m.merged))
@@ -1122,37 +1145,3 @@ func sortStrings(in []string) []string {
 }
 
 
-// runDemo 演示：造 N 台在线无线设备
-func (m *Model) runDemo(n int) {
-	type fixture struct{ sn, brand, model, android, ip, market string }
-	pool := []fixture{
-		{"FPP0221914004477", "HUAWEI", "ABR-AL00", "12", "192.168.1.34", "HUAWEI P50"},
-		{"8f3a2b1c", "Xiaomi", "23013RK75C", "14", "192.168.1.51", "Xiaomi 13"},
-		{"8048701117040", "SHARP", "LCD-xxDEM6A", "7.0.0", "192.168.1.62", "SHARP LCD-xxDEM6A"},
-		{"ZY22abcxyz", "motorola", "XT2243-2", "13", "192.168.1.73", "moto X40"},
-		{"R58NABCDEFG", "samsung", "SM-S918B", "14", "192.168.1.84", "Galaxy S23 Ultra"},
-	}
-	if n > len(pool) { n = len(pool) }
-	m.mu.Lock()
-	m.devices = nil
-	m.known = map[string]store.KnownDevice{}
-	for i := 0; i < n; i++ {
-		f := pool[i]
-		m.devices = append(m.devices, adb.Device{Serial: f.ip + ":5555", State: "device", IsUSB: false, Model: f.model, Product: f.model})
-		m.known[f.sn] = store.KnownDevice{Serial: f.sn, Brand: f.brand, Model: f.model, Market: f.market, Android: f.android, LastIP: f.ip}
-	}
-	m.merged = m.buildMerged(m.devices)
-	if len(m.devices) > 0 { m.active = m.devices[0].Serial }
-	m.mu.Unlock()
-	m.logf("🧪 DEMO：模拟 %d 台在线设备", n)
-	m.flush()
-	time.AfterFunc(1500*time.Millisecond, func() { m.fitWindow() })
-	t := time.NewTicker(2 * time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-m.stopCh: return
-		case <-t.C: m.flush()
-		}
-	}
-}

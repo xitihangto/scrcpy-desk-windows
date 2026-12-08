@@ -60,11 +60,16 @@ function renderStatus(s) {
       <div class="hero-detail hero-placeholder">暂无型号</div>
       <div class="hero-conn hero-hint-strong">点右上角「重新探测」或插线开始</div>`;
   }
-  $("cardStatus").innerHTML = `
+  const html = `
     <div class="card-head"><span class="dot" style="background:${dotColor}"></span>
       <span>${esc(st.title)}</span><span class="spacer"></span>
-      <button class="pill hero-redetect" id="btnRedetect">${ICON_REFRESH}重新探测</button></div>
+      <button class="hero-redetect" id="btnRedetect" ${(s.scan && (s.scan.running || s.scan.filling || s.scan.redetect || s.scan.pending)) || s.busy ? "disabled" : ""}>${ICON_REFRESH}重新探测</button></div>
     ${body}`;
+  // 内容没变就不重建 DOM：否则每 2 秒重建会把 hover 状态清掉，导致按钮"抽搐"
+  const prev = $("cardStatus").dataset.html || "";
+  if (prev === html) return;
+  $("cardStatus").dataset.html = html;
+  $("cardStatus").innerHTML = html;
   $("btnRedetect").onclick = () => send({ cmd: "redetect" });
 }
 
@@ -112,12 +117,84 @@ function renderHint(s) {
 
 // ---------- 右栏 ----------
 function renderRows(s) {
-  if (!s.rows.length) {
-    $("rows").innerHTML = `<div class="empty-row">${ICON_NONE}<span>未检测到设备</span></div>`;
+  // 三个阶段（与 macOS 一致）：scanning → finishing → identifying，任一阶段都显示探测行
+  const stage = (s.scan && s.scan.stage) || "";
+  const scanning = stage === "scanning" || stage === "finishing" || stage === "identifying"
+                   || (s.scan && (s.scan.running || s.scan.filling || s.scan.pending));
+  // 探测中：显示转圈 + 文案 + 百分比 + 进度条（与 macOS 一致）
+  if (scanning) {
+    const pct = Math.round((s.scan.progress || 0) * 100);
+    const text = s.scan.phase || "正在探测…";
+    // 识别阶段：进度条整条彩色渐变 + 色相流动，不显示百分比
+    const identifying = !!(s.scan && s.scan.identifying);
+    const row = $("rows");
+    const already = row.querySelector(".detecting-row");
+    if (already) {
+      // 关键：探测行已存在时只更新内容，不重建 DOM。
+      // 重建会让 .spin 的 CSS 动画从头开始 → 视觉上"抽搐/倒转"。
+      const t = row.querySelector(".detecting-text");
+      if (t) t.textContent = text;
+      const pctEl = row.querySelector(".detecting-pct");
+      if (identifying) {
+        if (pctEl) pctEl.remove();
+      } else if (pctEl) {
+        pctEl.textContent = pct + "%";
+      }
+      const bar = row.querySelector(".detecting-bar");
+      if (bar) {
+        const isFlow = bar.classList.contains("flow");
+        if (identifying && !isFlow) {
+          bar.classList.add("flow");
+          bar.innerHTML = "";
+        } else if (!identifying && isFlow) {
+          bar.classList.remove("flow");
+          bar.innerHTML = `<i style="width:${pct}%"></i>`;
+        } else if (!identifying) {
+          const i = bar.querySelector("i");
+          if (i) i.style.width = pct + "%";
+        }
+      }
+      return;
+    }
+    // 首次创建
+    const pctHtml = identifying ? "" : `<span class="detecting-pct">${pct}%</span>`;
+    const barHtml = identifying
+      ? `<div class="detecting-bar flow"></div>`
+      : `<div class="detecting-bar"><i style="width:${pct}%"></i></div>`;
+    setHTML("rows", `
+      <div class="detecting-row">
+        <div class="detecting-line">
+          <span class="spin"></span>
+          <span class="detecting-text">${esc(text)}</span>
+          ${pctHtml}
+        </div>
+        ${barHtml}
+      </div>`);
     return;
   }
-  $("rows").innerHTML = s.rows.map((r) => {
-    const icons = [r.usb ? ICON_USB : "", r.wifi ? ICON_WIFI : ""].filter(Boolean).join("");
+  if (!s.rows.length) {
+    // 无设备：主体一行 + 辅助小字，高度对齐"探测中/单设备"，避免容器抖动
+    // 无设备态：完全复用设备行的 DOM 结构（row / row-icons / row-main / row-title / row-sub）
+    // 只换图标和文字，这样高度、行距、字重、对齐必然与设备行一致
+    setHTML("rows", `
+      <div class="row">
+        <div class="row-icons single">${ICON_NONE}</div>
+        <div class="row-main row-main-cn">
+          <div class="row-title">未检测到设备</div>
+          <div class="row-sub">插上数据线，或点右上角「重新探测」</div>
+        </div>
+        <div class="row-right"></div>
+      </div>`);
+    return;
+  }
+  setHTML("rows", s.rows.map((r) => {
+    // 离线设备（既无 USB 也无 WiFi）：显示红色"设备离线"图标
+    const offline = !r.usb && !r.wifi;
+    const icons = [
+      r.usb ? ICON_USB : "",
+      r.wifi ? ICON_WIFI : "",
+      offline ? ICON_NONE : "",
+    ].filter(Boolean).join("");
     const single = (r.usb ? 1 : 0) + (r.wifi ? 1 : 0) < 2;
     const tags = [
       r.usb ? `<span class="tag tag-usb">USB 已连接</span>` : "",
@@ -141,7 +218,7 @@ function renderRows(s) {
         ${tags}${pick}
       </div>
     </div>`;
-  }).join("");
+  }).join(""));
 
   document.querySelectorAll("[data-pick]").forEach((btn) => {
     btn.onclick = () => {
@@ -171,7 +248,7 @@ function bindSeg(id, cb) {
 function renderParams(s) {
   const q = s.quality;
   const dis = s.running || s.busy;
-  $("params").innerHTML = `
+  const paramsHtml = `
     <div class="param"><span class="param-label">分辨率</span>
       ${seg("segSize", SIZE_OPTS, q.maxSize, null, dis)}</div>
     <div class="param"><span class="param-label">码率</span>
@@ -187,6 +264,10 @@ function renderParams(s) {
         <label class="toggle"><input type="checkbox" id="cbWake" ${q.stayAwake ? "checked" : ""} ${dis ? "disabled" : ""}><i></i>保持唤醒</label>
         <label class="toggle"><input type="checkbox" id="cbOff" ${q.turnScreenOff ? "checked" : ""} ${dis ? "disabled" : ""}><i></i>启动即熄屏</label>
       </div></div>`;
+  // 内容没变就不重建（避免每 2 秒重建 DOM 引起布局抖动）
+  if ($("params").dataset.html === paramsHtml) return;
+  $("params").dataset.html = paramsHtml;
+  $("params").innerHTML = paramsHtml;
   bindSeg("segSize", (v) => send({ cmd: "setPref", key: "maxSize", value: v }));
   bindSeg("segBitrate", (v) => send({ cmd: "setPref", key: "bitrate", value: v }));
   bindSeg("segCodec", (v) => send({ cmd: "setPref", key: "codec", value: v }));
@@ -233,6 +314,16 @@ function renderLog(s) {
 }
 
 // ---------- 主渲染 ----------
+
+// 只在内容变化时更新 DOM（避免每 2 秒重建导致 hover 丢失 / 视觉抽搐）
+function setHTML(id, html) {
+  const el = $(id);
+  if (!el) return false;
+  if (el.dataset.html === html) return false;
+  el.dataset.html = html;
+  el.innerHTML = html;
+  return true;
+}
 
 function render(s) {
   last = s;

@@ -236,12 +236,17 @@ html, body {
 
 .row {
   display: flex; align-items: center; gap: 8px;
-  padding: 8px 12px;
+  height: 50px;        /* 固定高度：三处状态切换时容器不抖动 */
+  overflow: hidden;
+  box-sizing: border-box;
+  padding: 9px 12px;
   border-bottom: 1px solid var(--line);
 }
 .row:last-child { border-bottom: 0; }
 .row-icons { width: 34px; display: flex; gap: 6px; align-items: center; }
 .row-icons.single { width: 18px; justify-content: center; gap: 0; }
+/* SVG 默认是 inline，底部会有基线空隙，导致垂直不居中；改成 block 消除 */
+.row-icons svg { display: block; }
 .row-main { flex: 1; min-width: 0; }
 .row-title { font-size: 12px; font-weight: 600; }
 .row-sub { font-size: 9.5px; color: var(--text-2); font-family: Consolas, "Cascadia Mono", monospace; margin-top: 1px; }
@@ -256,7 +261,6 @@ html, body {
 .tag-wifi { color: var(--ok); }
 .tag-bad { color: var(--bad); }
 
-.empty-row { padding: 10px 12px; font-size: 11px; color: var(--text-2); display: flex; align-items: center; gap: 8px; }
 
 .scan-row { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; }
 .scan-text { display: flex; align-items: center; gap: 8px; font-size: 11.5px; }
@@ -401,8 +405,32 @@ html, body {
   font-family: "SF Mono", Menlo, Consolas, monospace;
 }
 .hero-hint { font-size: 10px; color: rgba(255,255,255,.75); margin-top: 6px; }
+/* 重新探测按钮：单独样式
+   注意：不能用 transform: scale 做 hover 放大——scale 会改变元素边界，
+   鼠标停在边缘时会反复进出导致"抽筋"。改用背景/阴影变化（边界固定）。 */
 .hero-redetect {
   font-size: 10px; font-weight: 600; padding: 4px 8px;
+  display: inline-flex; align-items: center; gap: 3px;
+  border: 0; cursor: pointer; font-family: inherit;
+  color: rgba(0,0,0,.85);
+  background: linear-gradient(to bottom, rgba(255,255,255,.96), rgba(255,255,255,.88));
+  border-radius: 7px;
+  box-shadow: 0 1px 2px rgba(0,0,0,.10), inset 0 0 0 .8px rgba(120,40,90,.26);
+  transition: background .16s ease-out, box-shadow .16s ease-out, opacity .16s;
+}
+/* hover：提亮 + 阴影加强（不动尺寸，边界稳定） */
+.hero-redetect:hover:not(:disabled) {
+  background: linear-gradient(to bottom, #fff, #fff);
+  box-shadow: 0 2px 5px rgba(0,0,0,.14), inset 0 0 0 .8px rgba(120,40,90,.34);
+}
+.hero-redetect:active:not(:disabled) {
+  background: rgba(245,245,245,1);
+  box-shadow: 0 1px 2px rgba(0,0,0,.10), inset 0 0 0 .8px rgba(120,40,90,.30);
+}
+/* 探测期间置灰 */
+.hero-redetect:disabled {
+  opacity: .45; filter: grayscale(1); cursor: default;
+  box-shadow: 0 1px 2px rgba(0,0,0,.06);
 }
 
 /* ---------- 局域网分组行 ---------- */
@@ -498,4 +526,37 @@ html, body {
   transform: translate(-50%, -50%);
   white-space: nowrap;
   pointer-events: none;
+}
+
+/* ---------- 探测中行（设备分组） ---------- */
+.detecting-row { padding: 8px 12px; height: 50px; box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; overflow: hidden; }
+.detecting-line { display: flex; align-items: center; gap: 8px; }
+.detecting-text { font-size: 12px; color: var(--text-2); flex: 1; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.detecting-pct { font-size: 10px; color: var(--text-2); font-family: Consolas, monospace; }
+.detecting-bar { margin-top: 7px; height: 3px; background: rgba(92,107,242,.14); border-radius: 2px; overflow: hidden; }
+.detecting-bar > i { display: block; height: 100%; background: var(--accent); border-radius: 2px; transition: width .12s linear; }
+.spin {
+  width: 13px; height: 13px; flex: 0 0 13px; border-radius: 50%;
+  border: 2px solid rgba(92,107,242,.2); border-top-color: var(--accent);
+  animation: spin .9s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+
+/* 中文两行：中文字形没有英文的 ascender/descender 留白，视觉上更紧。
+   单独补 2px 行间距（上行的底 +1、下行的顶 +1） */
+.row-main-cn .row-title { padding-bottom: 1px; }
+.row-main-cn .row-sub { margin-top: 2px; }   /* 原 1px + 1px */
+
+/* 识别阶段：整条彩色渐变 + 色相循环流动（无百分比进度） */
+.detecting-bar.flow {
+  background: linear-gradient(90deg,
+    rgb(92,107,242), rgb(230,89,191), rgb(77,204,179), rgb(92,107,242));
+  background-size: 300% 100%;
+  animation: bar-flow 2.4s linear infinite;
+}
+@keyframes bar-flow {
+  0%   { background-position: 0% 50%; }
+  100% { background-position: 300% 50%; }
 }
