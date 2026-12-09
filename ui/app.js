@@ -33,6 +33,9 @@ let logAutoScroll = true;
 // ---------- 图标 ----------
 const ICON_USB = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#EB9933" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="2.5" width="7" height="6" rx="1.6"/><path d="M12 8.5v4"/><path d="M12 12.5c-2.4 0-3.6 1.6-3.6 3.4 0 1 .3 1.8.9 2.6"/><path d="M12 12.5c2.4 0 3.6 1.6 3.6 3.4 0 1-.3 1.8-.9 2.6"/><path d="M9.3 20.5h5.4"/></svg>`;
 const ICON_WIFI = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#5C6BF2" stroke-width="2.2" stroke-linecap="round"><path d="M3 9a16 16 0 0 1 18 0"/><path d="M6.5 12.5a11 11 0 0 1 11 0"/><path d="M10 16a6 6 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1.2" fill="#5C6BF2" stroke="none"/></svg>`;
+const ICON_WIFI_WHITE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"><path d="M3 9a16 16 0 0 1 18 0"/><path d="M6.5 12.5a11 11 0 0 1 11 0"/><path d="M10 16a6 6 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1.2" fill="#FFFFFF" stroke="none"/></svg>`;
+// 透明占位图标：与 ICON_WIFI 同尺寸，用来撑住行高（不可见）
+const ICON_WIFI_TRANSPARENT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="transparent" stroke-width="2.2" style="visibility:hidden"><path d="M3 9a16 16 0 0 1 18 0"/><path d="M6.5 12.5a11 11 0 0 1 11 0"/><path d="M10 16a6 6 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1.2" fill="transparent" stroke="none"/></svg>`;
 const ICON_REFRESH = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#1f2328" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:3px"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`;
 const ICON_NONE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#DE5257" stroke-width="2.2" stroke-linecap="round"><rect x="7" y="2" width="10" height="20" rx="2.4"/><path d="M4 4l16 16"/></svg>`;
 
@@ -48,7 +51,7 @@ function renderStatus(s) {
   if (st.hasDevice) {
     const detail = [st.model, st.sn ? "SN " + st.sn : "", st.android ? "Android " + st.android : ""]
       .filter(Boolean).join(" · ");
-    const connIcon = st.isUsb ? ICON_USB : ICON_WIFI;
+    const connIcon = st.isUsb ? ICON_USB : ICON_WIFI_WHITE;   // 青绿卡上用白色，蓝色太接近背景
     const connText = st.isUsb ? "USB 有线 · " + esc(st.addr) : esc(st.addr);
     body = `
       <div class="hero-name">${esc(st.name)}</div>
@@ -58,7 +61,7 @@ function renderStatus(s) {
     body = `
       <div class="hero-name hero-empty">${st.undecided ? "多台设备，请在下表选用" : "未连接"}</div>
       <div class="hero-detail hero-placeholder">暂无型号</div>
-      <div class="hero-conn hero-hint-strong">点右上角「重新探测」或插线开始</div>`;
+      <div class="hero-conn hero-hint-strong"><span>点右上角「重新探测」或插线开始</span>${ICON_WIFI_TRANSPARENT}</div>`;
   }
   const html = `
     <div class="card-head"><span class="dot" style="background:${dotColor}"></span>

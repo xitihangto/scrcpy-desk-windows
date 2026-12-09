@@ -17,7 +17,7 @@ import (
 	"scrcpydesk/internal/store"
 )
 
-const appVersion = "0.1.5"
+const appVersion = "0.2.0"
 
 // ---------- 发给前端的状态 ----------
 
@@ -201,9 +201,11 @@ func (m *Model) Run() {
 	m.flush()
 
 	// 初始化直接复用「重新探测」的流程（与按钮完全一致），不再单独拼一套
-	m.logf("🚀 启动初始化：重新探测（设备 + 局域网 + USB）…")
+	m.logf("🚀 启动初始化：扫描局域网…")
 	go func() {
-		m.refreshDevices(false)
+		// 启动直接扫描：scanLAN 内部会清空设备列表，无需先查 adb / 断开旧连接。
+		// 先等 400ms 让 WebView 完成首帧渲染，否则 255 个并发探测会和渲染抢 CPU 导致白屏。
+		time.Sleep(1000 * time.Millisecond)
 		m.scanLAN()
 	}()
 	t := time.NewTicker(2 * time.Second)
@@ -216,6 +218,29 @@ func (m *Model) Run() {
 			m.flush()
 		}
 	}
+}
+
+// dropStaleWireless 断开所有非 USB 的 adb 连接（重新探测/启动初始化时"从零开始"）。
+// 不断开的话 adb 里的残留连接会被后续列表合并进来，出现"扫到 N 台却显示更多"的不一致。
+func (m *Model) dropStaleWireless(reason string) {
+	list, err := m.adb.Devices()
+	if err != nil {
+		return
+	}
+	var stale []string
+	for _, d := range list {
+		if !d.IsUSB {
+			stale = append(stale, d.Serial)
+		}
+	}
+	if len(stale) == 0 {
+		return
+	}
+	m.logf("🔌 断开 %d 个遗留的无线连接（%s）", len(stale), reason)
+	for _, addr := range stale {
+		m.adb.Disconnect(addr)
+	}
+	m.flush()
 }
 
 // logDiagnostics 把关键路径是否就绪写进日志，方便用户第一时间定位"缺文件"
@@ -234,11 +259,22 @@ func (m *Model) logDiagnostics() {
 	}
 	if _, err := os.Stat(m.adb.Bin); err == nil {
 		m.logf("✅ 环境就绪")
-		m.logf("   数据目录：%s", store.Dir())
-		m.logf("   日志文件：%s", m.st.LogPath())
 	} else {
 		m.logf("⚠️ 找不到内嵌 adb，尝试使用 PATH 里的 adb")
 	}
+}
+
+// debugf 隐式调试日志：只写 exe 同级 debug.log，不进界面。临时排查用。
+func (m *Model) debugf(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	ts := time.Now().Format("15:04:05.000")
+	path := joinPath(m.exeDir, "debug.log")
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "[%s] %s\n", ts, line)
 }
 
 func (m *Model) logf(format string, args ...any) {
@@ -576,6 +612,8 @@ func (m *Model) Handle(raw string) string {
 		m.unpause()
 		m.logf("🔄 重新探测（设备 + 局域网 + USB）…")
 		go func() {
+			// 与 macOS 一致：重新探测从零开始，先断开遗留的无线 adb 连接
+			m.dropStaleWireless("重新探测")
 			m.refreshDevices(false)
 			m.scanLAN()
 		}()

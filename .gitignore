@@ -12,3 +12,6 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+# 本地工具（与项目开发无关）
+scripts/pretty-shot.sh

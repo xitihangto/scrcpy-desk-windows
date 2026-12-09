@@ -195,7 +195,7 @@ body::before {
 .hint {
   display: flex; align-items: flex-start; gap: 6px;
   font-size: 10.5px; color: var(--text-2);
-  padding: 2px 2px 6px;
+  padding: 2px 2px 2px;   /* 下边距再减 2，与 mac 同步 */
   line-height: 1.5;
 }
 .hint .dot { margin-top: 4px; flex: 0 0 auto; }
@@ -388,8 +388,14 @@ body::before {
   background: rgba(0,0,0,.04);
   cursor: pointer;
   font-family: inherit;
+  /* 用 inset 阴影画边框：不占布局空间，hover 时不会引起尺寸跳动 */
+  box-shadow: inset 0 0 0 1px transparent;
+  transition: background .15s, box-shadow .15s;
 }
-.sc-item:hover { background: rgba(0,0,0,.08); }
+.sc-item:hover {
+  /* 只加 1px 灰边，不改背景色 */
+  box-shadow: inset 0 0 0 1px rgba(128,128,128,.45);
+}
 .sc-item:active { background: rgba(0,0,0,.12); }
 .sc-icon { font-size: 18px; line-height: 1; }
 .sc-label { font-size: 12px; font-weight: 600; color: #1f2328; }

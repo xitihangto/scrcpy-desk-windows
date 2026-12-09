@@ -304,7 +304,8 @@ func (m *Model) scanLAN() {
 		// 先断开旧 transport：WiFi 已断时 adb server 里可能还留着僵尸连接，
 		// 不先断会"连上"旧记录，导致刚断网也能识别出设备
 		m.adb.Disconnect(addr)
-		connected := m.adb.Connect(addr)
+		// 识别阶段 2 秒足够：局域网内超过 2 秒说明设备不适合投屏，直接放弃
+		connected := m.adb.ConnectTimeout(addr, 2*time.Second)
 		// 关键：connect 成功不代表真在线（WiFi 刚断时会返回 already connected）。
 		// 必须再查 adb devices，确认状态是 device 才算识别成功。
 		online := false
@@ -319,7 +320,7 @@ func (m *Model) scanLAN() {
 			}
 		}
 		if online {
-			meta := m.adb.FetchMeta(addr)
+			meta := m.adb.FetchMetaTimeout(addr, 2*time.Second)
 			if meta.SN != "" {
 				m.mu.Lock()
 				m.known[addr] = store.KnownDevice{Serial: meta.SN, Brand: meta.Brand,

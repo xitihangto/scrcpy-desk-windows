@@ -109,9 +109,14 @@ var junkNames = map[string]bool{"": true, "unknown": true, "null": true, "0": tr
 
 // FetchMeta 读 getprop；失败时返回空值而不是错误（设备可能刚好掉线）
 func (c Client) FetchMeta(serial string) Meta {
+	return c.FetchMetaTimeout(serial, 10*time.Second)
+}
+
+// FetchMetaTimeout 指定超时的 getprop（识别阶段用短超时）
+func (c Client) FetchMetaTimeout(serial string, timeout time.Duration) Meta {
 	// 注意：`getprop 某个key` 只输出值；只有不带参数才输出 "[key]: [value]"。
 	// 之前按 key 逐个查再按 "[k]: [v]" 解析，结果全是空 —— 这里改成一次读全量。
-	r := c.run(10*time.Second, "-s", serial, "shell", "getprop")
+	r := c.run(timeout, "-s", serial, "shell", "getprop")
 	m := Meta{SN: serial}
 	if strings.TrimSpace(r.Out) == "" {
 		return m
@@ -175,7 +180,12 @@ var net4Re = regexp.MustCompile(`^\d+\.\d+\.\d+\.\d+$`)
 
 // Connect 连一台 TCP 设备，返回是否连上
 func (c Client) Connect(addr string) bool {
-	r := c.run(10*time.Second, "connect", addr)
+	return c.ConnectTimeout(addr, 10*time.Second)
+}
+
+// ConnectTimeout 指定超时的 connect（识别阶段用短超时，避免 offline 设备卡住）
+func (c Client) ConnectTimeout(addr string, timeout time.Duration) bool {
+	r := c.run(timeout, "connect", addr)
 	out := strings.ToLower(r.Out)
 	return strings.Contains(out, "connected to") && !strings.Contains(out, "failed")
 }

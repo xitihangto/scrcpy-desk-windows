@@ -57,8 +57,8 @@ func main() {
 		return
 	}
 
-	// 初始窗口 = 1900x1400 物理
-	winW, winH := scaledWindowSizeNoClamp(1900, 1376)
+	// 初始窗口 = 1900x1372 物理
+	winW, winH := scaledWindowSizeNoClamp(1900, 1372)
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     *debug,
