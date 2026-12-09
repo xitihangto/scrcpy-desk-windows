@@ -139,7 +139,7 @@ type ScanResult struct {
 // Scan 扫一个 /24（先快扫再补扫），progress 回调 (已扫, 总数)
 // Scan 只扫一轮（超时 1.5s，兼顾锁屏/省电时首包慢）。
 // progress(done, total, hits)：done 已扫数、total 总数、hits 当前已发现端口数。
-func Scan(prefix string, port int, progress func(done, total, hits int)) []ScanResult {
+func Scan(prefix string, port int, progress func(done, total, hits int, newIP string)) []ScanResult {
 	hosts := make([]string, 0, 254)
 	for i := 1; i <= 254; i++ {
 		hosts = append(hosts, prefix+"."+itoa(i))
@@ -147,7 +147,7 @@ func Scan(prefix string, port int, progress func(done, total, hits int)) []ScanR
 	return scanRound(hosts, port, 300*time.Millisecond, progress)
 }
 
-func scanRound(hosts []string, port int, timeout time.Duration, progress func(int, int, int)) []ScanResult {
+func scanRound(hosts []string, port int, timeout time.Duration, progress func(int, int, int, string)) []ScanResult {
 	var (
 		wg      sync.WaitGroup
 		mu      sync.Mutex
@@ -168,15 +168,20 @@ func scanRound(hosts []string, port int, timeout time.Duration, progress func(in
 			if ok {
 				results = append(results, ScanResult{IP: ip})
 			}
+			n := len(results)
 			mu.Unlock()
 			if progress != nil && (d%16 == 0 || ok) {
-				progress(d, len(hosts), len(results))
+				newIP := ""
+				if ok {
+					newIP = ip
+				}
+				progress(d, len(hosts), n, newIP)
 			}
 		}(h)
 	}
 	wg.Wait()
 	if progress != nil {
-		progress(len(hosts), len(hosts), len(results))
+		progress(len(hosts), len(hosts), len(results), "")
 	}
 	return results
 }

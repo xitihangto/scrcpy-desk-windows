@@ -201,6 +201,16 @@ func (s *Store) ClearLog() {
 	_ = os.Remove(s.logTarget())
 }
 
+// ClearRecord 只删设备记录和机型缓存（保留设置与日志）。
+// 用于"初始化 = 重置"：记录文件只在多设备选择时才需要。
+func (s *Store) ClearRecord() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, n := range []string{"device.json", "known.json"} {
+		_ = os.Remove(s.path(n))
+	}
+}
+
 func (s *Store) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

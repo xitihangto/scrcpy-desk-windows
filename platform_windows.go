@@ -149,12 +149,13 @@ var (
 	procCallWindowProc   = user32NewProc("CallWindowProcW")
 	minTrackW, minTrackH int32
 	oldWndProc           uintptr
-	minMaxCb             uintptr  // 保持 callback 引用，防被 GC
+	minMaxCb             uintptr       // 保持 callback 引用，防被 GC
+	deviceChangeCh       chan struct{} // USB 插拔信号（由 WM_DEVICECHANGE 触发）
 )
 
 var (
-	user32mu   = syscall.NewLazyDLL("user32.dll")
-	_          = user32mu
+	user32mu = syscall.NewLazyDLL("user32.dll")
+	_        = user32mu
 )
 
 func user32NewProc(name string) *syscall.LazyProc {
@@ -168,6 +169,9 @@ func setMinWindowSize(hwnd unsafe.Pointer, totalW, totalH int) {
 	}
 	minTrackW = int32(totalW)
 	minTrackH = int32(totalH)
+	if deviceChangeCh == nil {
+		deviceChangeCh = make(chan struct{}, 1)
+	}
 	cb := syscall.NewCallback(minMaxInfoProc)
 	minMaxCb = cb
 	oldProc, _, _ := procSetWindowLongPtr.Call(uintptr(hwnd),
@@ -177,6 +181,17 @@ func setMinWindowSize(hwnd unsafe.Pointer, totalW, totalH int) {
 
 func minMaxInfoProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	const WM_GETMINMAXINFO = 0x0024
+	const WM_DEVICECHANGE = 0x0219
+	if msg == WM_DEVICECHANGE {
+		// 只在"设备到达/移除"时通知，其他子事件忽略
+		// wParam: 0x8000=DBT_DEVICEARRIVAL, 0x8004=DBT_DEVICEREMOVECOMPLETE
+		if (wParam == 0x8000 || wParam == 0x8004) && deviceChangeCh != nil {
+			select {
+			case deviceChangeCh <- struct{}{}:
+			default: // 通道满就丢掉，不阻塞窗口消息循环
+			}
+		}
+	}
 	if msg == WM_GETMINMAXINFO {
 		// MINMAXINFO 结构：ptMinTrackSize 在偏移 24 (x) 和 28 (y)
 		p := (*[10]int32)(unsafe.Pointer(lParam))

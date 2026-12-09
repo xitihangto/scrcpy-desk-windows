@@ -17,7 +17,7 @@ import (
 	"scrcpydesk/internal/store"
 )
 
-const appVersion = "0.2.0"
+const appVersion = "0.2.1"
 
 // ---------- 发给前端的状态 ----------
 
@@ -71,14 +71,14 @@ type RowState struct {
 }
 
 type ScanState struct {
-	Phase     string  `json:"phase"`
-	Running   bool    `json:"running"`
-	Progress  float64 `json:"progress"`
-	Filling   bool    `json:"filling"`   // 扫描结束、进度条还在补到 100%
-	Redetect  bool    `json:"redetect"`  // 探测中（不显示缓存设备）
-	Pending   bool    `json:"pending"`   // 还没扫过（启动初期），避免闪"未检测到设备"
-	Stage     string  `json:"stage"`     // scanning / finishing / identifying / ""
-	Identifying bool  `json:"identifying"` // 识别阶段：进度条改为彩色流动
+	Phase       string  `json:"phase"`
+	Running     bool    `json:"running"`
+	Progress    float64 `json:"progress"`
+	Filling     bool    `json:"filling"`     // 扫描结束、进度条还在补到 100%
+	Redetect    bool    `json:"redetect"`    // 探测中（不显示缓存设备）
+	Pending     bool    `json:"pending"`     // 还没扫过（启动初期），避免闪"未检测到设备"
+	Stage       string  `json:"stage"`       // scanning / finishing / identifying / ""
+	Identifying bool    `json:"identifying"` // 识别阶段：进度条改为彩色流动
 }
 
 type Snapshot struct {
@@ -118,6 +118,15 @@ type merged struct {
 	other *adb.Device
 }
 
+// DevicePresence 设备栏的"总状态"：有没有 USB、有没有 WiFi 绿字、这一轮是否已探测过
+type DevicePresence struct {
+	HasUSB  bool
+	HasWifi bool
+	Probed  bool
+	LastIP  string
+	Name    string
+}
+
 type Model struct {
 	mu  sync.Mutex
 	adb adb.Client
@@ -131,36 +140,41 @@ type Model struct {
 	record *store.DeviceRecord
 	known  map[string]store.KnownDevice
 
-	devices   []adb.Device
-	merged    []merged
-	log       []string
-	scan      ScanState
-	busy      bool
-	running   bool
-	usbMir    bool
-	stopReq   bool // 用户主动停止：用来区分「手动停」和「意外中断」
-	paused    bool // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
-	hint      string
-	hintTone  string
-	notice    string
-	noticeAt  time.Time
-	scanFound int    // -1 = 还没扫过
+	devices      []adb.Device
+	merged       []merged
+	log          []string
+	scan         ScanState
+	busy         bool
+	running      bool
+	usbMir       bool
+	mirrorSerial string                     // 投屏启动时用的 serial（用于 Wi-Fi/USB 自动切换判断）
+	switching    bool                       // 正在做链路自动切换，防重复触发
+	userPicked   string                     // 用户手动选的 serial（优先级最高，轮询不覆盖）
+	presence     map[string]*DevicePresence // 设备栏总状态（一切判断以它为准）
+	stopReq      bool                       // 用户主动停止：用来区分「手动停」和「意外中断」
+	paused       bool                       // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
+	hint         string
+	hintTone     string
+	notice       string
+	noticeAt     time.Time
+	scanFound    int // -1 = 还没扫过
 	// 探测进度显示（UI 用）：真实进度写 rawScanned，显示值 scanShown 平滑追赶
-	rawScanned     int
-	scanShown      int
-	scanTotalUI    int
-	scanStartAt    time.Time
-	display75At    time.Time
+	rawScanned      int
+	scanShown       int
+	scanTotalUI     int
+	scanStartAt     time.Time
+	display75At     time.Time
 	displayTickerOn bool
-	progressFilling bool      // 扫描已结束、进度条还在补到 100%
-	showFinishing   bool      // 补间后才显示「正在结束扫描…」
-	scanStage       string    // 扫描阶段：scanning / finishing / identifying / ""（完成）
-	redetecting     bool      // 扫描期间：不 prune、不显示缓存设备、不自动重连
-	active    string // 当前选中的 serial
+	progressFilling bool   // 扫描已结束、进度条还在补到 100%
+	showFinishing   bool   // 补间后才显示「正在结束扫描…」
+	debugfOn        bool   // 临时详细 debug
+	scanStage       string // 扫描阶段：scanning / finishing / identifying / ""（完成）
+	redetecting     bool   // 扫描期间：不 prune、不显示缓存设备、不自动重连
+	active          string // 当前选中的 serial
 
-	hwnd unsafe.Pointer // 主窗口句柄（自适应高度用）
-	animSeq int         // 窗口高度动画序号（防并发动画打架）
-	initW, initH int32  // 初始窗口总尺寸（像素），fitWindow 以此为准
+	hwnd         unsafe.Pointer // 主窗口句柄（自适应高度用）
+	animSeq      int            // 窗口高度动画序号（防并发动画打架）
+	initW, initH int32          // 初始窗口总尺寸（像素），fitWindow 以此为准
 
 	emit     func(string)
 	emitMu   sync.Mutex
@@ -171,15 +185,17 @@ type Model struct {
 // NewModel 创建并加载持久化状态
 func NewModel(st *store.Store, emit func(string)) *Model {
 	m := &Model{
-		st:       st,
-		prefs:    st.LoadSettings(),
-		record:   st.LoadRecord(),
-		known:    st.LoadKnown(),
-		hint:     "软件正在初始化",
-		stopCh:   make(chan struct{}),
-		hintTone: "warn",
-		emit:     emit,
-		scanFound: -1,      // 还没扫过（避免启动瞬间显示"未检测到设备"）
+		st:        st,
+		prefs:     st.LoadSettings(),
+		record:    st.LoadRecord(),
+		known:     st.LoadKnown(),
+		hint:      "软件正在初始化",
+		stopCh:    make(chan struct{}),
+		hintTone:  "warn",
+		emit:      emit,
+		scanFound: -1,
+		debugfOn:  true, // 临时详细 debug
+
 	}
 	exe, err := os.Executable()
 	if err == nil {
@@ -201,11 +217,26 @@ func (m *Model) Run() {
 	m.flush()
 
 	// 初始化直接复用「重新探测」的流程（与按钮完全一致），不再单独拼一套
-	m.logf("🚀 启动初始化：扫描局域网…")
 	go func() {
-		// 启动直接扫描：scanLAN 内部会清空设备列表，无需先查 adb / 断开旧连接。
-		// 先等 400ms 让 WebView 完成首帧渲染，否则 255 个并发探测会和渲染抢 CPU 导致白屏。
+		// 先等 1 秒让 WebView 完成首帧渲染，否则 255 个并发探测会和渲染抢 CPU 导致白屏
 		time.Sleep(1000 * time.Millisecond)
+		// 初始化 = 重置：清空 IP 记录与机型缓存（只保留 log）。
+		// 记录文件只应该在"多设备选择"时起作用，单设备时一概不看。
+		m.mu.Lock()
+		m.record = nil
+		m.known = map[string]store.KnownDevice{}
+		m.active = ""
+		m.mu.Unlock()
+		m.st.ClearRecord() // 删磁盘上的记录，避免下次启动又读回来
+		// 初始化时强制重启 adb server：上次退出可能留下卡死的 server，
+		// 实测会导致 disconnect 卡 3 秒、connect 全部失败（两台设备都认不出来）。
+		// 重新探测时 server 是健康的，所以没这问题。
+		m.logf("🚀 启动初始化，正在启动 adb server …")
+		m.adb.KillServer()
+		// 与「重新探测」完全一致：断开旧连接 → 刷新设备（顺带预热 adb）→ 扫描
+		m.dropStaleWireless("启动初始化")
+		m.refreshDevices(false)
+		m.logf("🚀 开始扫描局域网…")
 		m.scanLAN()
 	}()
 	t := time.NewTicker(2 * time.Second)
@@ -214,7 +245,17 @@ func (m *Model) Run() {
 		case <-m.stopCh:
 			return
 		case <-t.C:
+			// 初始化阶段（含首次扫描、识别、出列表）绝对禁止轮询：
+			// 轮询会往里塞 adb 的实时状态，把扫描结果覆盖掉（幽灵设备 / 少设备 / 重复识别）。
+			// 等设备列表加载完（booted 且不在探测中）才恢复。
+			m.mu.Lock()
+			skip := m.redetecting || m.scan.Running || m.scanFound == -1
+			m.mu.Unlock()
+			if skip {
+				continue
+			}
 			m.refreshDevices(false)
+			m.probeNewUSBFn() // 新插的 USB：探测一次 Wi-Fi，不重试
 			m.flush()
 		}
 	}
@@ -350,6 +391,18 @@ func (m *Model) refreshDevices(first bool) {
 	}
 
 	m.mu.Lock()
+	// 对比旧列表：按 SN 归并后判断，避免"双在线设备重连 WiFi"被误报成发现新设备
+	beforeSNs := map[string]bool{}
+	for _, d := range m.devices {
+		beforeSNs[m.snOf(d.Serial)] = true
+	}
+	if m.debugfOn {
+		var b []string
+		for _, d := range clean {
+			b = append(b, fmt.Sprintf("%s=%s", d.Serial, d.State))
+		}
+		m.debugf("[设备] 列表更新：%s", strings.Join(b, ", "))
+	}
 	m.devices = clean
 	m.merged = m.buildMerged(clean)
 	// 目标选择：**无线优先，USB 兜底**
@@ -378,6 +431,9 @@ func (m *Model) refreshDevices(first bool) {
 		}
 	}
 	switch {
+	case m.userPicked != "" && activeAlive:
+		// 用户手动选过且仍然在线 → 保持不变，不被"无线优先"覆盖
+		m.active = m.userPicked
 	case wifiSerial != "":
 		// 无线在线就用无线；除非用户手动选过某一台无线
 		if m.active == "" || !strings.Contains(m.active, ":") {
@@ -394,9 +450,28 @@ func (m *Model) refreshDevices(first bool) {
 		m.active = ""
 	}
 	running := m.running
+	prevActive := m.active
 	m.mu.Unlock()
+	_ = prevActive
 
 	// 握手状态
+	if running {
+		// 投屏中：Wi-Fi 掉线由 USB 兜底、Wi-Fi 回来再切回去。
+		// active 已在上面的 switch 里按"无线优先、USB 兜底"更新过，
+		// 这里只判断它是否跟投屏启动时用的设备不一致 —— 不一致就自动重启投屏。
+		m.mu.Lock()
+		cur := m.active
+		used := m.mirrorSerial
+		m.mu.Unlock()
+		if cur != "" && used != "" && cur != used {
+			via := "USB"
+			if strings.Contains(cur, ":") {
+				via = "Wi-Fi"
+			}
+			m.logf("🔀 链路变化，自动切到 %s（%s）", via, cur)
+			go m.restartMirror()
+		}
+	}
 	if !running {
 		if up := m.onlineWireless(); up != "" {
 			if m.record == nil || m.record.IP != strings.SplitN(up, ":", 2)[0] {
@@ -413,7 +488,6 @@ func (m *Model) refreshDevices(first bool) {
 	if first {
 		m.setHint("已就绪 · 可投屏", "ok")
 	}
-	m.autoUSBCheck()
 }
 
 func (m *Model) hasOnlineDevice() bool {
@@ -622,9 +696,13 @@ func (m *Model) Handle(raw string) string {
 	case "stop":
 		go m.stopMirror()
 	case "choose":
+		// 人工选定：记到 userPicked，refreshDevices 里优先尊重它，
+		// 否则下一次轮询会按"无线优先"把选择覆盖回去（表现为点了按钮没反应）
 		m.mu.Lock()
+		m.userPicked = req.Serial
 		m.active = req.Serial
 		m.mu.Unlock()
+		m.logf("👆 手动选用 %s", req.Serial)
 		m.flush()
 	case "setPref":
 		m.setPref(req.Key, req.Value)
@@ -858,7 +936,6 @@ func (m *Model) captureInitSize() {
 	m.mu.Lock()
 	m.initW, m.initH = int32(w), int32(h)
 	m.mu.Unlock()
-	m.logf("📏 记录初始窗口总尺寸 = %dx%d", w, h)
 }
 
 // fitWindow 按设备行/局域网行数量调整窗口高度（行数 >1 时增高，叠加）。
@@ -905,12 +982,12 @@ func (m *Model) animateWindowHeight(hwnd unsafe.Pointer, totalW, targetH int) {
 	m.mu.Unlock()
 
 	go func() {
-		const frames = 30   // 帧数
-		const tick = 17     // ms/帧（约 500ms 总时长）
+		const frames = 30 // 帧数
+		const tick = 17   // ms/帧（约 500ms 总时长）
 		startH := curH
 		for i := 1; i <= frames; i++ {
 			m.mu.Lock()
-			if seq != m.animSeq || m.hwnd == nil {   // 有新动画或窗口没了 → 中止
+			if seq != m.animSeq || m.hwnd == nil { // 有新动画或窗口没了 → 中止
 				m.mu.Unlock()
 				return
 			}
@@ -983,12 +1060,17 @@ func (m *Model) snapshot() Snapshot {
 	}
 
 	usb := USBState{Busy: m.busy, Present: false}
-	for _, d := range m.devices {
-		if d.IsUSB && d.Online() {
-			usb.Present = true
-			usb.Serial = d.Serial
-			usb.Label = m.displayName(d)
-			break
+	// 扫描/识别/初始化期间不上报"已插入"：那段时间设备会反复出现又消失，
+	// 界面上的胶囊会连续闪。等设备列表真正加载完（scanFound != -1 且不在探测中）再说。
+	settled := m.scanFound != -1 && !m.redetecting && !m.scan.Running && !m.progressFilling
+	if settled {
+		for _, d := range m.devices {
+			if d.IsUSB && d.Online() {
+				usb.Present = true
+				usb.Serial = d.Serial
+				usb.Label = m.displayName(d)
+				break
+			}
 		}
 	}
 
@@ -1003,7 +1085,9 @@ func (m *Model) snapshot() Snapshot {
 	scan := m.scan
 	scan.Filling = m.progressFilling
 	scan.Redetect = m.redetecting
-	scan.Pending = m.scanFound == -1 && !scan.Running && !m.progressFilling
+	// pending = 启动初始化还没跑完（那时确实要显示探测行）。
+	// 重置后 paused=true 且 scanFound 也是 -1，但界面应是"无设备"默认态，不算 pending。
+	scan.Pending = m.scanFound == -1 && !scan.Running && !m.progressFilling && !m.paused
 	scan.Stage = m.scanStage
 	scan.Identifying = m.scanStage == "identifying"
 	switch {
@@ -1039,8 +1123,18 @@ func (m *Model) snapshot() Snapshot {
 		row.WiFi = r.wifi != nil
 		row.Online = d.Online()
 		row.State = d.State
-		if r.wifi != nil {
+		// Addr 是这一行"代表哪个 serial"，前端「选用」按钮就是拿它去 choose。
+		// 之前只填了 wifi，纯 USB 设备的 Addr 是空的 → 点了按钮发空 serial，选不中。
+		// 优先级：当前 active 用的那条 > 无线 > USB
+		switch {
+		case r.wifi != nil && r.wifi.Serial == m.active:
 			row.Addr = r.wifi.Serial
+		case r.usb != nil && r.usb.Serial == m.active:
+			row.Addr = r.usb.Serial
+		case r.wifi != nil:
+			row.Addr = r.wifi.Serial
+		case r.usb != nil:
+			row.Addr = r.usb.Serial
 		}
 		sub := []string{}
 		if kd, ok := m.known[d.Serial]; ok {
@@ -1055,8 +1149,13 @@ func (m *Model) snapshot() Snapshot {
 			}
 		}
 		row.Sub = strings.Join(sub, " · ")
-		row.Picked = r.wifi != nil && r.wifi.Serial == m.active
-		row.CanPick = r.wifi != nil && len(m.wifiRows()) > 1 && !row.Picked
+		// 一台设备可能 USB 连着、也可能无线连着：只要 active 命中了它的任意一条链路，
+		// 这行就算"已选"。之前只比 rowSerial（优先 USB），在 active 指向 WiFi 时
+		// 会判成未选，表现为"点了选用没反应"。
+		row.Picked = (r.usb != nil && r.usb.Serial == m.active) ||
+			(r.wifi != nil && r.wifi.Serial == m.active)
+		// 可投屏行数 > 1 时每一行都能选（USB 和 无线都算）
+		row.CanPick = m.pickableCount() > 1 && !row.Picked
 		rows = append(rows, row)
 	}
 
@@ -1149,6 +1248,17 @@ func (m *Model) devicesOnline() bool {
 	return false
 }
 
+// pickableCount 可投屏的设备行数（在线的 USB 或 无线都算）
+func (m *Model) pickableCount() int {
+	n := 0
+	for _, r := range m.merged {
+		if (r.usb != nil && r.usb.Online()) || (r.wifi != nil && r.wifi.Online()) {
+			n++
+		}
+	}
+	return n
+}
+
 func (m *Model) wifiRows() []merged {
 	var out []merged
 	for _, r := range m.merged {
@@ -1181,5 +1291,3 @@ func sortStrings(in []string) []string {
 	sort.Strings(out)
 	return out
 }
-
-

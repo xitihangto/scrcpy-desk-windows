@@ -28,14 +28,14 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 let last = null;
 let lastScanRunning = false;
 let g_last = null;
-let logAutoScroll = true;
 
 // ---------- 图标 ----------
-const ICON_USB = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#EB9933" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="2.5" width="7" height="6" rx="1.6"/><path d="M12 8.5v4"/><path d="M12 12.5c-2.4 0-3.6 1.6-3.6 3.4 0 1 .3 1.8.9 2.6"/><path d="M12 12.5c2.4 0 3.6 1.6 3.6 3.4 0 1-.3 1.8-.9 2.6"/><path d="M9.3 20.5h5.4"/></svg>`;
+const ICON_USB = `<svg width="12" height="12" viewBox="0 0 88.784 88.784" fill="#EB9933" xmlns="http://www.w3.org/2000/svg" style="flex:0 0 auto"><path d="M58.74,0H30.027v26.033H58.74C58.74,26.033,58.74,0,58.74,0z M40.173,17.497h-6.281v-6.281h6.281 V17.497z M54.875,17.497h-6.277v-6.281h6.277V17.497z M65.436,28.931c-0.204,0.612-1.027,1.045-2.434,1.045H25.846c-1.525,0-2.412-0.497-2.498-1.199 c-0.104,0.39-0.168,0.841-0.168,1.396v28.684c0,4.556,3.819,8.285,8.482,8.285h25.442c4.663,0,8.478-3.729,8.478-8.285V30.173 C65.59,29.679,65.518,29.293,65.436,28.931z M47.108,74.182h5.075c1.432,0,2.609-1.17,2.609-2.605v-1.843c0-0.136-0.064-0.251-0.075-0.379 h-20.65c-0.025,0.129-0.075,0.247-0.075,0.379v1.843c0,1.428,1.163,2.605,2.602,2.605h5.264c0.161,1.406,0.784,4.32,3.189,7.233 c4.03,4.885,10.944,7.369,20.557,7.369v-5.2C50.372,83.58,47.602,76.659,47.108,74.182z"/></svg>`;
 const ICON_WIFI = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#5C6BF2" stroke-width="2.2" stroke-linecap="round"><path d="M3 9a16 16 0 0 1 18 0"/><path d="M6.5 12.5a11 11 0 0 1 11 0"/><path d="M10 16a6 6 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1.2" fill="#5C6BF2" stroke="none"/></svg>`;
 const ICON_WIFI_WHITE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"><path d="M3 9a16 16 0 0 1 18 0"/><path d="M6.5 12.5a11 11 0 0 1 11 0"/><path d="M10 16a6 6 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1.2" fill="#FFFFFF" stroke="none"/></svg>`;
 // 透明占位图标：与 ICON_WIFI 同尺寸，用来撑住行高（不可见）
 const ICON_WIFI_TRANSPARENT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="transparent" stroke-width="2.2" style="visibility:hidden"><path d="M3 9a16 16 0 0 1 18 0"/><path d="M6.5 12.5a11 11 0 0 1 11 0"/><path d="M10 16a6 6 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1.2" fill="transparent" stroke="none"/></svg>`;
+const ICON_USB_LIGHT = `<svg width="12" height="12" viewBox="0 0 88.784 88.784" fill="#FFFFFF" xmlns="http://www.w3.org/2000/svg" style="flex:0 0 auto"><path d="M58.74,0H30.027v26.033H58.74C58.74,26.033,58.74,0,58.74,0z M40.173,17.497h-6.281v-6.281h6.281 V17.497z M54.875,17.497h-6.277v-6.281h6.277V17.497z M65.436,28.931c-0.204,0.612-1.027,1.045-2.434,1.045H25.846c-1.525,0-2.412-0.497-2.498-1.199 c-0.104,0.39-0.168,0.841-0.168,1.396v28.684c0,4.556,3.819,8.285,8.482,8.285h25.442c4.663,0,8.478-3.729,8.478-8.285V30.173 C65.59,29.679,65.518,29.293,65.436,28.931z M47.108,74.182h5.075c1.432,0,2.609-1.17,2.609-2.605v-1.843c0-0.136-0.064-0.251-0.075-0.379 h-20.65c-0.025,0.129-0.075,0.247-0.075,0.379v1.843c0,1.428,1.163,2.605,2.602,2.605h5.264c0.161,1.406,0.784,4.32,3.189,7.233 c4.03,4.885,10.944,7.369,20.557,7.369v-5.2C50.372,83.58,47.602,76.659,47.108,74.182z"/></svg>`;
 const ICON_REFRESH = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#1f2328" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:3px"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`;
 const ICON_NONE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#DE5257" stroke-width="2.2" stroke-linecap="round"><rect x="7" y="2" width="10" height="20" rx="2.4"/><path d="M4 4l16 16"/></svg>`;
 
@@ -79,7 +79,7 @@ function renderStatus(s) {
 function renderUSB(s) {
   const u = s.usb;
   $("cardUSB").innerHTML = `
-    <div class="card-head"><span style="font-size:11px">🔌</span><span>USB 插线探测</span>
+    <div class="card-head">${ICON_USB_LIGHT}<span>USB 插线探测</span>
       <span class="spacer"></span>${u.present ? '<span class="card-badge badge-in">已插入</span>' : ''}</div>
     <div class="card-desc" style="margin-top:6px">插上数据线会自动探测并切无线。</div>
     ${u.present
@@ -119,6 +119,30 @@ function renderHint(s) {
 }
 
 // ---------- 右栏 ----------
+// 把 adb 原始状态翻译成用户能看懂的话；认不出的统一兜底为「设备离线」
+function friendlyState(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  switch (s) {
+    case "offline": return "设备离线";
+    case "unauthorized": return "未授权";
+    case "authorizing": return "等待授权";
+    case "device": return "在线";
+    case "connecting": return "连接中";
+    case "rescue": return "连接异常";
+    case "": case "unknown": return "已断开";
+    default: return "设备离线";     // 任何脏数据都不直接显示
+  }
+}
+
+// 只显示形如 IP:端口 或正常序列号的串；异常时兜底，避免 adb 输出截断后出现「adb:」这类乱码
+function safeSerial(raw) {
+  const s = String(raw || "").trim();
+  const parts = s.split(":");
+  if (parts.length === 2 && parts[0].split(".").length === 4 && /^\d+$/.test(parts[1])) return s;
+  if (s.length >= 4 && !s.endsWith(":") && !s.startsWith(":") && /^[A-Za-z0-9._-]+$/.test(s)) return s;
+  return "设备地址未知";
+}
+
 function renderRows(s) {
   // 三个阶段（与 macOS 一致）：scanning → finishing → identifying，任一阶段都显示探测行
   const stage = (s.scan && s.scan.stage) || "";
@@ -127,7 +151,7 @@ function renderRows(s) {
   // 探测中：显示转圈 + 文案 + 百分比 + 进度条（与 macOS 一致）
   if (scanning) {
     const pct = Math.round((s.scan.progress || 0) * 100);
-    const text = s.scan.phase || "正在探测…";
+    const text = s.scan.phase || "正在预热，请稍后…";
     // 识别阶段：进度条整条彩色渐变 + 色相流动，不显示百分比
     const identifying = !!(s.scan && s.scan.identifying);
     const row = $("rows");
@@ -202,7 +226,7 @@ function renderRows(s) {
     const tags = [
       r.usb ? `<span class="tag tag-usb">USB 已连接</span>` : "",
       r.wifi ? `<span class="tag tag-wifi">WiFi 在线</span>` : "",
-      !r.usb && !r.wifi ? `<span class="tag tag-bad">${esc(r.state)}</span>` : "",
+      !r.usb && !r.wifi ? `<span class="tag tag-bad">${esc(friendlyState(r.state))}</span>` : "",
     ].join("");
     let pick = "";
     if (r.picked) {
@@ -217,7 +241,7 @@ function renderRows(s) {
         <div class="row-sub">${esc(r.sub)}</div>
       </div>
       <div class="row-right">
-        ${r.addr ? `<span class="row-addr">${esc(r.addr)}</span>` : ""}
+        ${r.addr ? `<span class="row-addr">${esc(safeSerial(r.addr))}</span>` : ""}
         ${tags}${pick}
       </div>
     </div>`;
@@ -308,12 +332,16 @@ function renderChip(s) {
   }
 }
 
+let lastLogLen = -1;
 function renderLog(s) {
   const el = $("log");
   const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+  const hasNew = s.log.length !== lastLogLen;
+  lastLogLen = s.log.length;
   el.textContent = s.log.join("\n");
-  if (atBottom || logAutoScroll) el.scrollTop = el.scrollHeight;
-  logAutoScroll = true;
+  // 只有"在底部"或"来了新内容"时才自动滚到底；
+  // 用户主动往上翻（不在底部）且没有新内容时，保持他看的位置不动。
+  if (atBottom || hasNew) el.scrollTop = el.scrollHeight;
 }
 
 // ---------- 主渲染 ----------

@@ -52,8 +52,64 @@ func (c Client) run(timeout time.Duration, args ...string) runResult {
 }
 
 // Devices 跑一次 adb devices -l
+// validSerial 判断是否像真正的设备序列号：IP:端口 或 字母数字序列号
+func validSerial(s string) bool {
+	if s == "" {
+		return false
+	}
+	if parts := strings.Split(s, ":"); len(parts) == 2 {
+		// IP:端口
+		ip := strings.Split(parts[0], ".")
+		if len(ip) != 4 {
+			return false
+		}
+		for _, seg := range ip {
+			if seg == "" {
+				return false
+			}
+			for _, ch := range seg {
+				if ch < '0' || ch > '9' {
+					return false
+				}
+			}
+		}
+		port := parts[1]
+		if port == "" {
+			return false
+		}
+		for _, ch := range port {
+			if ch < '0' || ch > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	// 普通序列号：字母数字/-/_，长度 >= 4，不能带冒号
+	if len(s) < 4 {
+		return false
+	}
+	for _, ch := range s {
+		ok := (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+			(ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '_' || ch == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// validState 只接受 adb 真正会报的设备状态
+func validState(s string) bool {
+	switch s {
+	case "device", "offline", "unauthorized", "authorizing", "connecting",
+		"recovery", "rescue", "sideload", "bootloader", "host":
+		return true
+	}
+	return false
+}
+
 func (c Client) Devices() ([]Device, error) {
-	r := c.run(6*time.Second, "devices", "-l")
+	r := c.run(5*time.Second, "devices", "-l")
 	if r.Err != nil && strings.TrimSpace(r.Out) == "" {
 		return nil, fmt.Errorf("adb devices 失败: %v", r.Err)
 	}
@@ -65,6 +121,11 @@ func (c Client) Devices() ([]Device, error) {
 		}
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
+			continue
+		}
+		// 严格校验：adb 有时会把警告/错误信息混进输出（如 "adb.exe: no devices"），
+		// 不校验就会被当成设备，界面上出现 "adb.exe:" 这种假设备
+		if !validSerial(fields[0]) || !validState(fields[1]) {
 			continue
 		}
 		d := Device{Serial: fields[0], State: fields[1], IsUSB: !strings.Contains(fields[0], ":")}
@@ -201,6 +262,13 @@ func (c Client) TCPIP(serial string, port int) (string, bool) {
 	out := strings.TrimSpace(r.Out)
 	ok := strings.Contains(strings.ToLower(out), "restarting") || r.Err == nil
 	return out, ok
+}
+
+// StartServer 预热 adb server（幂等：没起就拉起，起了就立即返回）。
+// 初始化时先调它，避免后续每个 adb 命令都在等 server 冷启动 ——
+// 实测冷启动期间连 adb disconnect 这种纯本地操作都能卡 3 秒。
+func (c Client) StartServer() {
+	c.run(10*time.Second, "start-server")
 }
 
 // KillServer 重启 adb server（会断掉所有传输，投屏中禁止调用）

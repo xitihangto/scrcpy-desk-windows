@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"scrcpydesk/internal/adb"
@@ -66,29 +67,175 @@ func (m *Model) disconnectWireless() {
 
 // ---------- 插线自动探测 ----------
 
-func (m *Model) autoUSBCheck() {
-	m.mu.Lock()
-	busy, running := m.busy, m.running
-	var usb *adb.Device
-	for i := range m.devices {
-		if m.devices[i].IsUSB && m.devices[i].Online() {
-			usb = &m.devices[i]
-			break
+// probeNewUSBFn 新插上的 USB 设备探测一次它的 Wi-Fi（读 IP → tcpip → connect）。
+// 每台设备只做一次：记录在 usbWifiProbeAt 里，绝不重试、绝不循环。
+// nameFor 按 SN 实时取显示名：优先 known 里最新的 market，其次 brand+model。
+// 避免"识别 market 之前就把 ABR-AL00 固化下来"。
+func (m *Model) nameFor(serial, fallback string) string {
+	if kd, ok := m.known[serial]; ok {
+		if kd.Market != "" {
+			if strings.HasPrefix(strings.ToLower(kd.Market), strings.ToLower(kd.Brand)) {
+				return kd.Market
+			}
+			return strings.TrimSpace(kd.Brand + " " + kd.Market)
+		}
+		if n := strings.TrimSpace(kd.Brand + " " + kd.Model); n != "" {
+			return n
 		}
 	}
-	hasWifi := false
+	if fallback == "" {
+		return "有一台设备"
+	}
+	return fallback
+}
+
+func (m *Model) probeNewUSBFn() {
+	m.mu.Lock()
+	if m.busy || m.running {
+		m.mu.Unlock()
+		return
+	}
+	if m.presence == nil {
+		m.presence = map[string]*DevicePresence{}
+	}
+
+	// ① 刷新"总状态"：先把这一轮的 USB / 无线分别收集，再整体更新，才能正确判断 hasWifi 翻转
+	usbKeys := map[string]bool{}
+	wifiKeys := map[string]bool{}
+	wifiIPs := map[string]string{}
 	for _, d := range m.devices {
-		if !d.IsUSB && d.Online() {
-			hasWifi = true
-			break
+		if !d.Online() {
+			continue
+		}
+		key := m.snOf(d.Serial)
+		if d.IsUSB {
+			usbKeys[key] = true
+		} else {
+			wifiKeys[key] = true
+			if ip := strings.SplitN(d.Serial, ":", 2)[0]; ip != "" {
+				wifiIPs[key] = ip
+			}
+		}
+	}
+	oldPresence := map[string]DevicePresence{}
+	for k, v := range m.presence {
+		oldPresence[k] = *v
+	}
+	seen := map[string]bool{}
+	allowProbe := false
+	for key := range usbKeys {
+		seen[key] = true
+	}
+	for key := range wifiKeys {
+		seen[key] = true
+	}
+	for key := range seen {
+		st := m.presence[key]
+		if st == nil {
+			st = &DevicePresence{}
+			m.presence[key] = st
+		}
+		hadWifi := st.HasWifi
+		st.HasUSB = usbKeys[key]
+		st.HasWifi = wifiKeys[key]
+		for _, d := range m.devices {
+			if m.snOf(d.Serial) == key {
+				st.Name = m.displayName(d)
+				break
+			}
+		}
+		if ip, ok := wifiIPs[key]; ok {
+			st.LastIP = ip
+		}
+		// 无线掉了（原本有、现在没有）→ 清掉"已探测"标记，允许下一轮重新探测重连
+		if hadWifi && !st.HasWifi {
+			st.Probed = false
+			m.debugf("[USB状态] %s 无线掉线，允许重新探测", key)
+		}
+		// 值得探测：有 USB、没有绿字、这一轮没探测过
+		if st.HasUSB && !st.HasWifi && !st.Probed {
+			allowProbe = true
+		}
+	}
+	// 拔掉的设备清空状态（插回来重新判断）
+	for key := range m.presence {
+		if !seen[key] {
+			delete(m.presence, key)
+		}
+	}
+	// 找一台可以探测的 USB 设备
+	target := ""
+	if allowProbe {
+		for _, d := range m.devices {
+			if !d.IsUSB || !d.Online() {
+				continue
+			}
+			key := m.snOf(d.Serial)
+			st := m.presence[key]
+			if st != nil && st.HasUSB && !st.HasWifi && !st.Probed {
+				target = d.Serial
+				break
+			}
+		}
+	}
+	var notices []string
+	for key, old := range oldPresence {
+		if now, ok := m.presence[key]; !ok || now == nil {
+			notices = append(notices, "📴 "+m.nameFor(key, old.Name)+" 掉线了")
+			continue
+		} else if old.HasWifi && !now.HasWifi && now.HasUSB {
+			notices = append(notices, "📴 "+m.nameFor(key, now.Name)+" 的无线连接断开，已切换为 USB 有线连接")
+		} else if old.HasUSB && !now.HasUSB && now.HasWifi {
+			// 双在线时拔掉 USB：无线还在，只是少了一条链路
+			notices = append(notices, "🔌 "+m.nameFor(key, now.Name)+" 的 USB 已断开，已切换为无线连接")
+		}
+	}
+	for key, now := range m.presence {
+		if _, ok := oldPresence[key]; !ok {
+			notices = append(notices, "➕ 发现设备："+m.nameFor(key, now.Name))
 		}
 	}
 	m.mu.Unlock()
-	// 投屏中 / 忙 / 已有无线连接时不折腾（adb tcpip 会让 adbd 重启，掐断投屏）
-	if usb == nil || busy || running || hasWifi {
+
+	for _, n := range notices {
+		m.logf("%s", n)
+	}
+
+	if target == "" {
 		return
 	}
-	m.detectUSBFor(usb.Serial)
+
+	// ② 先确认手机"真的连上了 WiFi"（纯流量的 wlan0 会有运营商内网地址，不能拿 IP 判断）
+	status := m.adb.Shell(target, "cmd wifi status", 3*time.Second)
+	if !strings.Contains(status, "Wifi is enabled") || !strings.Contains(status, "Wifi is connected to") {
+		m.debugf("[USB检测] %s 未连接 WiFi，放过", target)
+		return
+	}
+
+	ip := m.adb.WifiIPv4(target)
+	m.debugf("[USB检测] %s 已连 WiFi，wlan0 IP → 「%s」", target, ip)
+	if ip == "" {
+		return
+	}
+	if !m.sameSubnet(ip) {
+		m.mu.Lock()
+		if st := m.presence[m.snOf(target)]; st != nil {
+			st.Probed = true
+		}
+		m.mu.Unlock()
+		m.debugf("[USB检测] %s 的 %s 不同网段，标记跳过", target, ip)
+		return
+	}
+
+	m.mu.Lock()
+	if st := m.presence[m.snOf(target)]; st != nil {
+		st.Probed = true
+		st.LastIP = ip
+	}
+	m.mu.Unlock()
+	m.debugf("[USB检测] %s 有可用 WiFi %s，开始 tcpip+connect", target, ip)
+	m.logf("📶 检测到设备已连接 WiFi(%s)，切换到无线…", ip)
+	go m.detectUSBFor(target)
 }
 
 // detectUSB 是按钮入口
@@ -142,12 +289,11 @@ func (m *Model) detectUSBFor(serial string) {
 	m.mu.Unlock()
 	defer m.setBusy(false)
 
-	m.logf("🔌 检测到 USB 设备 %s，开始探测 IP …", serial)
+	m.logf("🔌 探测 %s 的 Wi-Fi 地址…", serial)
 	ip := m.adb.WifiIPv4(serial)
 	if ip == "" {
-		m.setHint("读不到手机的 Wi-Fi IP：确认手机连着 Wi-Fi", "warn")
-		m.logf("❌ 读取 wlan0 地址失败")
-		m.flush()
+		// 读不到 Wi-Fi IP 很常见（手机没连 Wi-Fi）：不打日志，避免刷屏。
+		m.setHint("手机未连 Wi-Fi，当前走 USB 有线投屏", "warn")
 		return
 	}
 	m.logf("📝 手机 Wi-Fi IP：%s", ip)
@@ -169,7 +315,9 @@ func (m *Model) detectUSBFor(serial string) {
 	addr := ip + ":5555"
 	time.Sleep(1200 * time.Millisecond)
 	if m.adb.Connect(addr) {
+		m.debugf("[连接] 成功 %s", addr)
 		m.setHint("无线已连接，可以拔线了 · "+addr, "ok")
+		m.debugf("[连接] 已切到无线 %s", addr)
 		m.logf("✅ 已切到无线 %s", addr)
 	} else {
 		m.setHint("切无线失败，可继续用 USB 投屏", "warn")
@@ -225,6 +373,7 @@ func (m *Model) scanLAN() {
 		m.mu.Unlock()
 		return
 	}
+	m.debugf("[扫描] 开始")
 	m.scan = ScanState{Phase: "扫描中 …", Running: true}
 	m.scanStage = "scanning"
 	m.scanStartAt = time.Now()
@@ -232,7 +381,7 @@ func (m *Model) scanLAN() {
 	m.redetecting = true
 	m.progressFilling = false
 	m.devices = nil
-	m.active = ""          // 1 号卡也清空，扫描期间显示默认状态
+	m.active = "" // 1 号卡也清空，扫描期间显示默认状态
 	m.merged = nil
 	m.rawScanned = 0
 	m.scanShown = 0
@@ -267,19 +416,96 @@ func (m *Model) scanLAN() {
 	m.mu.Unlock()
 	// 文案与 macOS 一致：无命中时"扫描 x.x.x.1-254 的 5555 …"，有命中时"发现 N 个 adb 端口，继续扫…"
 	m.mu.Lock()
-	m.scan.Phase = fmt.Sprintf("扫描 %s.1-254 的 %d …", ifc.Prefix, port)
+	m.scan.Phase = "正在扫描，发现 0 台设备…"
 	m.mu.Unlock()
 	m.flush()
-	hits := netprobe.Scan(ifc.Prefix, port, func(done, total, found int) {
+
+	// ---- 阶段一：先扫 USB（不参与端口扫描），信息当场读齐 ----
+	type devInfo struct {
+		serial string
+		isUSB  bool
+		meta   store.KnownDevice
+	}
+	var lived []devInfo
+	usbBySN := map[string]int{}
+	usbSNs := map[string]bool{}
+	if list, err := m.adb.Devices(); err == nil {
+		for _, d := range list {
+			if d.IsUSB && d.Online() {
+				meta := m.adb.FetchMetaTimeout(d.Serial, 2*time.Second)
+				sn := meta.SN
+				if sn == "" {
+					sn = d.Serial
+				}
+				kd := store.KnownDevice{Serial: sn, Brand: meta.Brand, Model: meta.Model,
+					Market: meta.Market, Android: meta.Android}
+				usbBySN[sn] = len(lived)
+				usbSNs[sn] = true
+				lived = append(lived, devInfo{serial: d.Serial, isUSB: true, meta: kd})
+				// 先把信息写进缓存，displayName 才能拿到 Market（P50 而不是 AL00）
+				m.mu.Lock()
+				m.known[d.Serial] = kd
+				m.known[sn] = kd
+				m.mu.Unlock()
+				m.logf("🔌 USB 设备已就绪：%s", m.displayName(d))
+			}
+		}
+	}
+
+	countMu := sync.Mutex{}
+	wifiSNs := map[string]bool{}
+	usbMerged := map[string]bool{}
+
+	// ---- 阶段二：扫局域网，每命中一台当场识别并记录（不再留到识别阶段）----
+	hits := netprobe.Scan(ifc.Prefix, port, func(done, total, found int, newIP string) {
 		m.mu.Lock()
 		m.rawScanned = done
 		m.scanTotalUI = total
-		if found > 0 {
-			m.scan.Phase = fmt.Sprintf("发现 %d 个 adb 端口，继续扫…", found)
+		m.mu.Unlock()
+
+		if newIP != "" {
+			countMu.Lock()
+			addr := fmt.Sprintf("%s:%d", newIP, port)
+			connected := m.adb.ConnectTimeout(addr, 1500*time.Millisecond)
+			var meta adb.Meta
+			if connected {
+				meta = m.adb.FetchMetaTimeout(addr, 1800*time.Millisecond)
+			}
+			sn := meta.SN
+			switch {
+			case sn != "" && usbSNs[sn] && !usbMerged[sn]:
+				usbMerged[sn] = true
+				if i, ok := usbBySN[sn]; ok {
+					lived[i].meta.LastIP = newIP
+					m.logf("🔗 %s 与 USB 是同一台设备（SN %s），已合并", addr, sn)
+				}
+			case sn != "" && wifiSNs[sn]:
+				m.logf("🔁 %s 与已扫到的设备 SN 相同，忽略", addr)
+			default:
+				if sn != "" {
+					wifiSNs[sn] = true
+				}
+				kd := store.KnownDevice{Serial: sn, Brand: meta.Brand, Model: meta.Model,
+					Market: meta.Market, Android: meta.Android, LastIP: newIP}
+				lived = append(lived, devInfo{serial: addr, isUSB: false, meta: kd})
+				name := strings.TrimSpace(meta.Brand + " " + meta.Model)
+				if name == "" {
+					name = "读不到机型"
+				}
+				m.logf("📶 无线设备已就绪：%s（%s）", addr, name)
+			}
+			countMu.Unlock()
 		}
+
+		countMu.Lock()
+		n := len(lived)
+		countMu.Unlock()
+		m.mu.Lock()
+		m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备…", n)
 		m.mu.Unlock()
 		m.flush()
 	})
+	_ = hits
 
 	// 先补完进度条（2 秒节奏 + 0.25s 停留），再进入识别阶段
 	m.mu.Lock()
@@ -287,52 +513,43 @@ func (m *Model) scanLAN() {
 	m.mu.Unlock()
 	m.finishScanProgress()
 
-	// 进度条走完之后，才切到「正在识别 N 台设备」
-	var found []string
-	if len(hits) > 0 {
+	// ---- 阶段三：识别阶段只做"假进度"（信息在扫描时已全部拿到）----
+	var targets []string
+	countMu.Lock()
+	for _, d := range lived {
+		targets = append(targets, d.serial)
+		kd := d.meta
+		if kd.Serial == "" {
+			kd.Serial = d.serial
+		}
 		m.mu.Lock()
-		m.scan.Phase = fmt.Sprintf("正在识别 %d 台设备", len(hits))
-		m.showFinishing = false      // 立刻从「正在结束扫描」切过来
+		m.known[d.serial] = kd
+		if kd.Serial != "" {
+			m.known[kd.Serial] = kd
+		}
+		m.mu.Unlock()
+	}
+	countMu.Unlock()
+
+	var found []string
+	if len(targets) > 0 {
+		m.mu.Lock()
+		m.scan.Phase = fmt.Sprintf("正在识别 %d 台设备", len(targets))
+		m.showFinishing = false
 		m.scanStage = "identifying"
 		m.mu.Unlock()
 		m.flush()
 	}
 	identifyStart := time.Now()
-	for _, h := range hits {
-		addr := fmt.Sprintf("%s:%d", h.IP, port)
-		m.logf("识别 %s …", addr)
-		// 先断开旧 transport：WiFi 已断时 adb server 里可能还留着僵尸连接，
-		// 不先断会"连上"旧记录，导致刚断网也能识别出设备
-		m.adb.Disconnect(addr)
-		// 识别阶段 2 秒足够：局域网内超过 2 秒说明设备不适合投屏，直接放弃
-		connected := m.adb.ConnectTimeout(addr, 2*time.Second)
-		// 关键：connect 成功不代表真在线（WiFi 刚断时会返回 already connected）。
-		// 必须再查 adb devices，确认状态是 device 才算识别成功。
-		online := false
-		if connected {
-			if list, err := m.adb.Devices(); err == nil {
-				for _, d := range list {
-					if d.Serial == addr && d.Online() {
-						online = true
-					}
-				}
-			} else {
-			}
+	for _, addr := range targets {
+		found = append(found, addr)
+		kind := "device"
+		if !strings.Contains(addr, ":") {
+			kind = "usb"
 		}
-		if online {
-			meta := m.adb.FetchMetaTimeout(addr, 2*time.Second)
-			if meta.SN != "" {
-				m.mu.Lock()
-				m.known[addr] = store.KnownDevice{Serial: meta.SN, Brand: meta.Brand,
-					Model: meta.Model, Market: meta.Market, Android: meta.Android, LastIP: h.IP}
-				m.mu.Unlock()
-				found = append(found, addr)
-				m.logf("→ %s（device）", m.displayName(adb.Device{Serial: addr, State: "device"}))
-			}
-		} else {
-			m.logf("→ 端口未开或已离线")
-		}
+		m.logf("→ %s（%s）", m.displayName(adb.Device{Serial: addr, State: "device"}), kind)
 	}
+
 	m.st.SaveKnown(m.known)
 
 	// 「正在识别 N 台设备」至少停留 1 秒
@@ -359,10 +576,12 @@ func (m *Model) scanLAN() {
 	} else {
 		m.scanFound = len(found)
 	}
-	// 用扫描结果直接构建设备列表（以扫描为准，不依赖 adb 里的残留记录）
+	// found 里既有 ip:port（无线）也有纯序列号（USB），按是否带冒号区分。
+	m.debugf("[扫描] 结束，命中 %d 台：%s", len(found), strings.Join(found, ", "))
 	devs := make([]adb.Device, 0, len(found))
 	for _, addr := range found {
-		devs = append(devs, adb.Device{Serial: addr, State: "device", IsUSB: false})
+		isUSB := !strings.Contains(addr, ":")
+		devs = append(devs, adb.Device{Serial: addr, State: "device", IsUSB: isUSB})
 	}
 	m.devices = devs
 	m.merged = m.buildMerged(devs)
@@ -491,6 +710,7 @@ func (m *Model) startMirror() {
 	m.mu.Lock()
 	m.running = true
 	m.usbMir = isUSB
+	m.mirrorSerial = serial // 记住这次用的链路，供 Wi-Fi/USB 自动切换判断
 	m.stopReq = false
 	m.busy = false
 	m.hint = "投屏运行中，关闭投屏窗口即可结束"
@@ -570,7 +790,42 @@ func (m *Model) stopMirror() {
 	r.Stop()
 }
 
+// restartMirror 链路变化（Wi-Fi 掉线 / 回来）时自动重启投屏，切到另一条链路。
+func (m *Model) restartMirror() {
+	m.mu.Lock()
+	if !m.running {
+		m.mu.Unlock()
+		return
+	}
+	if m.switching {
+		m.mu.Unlock()
+		return
+	}
+	m.switching = true
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		m.switching = false
+		m.mu.Unlock()
+	}()
+
+	m.stopMirror()
+	for i := 0; i < 50; i++ {
+		m.mu.Lock()
+		still := m.running
+		m.mu.Unlock()
+		if !still {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	m.startMirror()
+}
+
 func (m *Model) onMirrorExit(code int) {
+	m.debugf("[投屏] 进程退出 code=%d", code)
 	m.mu.Lock()
 	m.running = false
 	m.usbMir = false
