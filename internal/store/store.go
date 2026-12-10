@@ -49,12 +49,8 @@ var BitrateOptions = []string{"20M", "16M", "12M", "8M", "4M"}
 
 // DeviceRecord 是"上次那台"
 type DeviceRecord struct {
-	IP        string `json:"ip"`
-	Port      int    `json:"port"`
-	SerialUSB string `json:"serial_usb"`
-	Model     string `json:"model"`
-	Source    string `json:"source"`
-	Updated   string `json:"updated"`
+	IP   string `json:"ip"`
+	Port int    `json:"port"`
 }
 
 // KnownDevice 是机型缓存（按 SN）
@@ -65,6 +61,7 @@ type KnownDevice struct {
 	Market  string `json:"market"`
 	Android string `json:"android"`
 	LastIP  string `json:"last_ip"`
+	IsTV    bool   `json:"is_tv,omitempty"` // 电视/显示器等非手机大屏设备
 }
 
 // Store 读写上述文件
@@ -170,7 +167,6 @@ func (s *Store) LoadRecord() *DeviceRecord {
 func (s *Store) SaveRecord(rec DeviceRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec.Updated = time.Now().Format("2006-01-02 15:04:05")
 	writeJSON(s.path("device.json"), rec)
 }
 

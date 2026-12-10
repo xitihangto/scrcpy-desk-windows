@@ -29,15 +29,15 @@ var uiFS embed.FS
 //	release      → 日志放 %APPDATA%\ScrcpyDesk\
 var buildChannel = "dev"
 
-
-
 func main() {
 	debug := flag.Bool("debug", false, "打开 WebView2 调试（右键菜单 / devtools）")
 	serve := flag.Bool("serve", false, "不建窗口，改用本地 HTTP + 默认浏览器（WebView2 缺失时的兜底）")
 	allowVirtual := flag.Bool("allow-virtual-nic", false, "仅调试：放行虚拟网卡（虚拟机内测试用，正式使用不要带）")
+	bypassAll := flag.Bool("bypass-all-filters", false, "仅调试：放行全部网卡/网段过滤，保留僵尸网段判定（实验用）")
 	flag.Parse()
 
 	netprobe.AllowVirtual = *allowVirtual
+	netprobe.BypassAllFilters = *bypassAll
 
 	html, err := readUI()
 	if err != nil {

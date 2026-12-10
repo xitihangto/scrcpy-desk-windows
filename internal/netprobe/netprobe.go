@@ -18,6 +18,10 @@ import (
 // AllowVirtual 仅调试：放行虚拟网卡（虚拟机里客户机网卡本身就是虚拟的）
 var AllowVirtual bool
 
+// BypassAllFilters 实验模式：放行所有网卡/网段过滤，仅保留僵尸网段判定。
+// 用于复现"VPN 隧道把整段 IP 都当端口开放"的极端网络。正式使用必须为 false。
+var BypassAllFilters bool
+
 // virtualNameHints 是已知虚拟网卡的名字/描述片段（Windows 上叫法，macOS 上也兼容）
 var virtualNameHints = []string{
 	"vethernet",  // Hyper-V / WSL
@@ -67,12 +71,12 @@ func LocalIPv4s() []Iface {
 		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		// 点对点（VPN 隧道）直接排除
-		if ifc.Flags&net.FlagPointToPoint != 0 {
+		// 点对点（VPN 隧道）直接排除（实验模式下放行）
+		if !BypassAllFilters && ifc.Flags&net.FlagPointToPoint != 0 {
 			continue
 		}
 		isVirtual := Virtual(ifc.Name)
-		if isVirtual && !AllowVirtual {
+		if isVirtual && !AllowVirtual && !BypassAllFilters {
 			continue
 		}
 		addrs, err := ifc.Addrs()
@@ -88,6 +92,12 @@ func LocalIPv4s() []Iface {
 			if !isLAN(ip) {
 				continue
 			}
+			// 只接受 /24（实验模式下放行）
+			if !BypassAllFilters {
+				if ones, bits := ipn.Mask.Size(); bits != 32 || ones != 24 {
+					continue
+				}
+			}
 			out = append(out, Iface{Name: ifc.Name, IP: ip, Prefix: prefixOf(ip)})
 		}
 	}
@@ -98,13 +108,18 @@ func isLAN(ip net.IP) bool {
 	if ip == nil || ip.To4() == nil {
 		return false
 	}
+	if BypassAllFilters {
+		return true
+	}
 	if ip[0] == 169 && ip[1] == 254 { // 链路本地
 		return false
 	}
-	if ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 { // CGNAT / Tailscale
-		return false
-	}
-	return ip[0] == 10 || (ip[0] == 192 && ip[1] == 168) || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31)
+	// 10.x 与 100.64/10 一律放行：公司/校园网常用 10.x，部分宽带用 100.64/10。
+	// 宁可多扫一轮，也不能因为"看起来像大内网"就把真实网络整个跳过。
+	return ip[0] == 10 ||
+		(ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127) ||
+		(ip[0] == 192 && ip[1] == 168) ||
+		(ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31)
 }
 
 func prefixOf(ip net.IP) string {
@@ -122,7 +137,7 @@ func Skipped() []string {
 		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		if Virtual(ifc.Name) && !AllowVirtual {
+		if Virtual(ifc.Name) && !AllowVirtual && !BypassAllFilters {
 			if addrs, err := ifc.Addrs(); err == nil && len(addrs) > 0 {
 				out = append(out, ifc.Name)
 			}
@@ -139,6 +154,116 @@ type ScanResult struct {
 // Scan 扫一个 /24（先快扫再补扫），progress 回调 (已扫, 总数)
 // Scan 只扫一轮（超时 1.5s，兼顾锁屏/省电时首包慢）。
 // progress(done, total, hits)：done 已扫数、total 总数、hits 当前已发现端口数。
+// ScanAll 把所有网段的 IP 合并成一个大列表，一次性并发扫完（与 macOS 版一致）。
+// 这样 progress 回调用到的 hits 天然是"全局命中总数"，不需要按网段累加。
+// 返回 每个 IP → 所属网段前缀 的映射，供僵尸网段判定按段聚合。
+func ScanAll(prefixes []string, port int, progress func(done, total, hits int)) map[string]string {
+	hosts := make([]string, 0, 254*len(prefixes))
+	prefixOfIP := make(map[string]string, cap(hosts))
+	for _, p := range prefixes {
+		for i := 1; i <= 254; i++ {
+			ip := p + "." + itoa(i)
+			hosts = append(hosts, ip)
+			prefixOfIP[ip] = p
+		}
+	}
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		hits = make(map[string]string, 64)
+		done int
+	)
+	sem := make(chan struct{}, 64)
+	for _, h := range hosts {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(ip string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			t0 := time.Now()
+			ok := portOpen(ip, port, 300*time.Millisecond)
+			cost := time.Since(t0)
+			if ok {
+				debugf("[扫描命中] %s:%d 耗时%.0fms（仅TCP可达，未验证）", ip, port, float64(cost.Milliseconds()))
+			}
+			mu.Lock()
+			done++
+			d := done
+			if ok {
+				hits[ip] = prefixOfIP[ip]
+			}
+			n := len(hits)
+			mu.Unlock()
+			if progress != nil && (d%16 == 0 || ok) {
+				progress(d, len(hosts), n)
+			}
+		}(h)
+	}
+	wg.Wait()
+	if progress != nil {
+		progress(len(hosts), len(hosts), len(hits))
+	}
+	return hits
+}
+
+// ScanOnly 只做 TCP 探测、返回命中的 IP 列表，**不做任何识别**。
+// 给"僵尸网段判定"用：先拿到整段命中数，再决定要不要逐个 adb connect。
+func ScanOnly(prefix string, port int, progress func(done, total, hits int)) []string {
+	hosts := make([]string, 0, 254)
+	for i := 1; i <= 254; i++ {
+		hosts = append(hosts, prefix+"."+itoa(i))
+	}
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		hits []string
+		done int
+	)
+	sem := make(chan struct{}, 64)
+	for _, h := range hosts {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(ip string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			t0 := time.Now()
+			ok := portOpen(ip, port, 300*time.Millisecond)
+			cost := time.Since(t0)
+			if ok {
+				debugf("[扫描命中] %s:%d 耗时%.0fms（仅TCP可达，未验证）", ip, port, float64(cost.Milliseconds()))
+			}
+			mu.Lock()
+			done++
+			d := done
+			if ok {
+				hits = append(hits, ip)
+			}
+			n := len(hits)
+			mu.Unlock()
+			if progress != nil && d%16 == 0 {
+				progress(d, len(hosts), n)
+			}
+		}(h)
+	}
+	wg.Wait()
+	if progress != nil {
+		progress(len(hosts), len(hosts), len(hits))
+	}
+	return hits
+}
+
+// ZombieThreshold 一个 /24 里命中超过这个数，判定为异常网段（VPN 隧道 / 防火墙全端口回 SYN-ACK）
+const ZombieThreshold = 200
+
+// Debugf 由上层注入，用来把扫描细节写进 debug.log（nil 时不写）
+var Debugf func(format string, args ...any)
+
+func debugf(format string, args ...any) {
+	if Debugf != nil {
+		Debugf(format, args...)
+	}
+}
+
 func Scan(prefix string, port int, progress func(done, total, hits int, newIP string)) []ScanResult {
 	hosts := make([]string, 0, 254)
 	for i := 1; i <= 254; i++ {

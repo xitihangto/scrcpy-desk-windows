@@ -151,6 +151,7 @@ type Meta struct {
 	Model   string
 	Market  string // 市场名（HUAWEI P50）
 	Android string
+	IsTV    bool // 电视/显示器等非手机大屏设备（快判据）
 }
 
 // 市场名属性链，取第一个非空；与 macOS 版保持一致
@@ -199,6 +200,10 @@ func (c Client) FetchMetaTimeout(serial string, timeout time.Duration) Meta {
 	if strings.HasPrefix(strings.ToLower(m.Market), "android") {
 		m.Market = ""
 	}
+	// 快判据：HDMI 设备类型 = 0（Sink，即显示端），或 characteristics 含 tv
+	hdmi := strings.TrimSpace(values["ro.hdmi.device_type"])
+	chars := strings.ToLower(strings.TrimSpace(values["ro.build.characteristics"]))
+	m.IsTV = hdmi == "0" || strings.Contains(chars, "tv")
 	return m
 }
 

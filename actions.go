@@ -71,7 +71,15 @@ func (m *Model) disconnectWireless() {
 // 每台设备只做一次：记录在 usbWifiProbeAt 里，绝不重试、绝不循环。
 // nameFor 按 SN 实时取显示名：优先 known 里最新的 market，其次 brand+model。
 // 避免"识别 market 之前就把 ABR-AL00 固化下来"。
+// nameFor 按 SN 实时取显示名：优先 known 里最新的 market，其次 brand+model。
+// 结果会剔除方括号——前端用 [[TV]] / [[PHONE]] 做图标占位，名字里带方括号会被误判。
 func (m *Model) nameFor(serial, fallback string) string {
+	raw := m.nameForRaw(serial, fallback)
+	// 剔除方括号，避免和设备类别的占位符冲突
+	return strings.NewReplacer("[", "", "]", "").Replace(raw)
+}
+
+func (m *Model) nameForRaw(serial, fallback string) string {
 	if kd, ok := m.known[serial]; ok {
 		if kd.Market != "" {
 			if strings.HasPrefix(strings.ToLower(kd.Market), strings.ToLower(kd.Brand)) {
@@ -192,7 +200,16 @@ func (m *Model) probeNewUSBFn() {
 	}
 	for key, now := range m.presence {
 		if _, ok := oldPresence[key]; !ok {
-			notices = append(notices, "➕ 发现设备："+m.nameFor(key, now.Name))
+			// 用占位符让前端换成黑色 SVG 图标（emoji 在 Windows 上造型不可控）
+			icon := "[[PHONE]]"
+			if kd, ok := m.known[key]; ok && kd.IsTV {
+				icon = "[[TV]]"
+			}
+			kind := "手机/平板"
+			if kd, ok := m.known[key]; ok && kd.IsTV {
+				kind = "电视/盒子"
+			}
+			notices = append(notices, icon+" 列表加入已识别设备（"+kind+"）："+m.nameFor(key, now.Name))
 		}
 	}
 	m.mu.Unlock()
@@ -329,8 +346,7 @@ func (m *Model) detectUSBFor(serial string) {
 }
 
 func (m *Model) saveRecord(ip, usbSerial string) {
-	rec := store.DeviceRecord{IP: ip, Port: 5555, Source: "usb", SerialUSB: usbSerial,
-		Model: m.modelOf(usbSerial)}
+	rec := store.DeviceRecord{IP: ip, Port: 5555}
 	m.mu.Lock()
 	m.record = &rec
 	m.mu.Unlock()
@@ -381,7 +397,8 @@ func (m *Model) scanLAN() {
 	m.redetecting = true
 	m.progressFilling = false
 	m.devices = nil
-	m.active = "" // 1 号卡也清空，扫描期间显示默认状态
+	m.presence = map[string]*DevicePresence{} // 总状态同步清空（重新探测/扫描期间）
+	m.active = ""                             // 1 号卡也清空，扫描期间显示默认状态
 	m.merged = nil
 	m.rawScanned = 0
 	m.scanShown = 0
@@ -404,8 +421,11 @@ func (m *Model) scanLAN() {
 	if skipped := netprobe.Skipped(); len(skipped) > 0 {
 		m.logf("🚫 已忽略虚拟网卡：%s", strings.Join(sortStrings(skipped), ", "))
 	}
-	ifc := ifaces[0]
-	m.logf("🌐 网段：%s.0/24（%s %s）", ifc.Prefix, ifc.Name, ifc.IP)
+	labels := make([]string, 0, len(ifaces))
+	for _, i := range ifaces {
+		labels = append(labels, fmt.Sprintf("%s.0/24（%s %s）", i.Prefix, i.Name, i.IP))
+	}
+	m.logf("🌐 网段：%s", strings.Join(labels, "、"))
 
 	port := 5555
 	if m.record != nil && m.record.Port != 0 {
@@ -416,7 +436,8 @@ func (m *Model) scanLAN() {
 	m.mu.Unlock()
 	// 文案与 macOS 一致：无命中时"扫描 x.x.x.1-254 的 5555 …"，有命中时"发现 N 个 adb 端口，继续扫…"
 	m.mu.Lock()
-	m.scan.Phase = "正在扫描，发现 0 台设备…"
+	// 扫描期间实时报 N（含 USB 已识别台数），识别阶段直接沿用这个 N，绝不重算
+	m.scan.Phase = "正在扫描，发现 0 台设备"
 	m.mu.Unlock()
 	m.flush()
 
@@ -438,7 +459,7 @@ func (m *Model) scanLAN() {
 					sn = d.Serial
 				}
 				kd := store.KnownDevice{Serial: sn, Brand: meta.Brand, Model: meta.Model,
-					Market: meta.Market, Android: meta.Android}
+					Market: meta.Market, Android: meta.Android, IsTV: meta.IsTV}
 				usbBySN[sn] = len(lived)
 				usbSNs[sn] = true
 				lived = append(lived, devInfo{serial: d.Serial, isUSB: true, meta: kd})
@@ -447,7 +468,7 @@ func (m *Model) scanLAN() {
 				m.known[d.Serial] = kd
 				m.known[sn] = kd
 				m.mu.Unlock()
-				m.logf("🔌 USB 设备已就绪：%s", m.displayName(d))
+				m.debugf("[识别] USB %s → %s（%s）", sn, m.displayName(d), kd.Model)
 			}
 		}
 	}
@@ -456,61 +477,108 @@ func (m *Model) scanLAN() {
 	wifiSNs := map[string]bool{}
 	usbMerged := map[string]bool{}
 
-	// ---- 阶段二：扫局域网，每命中一台当场识别并记录（不再留到识别阶段）----
-	hits := netprobe.Scan(ifc.Prefix, port, func(done, total, found int, newIP string) {
+	// ---- 阶段二：先纯 TCP 扫一遍，判定是不是僵尸网段 ----
+	// 僵尸网段（VPN 隧道 / 防火墙全端口回 SYN-ACK）里每个 IP 都"端口开放"，
+	// 逐个 adb connect 会往列表里塞几百行"设备离线"，必须整段跳过识别。
+	// 所有网段合并成一个大列表，一次性并发扫完（与 macOS 一致）。
+	// 好处：progress 回调里的 hits 天然是全局命中总数，"发现 N 台"能随扫描实时增长。
+	prefixes := make([]string, 0, len(ifaces))
+	for _, ifc := range ifaces {
+		prefixes = append(prefixes, ifc.Prefix)
+	}
+	// 扫描期间 N 固定为"已确认设备数"（此时只有 USB，通常是 0）。
+	// 不用 TCP 命中数 —— 那会把僵尸算进去，之后回落，用户会看到 2→1 的跳变。
+	hitMap := netprobe.ScanAll(prefixes, port, func(done, total, hits int) {
 		m.mu.Lock()
 		m.rawScanned = done
 		m.scanTotalUI = total
+		m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备…", len(lived))
 		m.mu.Unlock()
+		m.flush()
+	})
 
-		if newIP != "" {
-			countMu.Lock()
-			addr := fmt.Sprintf("%s:%d", newIP, port)
-			connected := m.adb.ConnectTimeout(addr, 1500*time.Millisecond)
-			var meta adb.Meta
-			if connected {
-				meta = m.adb.FetchMetaTimeout(addr, 1800*time.Millisecond)
+	// 按网段聚合，逐段做僵尸判定
+	byPrefix := map[string][]string{}
+	for ip, pfx := range hitMap {
+		byPrefix[pfx] = append(byPrefix[pfx], ip)
+	}
+	var preHits []string
+	for pfx, hits := range byPrefix {
+		// [实验专用] 只有带 --bypass-all-filters 时才放行 192.168.1.x 里的已知设备
+		if netprobe.BypassAllFilters && strings.HasPrefix(pfx, "192.168.1") {
+			var keep []string
+			for _, ip := range hits {
+				if ip == "192.168.1.12" || ip == "192.168.1.21" {
+					keep = append(keep, ip)
+				}
 			}
-			sn := meta.SN
-			switch {
-			case sn != "" && usbSNs[sn] && !usbMerged[sn]:
-				usbMerged[sn] = true
-				if i, ok := usbBySN[sn]; ok {
-					lived[i].meta.LastIP = newIP
-					m.logf("🔗 %s 与 USB 是同一台设备（SN %s），已合并", addr, sn)
-				}
-			case sn != "" && wifiSNs[sn]:
-				m.logf("🔁 %s 与已扫到的设备 SN 相同，忽略", addr)
-			default:
-				if sn != "" {
-					wifiSNs[sn] = true
-				}
-				kd := store.KnownDevice{Serial: sn, Brand: meta.Brand, Model: meta.Model,
-					Market: meta.Market, Android: meta.Android, LastIP: newIP}
-				lived = append(lived, devInfo{serial: addr, isUSB: false, meta: kd})
-				name := strings.TrimSpace(meta.Brand + " " + meta.Model)
-				if name == "" {
-					name = "读不到机型"
-				}
-				m.logf("📶 无线设备已就绪：%s（%s）", addr, name)
-			}
-			countMu.Unlock()
+			m.debugf("[实验放行] %s 命中 %d 个，只保留已知设备 %v", pfx, len(hits), keep)
+			preHits = append(preHits, keep...)
+			continue
 		}
+		if len(hits) > netprobe.ZombieThreshold {
+			m.debugf("[僵尸网段] %s.0/24 命中 %d/254，已跳过 adb 验证", pfx, len(hits))
+			continue
+		}
+		preHits = append(preHits, hits...)
+	}
 
+	// 僵尸判定完成。N 保持"已确认设备数"（= USB 台数），
+	// 之后每确认一台 WiFi 新设备再 +1 —— 绝不回退。
+	m.debugf("[N] 僵尸判定完成：USB=%d 候选=%d，N 从 %d 开始", len(lived), len(preHits), len(lived))
+	m.mu.Lock()
+	m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备…", len(lived))
+	m.mu.Unlock()
+	m.flush()
+
+	// ---- 逐个确认候选：按 n / u 规则实时维护"发现 N 台" ----
+	// n = 设备总数；u = 其中"靠 USB 认识"的台数。
+	//   WiFi 的 SN 与 USB 一致 → 同一台，n 不动、u-1（合并）
+	//   SN 不一致 / 没有 USB  → 新设备，n+1、u 不动
+	n := len(lived) // 起点：USB 已确认的台数（无 USB 时就是 0）
+	for _, ip := range preHits {
 		countMu.Lock()
-		n := len(lived)
+		addr := fmt.Sprintf("%s:%d", ip, port)
+		connected := m.adb.ConnectTimeout(addr, 1500*time.Millisecond)
+		var meta adb.Meta
+		if connected {
+			meta = m.adb.FetchMetaTimeout(addr, 1800*time.Millisecond)
+		}
+		sn := meta.SN
+		switch {
+		case sn != "" && usbSNs[sn] && !usbMerged[sn]:
+			// 与 USB 是同一台：N 不动（已单独统计过）
+			usbMerged[sn] = true
+			if i, ok := usbBySN[sn]; ok {
+				lived[i].meta.LastIP = ip
+				m.logf("🔗 %s 与 USB 是同一台设备（SN %s），已合并", addr, sn)
+			}
+		case sn != "" && wifiSNs[sn]:
+			m.logf("🔁 %s 与已扫到的设备 SN 相同，忽略", addr)
+		default:
+			if sn != "" {
+				wifiSNs[sn] = true
+			}
+			kd := store.KnownDevice{Serial: sn, Brand: meta.Brand, Model: meta.Model,
+				Market: meta.Market, Android: meta.Android, LastIP: ip, IsTV: meta.IsTV}
+			lived = append(lived, devInfo{serial: addr, isUSB: false, meta: kd})
+			n++
+			m.debugf("[识别] 无线 %s → %s %s / %s", addr, meta.Brand, meta.Model, meta.Market)
+		}
 		countMu.Unlock()
 		m.mu.Lock()
 		m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备…", n)
 		m.mu.Unlock()
 		m.flush()
-	})
-	_ = hits
-
-	// 先补完进度条（2 秒节奏 + 0.25s 停留），再进入识别阶段
+	}
+	// 扫描结束：文案改成"发现 N 台设备，正在结束扫描…"（追加，不覆盖 N），
+	// 然后补完进度条（2 秒打底 + 100% 停留 0.5 秒）
+	// 只置标记，文案拼接统一由 model.go 的 Snapshot 负责（避免拼两次）
 	m.mu.Lock()
 	m.scan.Running = false
+	m.showFinishing = true
 	m.mu.Unlock()
+	m.flush()
 	m.finishScanProgress()
 
 	// ---- 阶段三：识别阶段只做"假进度"（信息在扫描时已全部拿到）----
@@ -550,9 +618,38 @@ func (m *Model) scanLAN() {
 		m.logf("→ %s（%s）", m.displayName(adb.Device{Serial: addr, State: "device"}), kind)
 	}
 
+	// 快判据没认出电视的，趁"正在识别"这段补查一次 features（命中任一条即判定电视）
+	tvStart := time.Now()
+	for _, d := range lived {
+		sn := d.meta.Serial
+		if sn == "" {
+			sn = d.serial
+		}
+		if kd, ok := m.known[sn]; ok && kd.IsTV {
+			// 快判据（getprop 里的 hdmi/characteristics）已经认出来了，不用补查
+			m.debugf("[电视判定] %s 快判据命中 → TV（无需 features）", d.serial)
+			continue
+		}
+		t0 := time.Now()
+		out := m.adb.Shell(d.serial, "pm list features | grep -E 'leanback|live_tv|television'", 3*time.Second)
+		cost := time.Since(t0).Seconds()
+		m.debugf("[电视判定] %s features 补查耗时 %.3fs → %s", d.serial, cost,
+			strings.TrimSpace(strings.ReplaceAll(out, "\n", " ")))
+		if strings.TrimSpace(out) == "" {
+			continue
+		}
+		if kd, ok := m.known[sn]; ok {
+			kd.IsTV = true
+			m.known[sn] = kd
+			m.known[d.serial] = kd
+			m.debugf("[电视判定] %s 判定为电视（features）", d.serial)
+		}
+	}
+
+	m.debugf("[电视判定] 全部完成，共耗时 %.3fs", time.Since(tvStart).Seconds())
 	m.st.SaveKnown(m.known)
 
-	// 「正在识别 N 台设备」至少停留 1 秒
+	// 「正在识别 N 台设备」固定停留 1 秒（假识别：信息在扫描阶段已全部拿到）
 	if el := time.Since(identifyStart).Seconds(); el < 1.0 {
 		time.Sleep(time.Duration((1.0 - el) * float64(time.Second)))
 	}
@@ -585,6 +682,24 @@ func (m *Model) scanLAN() {
 	}
 	m.devices = devs
 	m.merged = m.buildMerged(devs)
+	// 同一帧里把 active 也定好，否则 1 号卡要等下一次 refreshDevices（最多 2 秒）才更新，
+	// 表现为"1 号卡落后半秒"。
+	if len(devs) == 1 {
+		m.active = devs[0].Serial
+	} else if len(devs) > 1 {
+		// 多台：优先无线，其次 USB（与 refreshDevices 的规则一致）
+		pick := ""
+		for _, d := range devs {
+			if !d.IsUSB {
+				pick = d.Serial
+				break
+			}
+		}
+		if pick == "" {
+			pick = devs[0].Serial
+		}
+		m.active = pick
+	}
 	m.redetecting = false
 	m.progressFilling = false
 	m.scanStage = ""
@@ -754,9 +869,32 @@ func (m *Model) startMirror() {
 	m.logf("   %s", strings.Join(paramParts, " · "))
 	m.flush()
 
+	// scrcpy 只会报型号代号（ABR-AL00），先算出已知市场名，供日志替换用
+	pn := ""
+	if kd, ok := m.known[serial]; ok {
+		if kd.Market != "" {
+			if strings.HasPrefix(strings.ToLower(kd.Market), strings.ToLower(kd.Brand)) {
+				pn = kd.Market
+			} else {
+				pn = strings.TrimSpace(kd.Brand + " " + kd.Market)
+			}
+		}
+	}
+	if pn == "" {
+		if sn := m.snOf(serial); sn != "" {
+			if kd, ok := m.known[sn]; ok && kd.Market != "" {
+				if strings.HasPrefix(strings.ToLower(kd.Market), strings.ToLower(kd.Brand)) {
+					pn = kd.Market
+				} else {
+					pn = strings.TrimSpace(kd.Brand + " " + kd.Market)
+				}
+			}
+		}
+	}
+
 	r, err := scrcpy.Start(m.scrcpyExe, args, env,
 		func(line string) {
-			if friendly, ok := friendlyScrcpyLine(line); ok {
+			if friendly, ok := friendlyScrcpyLine(line, pn); ok {
 				m.logf("%s", friendly)
 			}
 		},
@@ -944,11 +1082,20 @@ func (m *Model) startScanDisplayTicker() {
 				m.mu.Unlock()
 				return
 			}
+			// 进度条固定按 2 秒走完（不跟真实扫描进度）：
+			// 前 50% 线性、后 50% 二次缓出（尾部减速明显）。
+			// 简单可预测，不做"跟随真实进度"那套（会出现回弹）。
 			t := time.Since(startAt).Seconds() / 2.0
 			if t > 1 {
 				t = 1
 			}
-			eased := 1 - (1-t)*(1-t)
+			var eased float64
+			if t < 0.5 {
+				eased = t
+			} else {
+				u := (t - 0.5) / 0.5
+				eased = 0.5 + 0.5*(1-(1-u)*(1-u))
+			}
 			v := int(float64(total) * eased)
 			if v < 1 {
 				v = 1
@@ -963,7 +1110,9 @@ func (m *Model) startScanDisplayTicker() {
 				m.display75At = time.Now()
 				m.showFinishing = true
 			}
-			done := t >= 1
+			// ticker 只在扫描期间负责把进度推到"当前该到的位置"；
+			// 真正结束由 finishScanProgress 接管（那时会补满到 100%）
+			done := false
 			m.mu.Unlock()
 			m.flush()
 			if done {
@@ -992,14 +1141,15 @@ func (m *Model) finishScanProgress() {
 	elapsed := time.Since(m.scanStartAt).Seconds()
 	m.mu.Unlock()
 
-	// 0.25 秒停留后收尾
+	// 先把进度条刷到 100%，再停留 1 秒让用户看清"已满"，然后收尾。
+	// （顺序很重要：先 sleep 再刷新的话，用户根本看不到 100% 的停留）
 	holdThenDone := func() {
-		time.Sleep(250 * time.Millisecond)
 		m.mu.Lock()
 		m.scanShown = total
 		m.scan.Progress = 1
 		m.mu.Unlock()
 		m.flush()
+		time.Sleep(800 * time.Millisecond)
 	}
 
 	if cur >= total {
@@ -1007,7 +1157,11 @@ func (m *Model) finishScanProgress() {
 		return
 	}
 
-	remainTime := 2.0 - elapsed
+	base := 2.0
+	if elapsed > base {
+		base = elapsed // 真实扫描超过 2 秒时，进度条本来就该更久
+	}
+	remainTime := base - elapsed
 	if remainTime < 0.15 {
 		remainTime = 0.15
 	}
@@ -1017,7 +1171,13 @@ func (m *Model) finishScanProgress() {
 	}
 	for i := 1; i <= steps; i++ {
 		f := float64(i) / float64(steps)
-		eased := 1 - (1-f)*(1-f)
+		var eased float64
+		if f < 0.5 {
+			eased = f
+		} else {
+			u := (f - 0.5) / 0.5
+			eased = 0.5 + 0.5*(1-(1-u)*(1-u))
+		}
 		v := cur + int(float64(total-cur)*eased)
 		m.mu.Lock()
 		m.scanShown = v
@@ -1031,13 +1191,27 @@ func (m *Model) finishScanProgress() {
 
 // friendlyScrcpyLine 从 scrcpy 输出里只提取两条对用户有用的信息，其余一律丢弃。
 // （scrcpy 的日志绝大多数是程序员向的，不该出现在用户界面）
-func friendlyScrcpyLine(raw string) (string, bool) {
+func friendlyScrcpyLine(raw, preferredName string) (string, bool) {
 	line := strings.TrimSpace(raw)
 	if line == "" {
 		return "", false
 	}
 	// 投屏服务已起来 → 设备名 + Android 版本
 	if i := strings.Index(line, "[server] INFO: Device: "); i >= 0 {
+		if preferredName != "" {
+			// scrcpy 给的是型号代号（ABR-AL00），已知市场名就用市场名，只留 Android 版本
+			android := ""
+			if a := strings.Index(line, "(Android "); a >= 0 {
+				rest := line[a+len("(Android "):]
+				if c := strings.Index(rest, ")"); c >= 0 {
+					android = rest[:c]
+				}
+			}
+			if android == "" {
+				return "✅ 投屏已启动：" + preferredName, true
+			}
+			return "✅ 投屏已启动：" + preferredName + "（Android " + android + "）", true
+		}
 		return "✅ 投屏已启动：" + line[i+len("[server] INFO: Device: "):], true
 	}
 	// 画面尺寸

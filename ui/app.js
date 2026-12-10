@@ -36,6 +36,12 @@ const ICON_WIFI_WHITE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="n
 // 透明占位图标：与 ICON_WIFI 同尺寸，用来撑住行高（不可见）
 const ICON_WIFI_TRANSPARENT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="transparent" stroke-width="2.2" style="visibility:hidden"><path d="M3 9a16 16 0 0 1 18 0"/><path d="M6.5 12.5a11 11 0 0 1 11 0"/><path d="M10 16a6 6 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1.2" fill="transparent" stroke="none"/></svg>`;
 const ICON_USB_LIGHT = `<svg width="12" height="12" viewBox="0 0 88.784 88.784" fill="#FFFFFF" xmlns="http://www.w3.org/2000/svg" style="flex:0 0 auto"><path d="M58.74,0H30.027v26.033H58.74C58.74,26.033,58.74,0,58.74,0z M40.173,17.497h-6.281v-6.281h6.281 V17.497z M54.875,17.497h-6.277v-6.281h6.277V17.497z M65.436,28.931c-0.204,0.612-1.027,1.045-2.434,1.045H25.846c-1.525,0-2.412-0.497-2.498-1.199 c-0.104,0.39-0.168,0.841-0.168,1.396v28.684c0,4.556,3.819,8.285,8.482,8.285h25.442c4.663,0,8.478-3.729,8.478-8.285V30.173 C65.59,29.679,65.518,29.293,65.436,28.931z M47.108,74.182h5.075c1.432,0,2.609-1.17,2.609-2.605v-1.843c0-0.136-0.064-0.251-0.075-0.379 h-20.65c-0.025,0.129-0.075,0.247-0.075,0.379v1.843c0,1.428,1.163,2.605,2.602,2.605h5.264c0.161,1.406,0.784,4.32,3.189,7.233 c4.03,4.885,10.944,7.369,20.557,7.369v-5.2C50.372,83.58,47.602,76.659,47.108,74.182z"/></svg>`;
+// 设备类别小图标：显示器（电视） / 手机（其余）
+const ICON_DISPLAY_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#8E8E93" stroke-width="1.8" stroke-linejoin="round" style="vertical-align:-1px;margin-left:5px"><rect x="2.2" y="4.6" width="19.6" height="13.2" rx="1.6"/><rect x="4" y="6.4" width="16" height="9.6" fill="#8E8E93" stroke="none"/><path d="M8.6 21h6.8" stroke-linecap="round"/><path d="M12 17.8v3.2"/></svg>`;
+const ICON_PHONE_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#8E8E93" stroke-width="1.8" stroke-linejoin="round" style="vertical-align:-1px;margin-left:5px"><rect x="7" y="2.2" width="10" height="19.6" rx="2.2"/><rect x="8.5" y="4.4" width="7" height="14.2" fill="#8E8E93" stroke="none"/><path d="M11 20.6h2" stroke-linecap="round"/></svg>`;
+// 日志用的设备类别小图标（黑色线条，与文字同色，跨平台一致）
+const LOG_ICON_TV = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#3A3A3C" stroke-width="1.8" stroke-linejoin="round" style="vertical-align:-1px;margin-right:4px"><rect x="2.2" y="4.6" width="19.6" height="13.2" rx="1.6"/><rect x="4" y="6.4" width="16" height="9.6" fill="#3A3A3C" stroke="none"/><path d="M8.6 21h6.8" stroke-linecap="round"/><path d="M12 17.8v3.2"/></svg>`;
+const LOG_ICON_PHONE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#3A3A3C" stroke-width="1.8" stroke-linejoin="round" style="vertical-align:-1px;margin-right:4px"><rect x="7" y="2.2" width="10" height="19.6" rx="2.2"/><rect x="8.5" y="4.4" width="7" height="14.2" fill="#3A3A3C" stroke="none"/><path d="M11 20.6h2" stroke-linecap="round"/></svg>`;
 const ICON_REFRESH = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#1f2328" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:3px"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`;
 const ICON_NONE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#DE5257" stroke-width="2.2" stroke-linecap="round"><rect x="7" y="2" width="10" height="20" rx="2.4"/><path d="M4 4l16 16"/></svg>`;
 
@@ -237,7 +243,7 @@ function renderRows(s) {
     return `<div class="row">
       <div class="row-icons ${single ? "single" : ""}">${icons}</div>
       <div class="row-main">
-        <div class="row-title">${esc(r.title)}</div>
+        <div class="row-title">${esc(r.title)}${r.isTV ? ICON_DISPLAY_SM : ICON_PHONE_SM}</div>
         <div class="row-sub">${esc(r.sub)}</div>
       </div>
       <div class="row-right">
@@ -338,9 +344,13 @@ function renderLog(s) {
   const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
   const hasNew = s.log.length !== lastLogLen;
   lastLogLen = s.log.length;
-  el.textContent = s.log.join("\n");
-  // 只有"在底部"或"来了新内容"时才自动滚到底；
-  // 用户主动往上翻（不在底部）且没有新内容时，保持他看的位置不动。
+  // 后端用占位符 [[TV]] / [[PHONE]] 表示设备类别，这里换成黑色 SVG（跨平台一致）
+  const html = s.log.map((line) =>
+    esc(line)
+      .replaceAll("[[TV]]", LOG_ICON_TV)
+      .replaceAll("[[PHONE]]", LOG_ICON_PHONE)
+  ).join("\n");
+  el.innerHTML = html;
   if (atBottom || hasNew) el.scrollTop = el.scrollHeight;
 }
 

@@ -13,11 +13,12 @@ import (
 	"unsafe"
 
 	"scrcpydesk/internal/adb"
+	"scrcpydesk/internal/netprobe"
 	"scrcpydesk/internal/scrcpy"
 	"scrcpydesk/internal/store"
 )
 
-const appVersion = "0.2.1"
+const appVersion = "0.2.2"
 
 // ---------- 发给前端的状态 ----------
 
@@ -68,6 +69,7 @@ type RowState struct {
 	State   string `json:"state"`
 	Picked  bool   `json:"picked"`
 	CanPick bool   `json:"canPick"`
+	IsTV    bool   `json:"isTV"` // 电视/显示器等非手机大屏设备
 }
 
 type ScanState struct {
@@ -120,11 +122,13 @@ type merged struct {
 
 // DevicePresence 设备栏的"总状态"：有没有 USB、有没有 WiFi 绿字、这一轮是否已探测过
 type DevicePresence struct {
-	HasUSB  bool
-	HasWifi bool
-	Probed  bool
-	LastIP  string
-	Name    string
+	HasUSB   bool
+	HasWifi  bool
+	Probed   bool
+	LastIP   string
+	Name     string
+	IsPicked bool // 用户是否已选定这台（选中状态也属于总参数）
+	IsOnline bool // 当前是否在线（state=device），一切"在不在"的判断都看它
 }
 
 type Model struct {
@@ -183,6 +187,16 @@ type Model struct {
 }
 
 // NewModel 创建并加载持久化状态
+// doRedetect 是「重新探测」的唯一实现。启动初始化也直接调它，
+// 保证初始化与重新探测永远不会走成两套逻辑。
+func (m *Model) doRedetect() {
+	// 从零开始：先断开遗留的无线 adb 连接
+	m.dropStaleWireless("重新探测")
+	m.refreshDevices(false)
+	m.logf("🌐 正在扫描局域网和 USB 设备…")
+	m.scanLAN()
+}
+
 func NewModel(st *store.Store, emit func(string)) *Model {
 	m := &Model{
 		st:        st,
@@ -201,6 +215,8 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 	if err == nil {
 		m.exeDir = filepath.Dir(exe)
 	}
+	// 让 netprobe 的扫描细节也写进 debug.log
+	netprobe.Debugf = func(format string, args ...any) { m.debugf(format, args...) }
 	m.adb = adb.Client{Bin: filepath.Join(m.exeDir, "bin", "adb.exe")}
 	m.scrcpyExe = filepath.Join(m.exeDir, "bin", "scrcpy.exe")
 	if _, err := os.Stat(m.adb.Bin); err != nil {
@@ -213,6 +229,7 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 // Run 主循环：每 2 秒刷新一次
 func (m *Model) Run() {
 	m.logf("Scrcpy Desk %s 启动（%s）", appVersion, runtime.GOARCH)
+	m.debugf("[启动] 参数=%v 实验模式=%v", os.Args, netprobe.BypassAllFilters)
 	m.logDiagnostics()
 	m.flush()
 
@@ -233,11 +250,8 @@ func (m *Model) Run() {
 		// 重新探测时 server 是健康的，所以没这问题。
 		m.logf("🚀 启动初始化，正在启动 adb server …")
 		m.adb.KillServer()
-		// 与「重新探测」完全一致：断开旧连接 → 刷新设备（顺带预热 adb）→ 扫描
-		m.dropStaleWireless("启动初始化")
-		m.refreshDevices(false)
-		m.logf("🚀 开始扫描局域网…")
-		m.scanLAN()
+		// 从这里开始 == 用户点了一次「重新探测」
+		m.doRedetect()
 	}()
 	t := time.NewTicker(2 * time.Second)
 	for {
@@ -277,7 +291,7 @@ func (m *Model) dropStaleWireless(reason string) {
 	if len(stale) == 0 {
 		return
 	}
-	m.logf("🔌 断开 %d 个遗留的无线连接（%s）", len(stale), reason)
+	m.logf("🔌 清空已有设备，断开旧的连接，准备开始…")
 	for _, addr := range stale {
 		m.adb.Disconnect(addr)
 	}
@@ -420,33 +434,36 @@ func (m *Model) refreshDevices(first bool) {
 			usbSerial = d.Serial
 		}
 	}
-	// 当前 active 是否还处于"在线"状态（关键：断网/拔线后必须失效）
-	activeAlive := false
-	if m.active != "" {
-		for _, d := range clean {
-			if d.Online() && d.Serial == m.active {
-				activeAlive = true
-				break
-			}
+	// 选中规则（两端统一，一切以总参数 presence 为准）：
+	//   ① presence 里标了 IsPicked 且仍在线 → 用它
+	//   ② 只有一台在线 → 自动选它
+	//   ③ 多台且没人被标记 → 清空（界面显示「请选择」）
+	// 只统计"在线"的：一台 offline + 一台在线，应当自动选在线那台
+	onlineCount := 0
+	onlySerial := ""
+	pickedSerial := ""
+	for _, d := range m.devices {
+		key := m.snOf(d.Serial)
+		st := m.presence[key]
+		isOnline := d.Online()
+		if st != nil {
+			st.IsOnline = isOnline
+		}
+		if !isOnline {
+			continue
+		}
+		onlineCount++
+		onlySerial = d.Serial
+		if st != nil && st.IsPicked {
+			pickedSerial = d.Serial
 		}
 	}
 	switch {
-	case m.userPicked != "" && activeAlive:
-		// 用户手动选过且仍然在线 → 保持不变，不被"无线优先"覆盖
-		m.active = m.userPicked
-	case wifiSerial != "":
-		// 无线在线就用无线；除非用户手动选过某一台无线
-		if m.active == "" || !strings.Contains(m.active, ":") {
-			m.active = wifiSerial
-		}
-	case usbSerial != "":
-		// 无线全没了：若 active 还停在一个已经掉线的地址上，必须切成 USB，
-		// 否则会出现"双在线时断开 WiFi，投屏按钮能点却投不出画面"
-		if m.active == "" || !activeAlive {
-			m.active = usbSerial
-		}
-	case m.active != "" && !activeAlive:
-		// 一个在线的都没有，active 也失效了 → 清掉，避免拿旧地址去投屏
+	case pickedSerial != "":
+		m.active = pickedSerial
+	case onlineCount == 1:
+		m.active = onlySerial // 只有一台在线 → 自动选它
+	default:
 		m.active = ""
 	}
 	running := m.running
@@ -476,8 +493,7 @@ func (m *Model) refreshDevices(first bool) {
 		if up := m.onlineWireless(); up != "" {
 			if m.record == nil || m.record.IP != strings.SplitN(up, ":", 2)[0] {
 				ip := strings.SplitN(up, ":", 2)[0]
-				rec := store.DeviceRecord{IP: ip, Port: 5555, Source: "wifi",
-					Model: m.modelOf(up), SerialUSB: m.snOf(up)}
+				rec := store.DeviceRecord{IP: ip, Port: 5555}
 				m.mu.Lock()
 				m.record = &rec
 				m.mu.Unlock()
@@ -508,13 +524,6 @@ func (m *Model) knownByIP(ip string) (store.KnownDevice, bool) {
 		}
 	}
 	return store.KnownDevice{}, false
-}
-
-func (m *Model) modelOf(serial string) string {
-	if kd, ok := m.known[serial]; ok {
-		return kd.Model
-	}
-	return ""
 }
 
 func (m *Model) snOf(serial string) string {
@@ -685,20 +694,21 @@ func (m *Model) Handle(raw string) string {
 		// 三合一总探测：刷新设备 + 扫描局域网（1 号卡「重新探测」按钮）
 		m.unpause()
 		m.logf("🔄 重新探测（设备 + 局域网 + USB）…")
-		go func() {
-			// 与 macOS 一致：重新探测从零开始，先断开遗留的无线 adb 连接
-			m.dropStaleWireless("重新探测")
-			m.refreshDevices(false)
-			m.scanLAN()
-		}()
+		go m.doRedetect()
 	case "start":
 		go m.startMirror()
 	case "stop":
 		go m.stopMirror()
 	case "choose":
-		// 人工选定：记到 userPicked，refreshDevices 里优先尊重它，
-		// 否则下一次轮询会按"无线优先"把选择覆盖回去（表现为点了按钮没反应）
+		// 人工选定：写进总参数 presence 的 IsPicked（单一真相源），
+		// active 由 refreshDevices 从 presence 推导，不再各自维护。
 		m.mu.Lock()
+		key := m.snOf(req.Serial)
+		for k, st := range m.presence {
+			if st != nil {
+				st.IsPicked = (k == key)
+			}
+		}
 		m.userPicked = req.Serial
 		m.active = req.Serial
 		m.mu.Unlock()
@@ -772,6 +782,10 @@ func (m *Model) deriveHint() (string, string) {
 	if m.notice != "" && time.Since(m.noticeAt) < 6*time.Second {
 		return m.notice, m.hintTone
 	}
+	// 探测中：设备列表还没填好，别走"未检测到设备"分支闪一下
+	if m.redetecting || m.scan.Running || m.progressFilling {
+		return "正在探测设备…", "warn"
+	}
 	connected, usbPresent, wifiCount, total := false, false, 0, len(m.merged)
 	for _, d := range m.devices {
 		if !d.Online() {
@@ -784,15 +798,23 @@ func (m *Model) deriveHint() (string, string) {
 			wifiCount++
 		}
 	}
+	// 绿点（"ok"）只给"已选定一台可用设备"这一种情况，其余一律 warn（黄点）。
+	picked := m.active != ""
 	switch {
-	case connected && usbPresent:
+	case connected && usbPresent && picked:
 		return "无线已连通，可以拔线了", "ok"
+	case connected && usbPresent:
+		return "无线已连通，可以拔线了", "warn"
 	case usbPresent && !connected:
 		return "检测到 USB 设备，正在准备切无线", "warn"
-	case wifiCount > 1:
-		return fmt.Sprintf("%d 台在线，请选一台", wifiCount), "ok"
-	case connected:
+	case wifiCount > 1 && !picked:
+		return fmt.Sprintf("%d 台在线，请点击「选用」", wifiCount), "warn"
+	case wifiCount > 1 && picked:
+		return "已选定 · 可投屏", "ok"
+	case connected && picked:
 		return "已就绪 · 可投屏", "ok"
+	case connected:
+		return "已就绪 · 可投屏", "warn"
 	case total > 0:
 		return "设备离线，点「连接」重连", "warn"
 	default:
@@ -833,6 +855,7 @@ func (m *Model) resetAll() {
 	m.prefs = store.DefaultSettings()
 	m.active = ""
 	m.devices = nil
+	m.presence = map[string]*DevicePresence{} // 总状态同步清空，否则新设备会被当成"已存在"
 	m.merged = nil
 	m.scan = ScanState{}
 	m.scanFound = -1
@@ -1097,8 +1120,15 @@ func (m *Model) snapshot() Snapshot {
 			scan.Phase = "探测中…"
 		}
 	case m.progressFilling:
+		// 不要覆盖"发现 N 台"——在前面那段后面追加，N 要一直看得见
 		if m.showFinishing {
-			scan.Phase = "正在结束扫描…"
+			if scan.Phase != "" && strings.Contains(scan.Phase, "发现") {
+				// 去掉原文案结尾的省略号，全句只在最末尾留一个
+				base := strings.TrimSuffix(scan.Phase, "…")
+				scan.Phase = base + "，正在结束扫描…"
+			} else {
+				scan.Phase = "正在结束扫描…"
+			}
 		}
 	case m.scanFound == 0:
 		scan.Phase = "没发现设备"
@@ -1156,6 +1186,12 @@ func (m *Model) snapshot() Snapshot {
 			(r.wifi != nil && r.wifi.Serial == m.active)
 		// 可投屏行数 > 1 时每一行都能选（USB 和 无线都算）
 		row.CanPick = m.pickableCount() > 1 && !row.Picked
+		// 电视判定：从缓存取（快判据或 features 补查写进去的）
+		if kd, ok := m.known[d.Serial]; ok {
+			row.IsTV = kd.IsTV
+		} else if kd, ok := m.known[m.snOf(d.Serial)]; ok {
+			row.IsTV = kd.IsTV
+		}
 		rows = append(rows, row)
 	}
 
