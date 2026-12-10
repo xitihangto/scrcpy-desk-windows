@@ -1,0 +1,37 @@
+# 发版检查清单
+
+> **一条铁律：`./scripts/preflight.sh` 不通过，绝不打 tag。**
+> 打了失败 tag 会白白消耗一次 macOS runner（约 2 分钟），还要删 tag 重来。
+
+## 一键自检
+
+```bash
+./scripts/preflight.sh
+```
+
+它会检查：
+
+| # | 检查项 | 说明 |
+|---|---|---|
+| 1 | 工作区干净 | 有未提交改动就停 |
+| 2 | 版本号 | `model.go` 的 `appVersion` 与上个 tag 不同，且 README 提到它 |
+| 3 | go vet | `GOOS=windows go vet` 必须过（CI 会跑） |
+| 4 | 编译 | 能编过 |
+| 5 | CHANGELOG | 有当前版本的条目 |
+| 6 | 前端 JS | `node --check ui/app.js` 语法正确 |
+
+## 发版步骤
+
+1. **`bump` 版本号**（`model.go` 的 `appVersion` + `README.md` + `CHANGELOG.md`）
+2. **跑 `./scripts/preflight.sh`**，必须全绿
+3. **跑 `./scripts/build.sh <版本号>` 打包**，然后本地跑一遍确认界面正常
+4. **commit + push**
+5. **打 tag + push tag**
+6. 等 CI，确认 Release 产物齐全
+
+## 踩过的坑
+
+- **`$VAR` 紧贴中文会出事**：`"$PLIST_VER，README..."` 里的中文逗号被 shell 当成变量名的一部分，
+  `set -u` 下直接报 unbound variable，CI 挂掉。**变量一律写成 `${VAR}`。**
+- **改了 UI 先 `node --check ui/app.js`**（win），语法错会让整个界面白屏。
+- **删 tag 重打**：`git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`，再重新打。
