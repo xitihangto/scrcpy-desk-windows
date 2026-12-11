@@ -18,7 +18,7 @@ import (
 	"scrcpydesk/internal/store"
 )
 
-const appVersion = "0.2.4"
+const appVersion = "0.2.5"
 
 // ---------- 发给前端的状态 ----------
 
@@ -206,9 +206,12 @@ func (m *Model) seedPresence(list []adb.Device) {
 				icon+" 列表加入已识别设备（"+kind+"）："+st.Name)
 		}
 	}
-	for key := range m.presence {
-		if !seen[key] {
-			delete(m.presence, key)
+	// 掉线的不删行，只标离线（设备栏只增不减）
+	for key, st := range m.presence {
+		if !seen[key] && st != nil {
+			st.IsOnline = false
+			st.HasUSB = false
+			st.HasWifi = false
 		}
 	}
 }
@@ -286,7 +289,11 @@ type Model struct {
 	switching           bool                       // 正在做链路自动切换，防重复触发
 	userPicked          string                     // 用户手动选的 serial（优先级最高，轮询不覆盖）
 	presence            map[string]*DevicePresence // 设备栏总状态（一切判断以它为准）
+	serialAlias         map[string]string          // 地址(ip:port) → SN 映射，只在连接设备读到 SN 时写入
 	announcedKeys       map[string]bool            // 本轮已打过「列表加入」的设备 key
+	dropGraceUntil      time.Time                  // 设备栏上屏后的宽限期，这段时间不判掉线
+	codecFallbackTried  bool                       // 本次投屏是否已因编码不支持自动降级过
+	lastErrorWasCodec   bool                       // 最近一条错误是否来自编码器创建失败
 	pendingPresenceLogs []string                   // seedPresence 暂存的日志，解锁后统一输出
 	stopReq             bool                       // 用户主动停止：用来区分「手动停」和「意外中断」
 	paused              bool                       // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
@@ -405,7 +412,10 @@ func (m *Model) Run() {
 			// 轮询会往里塞 adb 的实时状态，把扫描结果覆盖掉（幽灵设备 / 少设备 / 重复识别）。
 			// 等设备列表加载完（booted 且不在探测中）才恢复。
 			m.mu.Lock()
-			skip := m.redetecting || m.scan.Running || m.scanFound == -1
+			// 扫描 / 识别 / 补满进度 / 重新探测期间都跳过轮询：
+			// 这段时间设备栏必须保持空，presence 还在整理，不能让轮询覆盖 devices。
+			skip := m.redetecting || m.scan.Running || m.progressFilling ||
+				m.scanStage == "identifying" || m.scanFound == -1
 			m.mu.Unlock()
 			if skip {
 				continue
@@ -703,29 +713,19 @@ func (m *Model) presenceByIP(ip string) (store.KnownDevice, bool) {
 	return store.KnownDevice{}, false
 }
 
+// snOf 求设备的唯一身份 = SN。
+// 只认「连接设备读到 SN 后固化的 serialAlias 映射」，**绝不通过 IP 反查 SN**。
+// （IP 只用于投屏连接，不参与任何身份判断。）
 func (m *Model) snOf(serial string) string {
-	// ① presence 里正好有这个 key
-	if st, ok := m.presence[serial]; ok && st != nil && st.Serial != "" {
-		return st.Serial
-	}
-	// ② 遍历 presence：某条的 Serial 字段就是它（presence 用 SN 做 key 的情况）
-	for _, st := range m.presence {
-		if st != nil && st.Serial != "" && st.Serial == serial {
-			return st.Serial
-		}
-	}
+	// ① USB 设备的 serial 本身就是 SN
 	if !strings.Contains(serial, ":") {
 		return serial
 	}
-	// ③ TCP 设备：按 IP 找 presence 里的那条（presence 用 ip:port 做 key 时，Serial 里存了真 SN）
-	ip := strings.SplitN(serial, ":", 2)[0]
-	for _, st := range m.presence {
-		if st != nil && st.Serial != "" && st.LastIP == ip {
-			return st.Serial
-		}
+	// ② 已固化过映射：连接读到 SN 时写入的
+	if sn, ok := m.serialAlias[serial]; ok && sn != "" {
+		return sn
 	}
-	// ④ 实在没有：用 IP 作为稳定 key（不能返回空，
-	// 否则同一台设备在"有/无 SN"两种刷新之间会切换 key，导致列表行反复重建）
+	// ③ 还没读到 SN —— 暂时用地址本身（识别阶段会读到 SN 并固化，之后不再用地址）
 	return serial
 }
 
@@ -1409,11 +1409,54 @@ func (m *Model) snapshot() Snapshot {
 		// 1 台在线（哪怕设备栏有 2 行、另一行离线）时，内部自动选中即可，不显示选择控件。
 		rowOnline := (r.usb != nil && r.usb.Online()) || (r.wifi != nil && r.wifi.Online())
 		row.CanPick = m.pickableCount() > 1 && rowOnline && !row.Picked
-		// 电视判定：只认总参数
+		// 电视判定：只认总参数。设备掉线后 key 可能对不上，
+		// 再按 serial / IP 兜一次，保证掉线后图标仍是掉线前的类型（不会变回手机）。
+		// 电视标记：snOf 已把 serial 归一成 SN，直接用（设备身份一律认 SN，不用 IP）
 		if ps, ok := m.presence[m.snOf(d.Serial)]; ok && ps != nil {
 			row.IsTV = ps.IsTV
 		}
 		rows = append(rows, row)
+	}
+
+	// 补上「已离线但仍在总参数里」的设备行：设备栏只增不减，掉线不能消失，只是状态变离线。
+	// ⛔ 但扫描 / 识别期间绝不显示（固定流程：设备栏只在上屏那一刻出现），
+	//    否则会出现"还在扫描，设备栏已经有离线设备"的错位。
+	// 查重要按 SN，不能只看 key —— 同一台设备可能同时存在
+	// "SN 作为 key 的在线行" 和 "ip:port 作为 key 的旧离线行"，按 key 比会重复显示。
+	onlineSNs := map[string]bool{}
+	for _, r := range m.merged {
+		if r.usb != nil {
+			onlineSNs[m.snOf(r.usb.Serial)] = true
+		}
+		if r.wifi != nil {
+			onlineSNs[m.snOf(r.wifi.Serial)] = true
+		}
+	}
+	scanBusy := m.redetecting || m.progressFilling || m.scan.Running || m.scanStage == "identifying"
+	for key, st := range m.presence {
+		if scanBusy || st == nil || onlineSNs[key] {
+			continue
+		}
+		// 这条离线记录的 SN 如果已经在在线行里出现过，说明是同一台，跳过
+		if st.Serial != "" && onlineSNs[st.Serial] {
+			continue
+		}
+		if st.Serial == "" && st.Name == "" && st.Model == "" {
+			continue
+		}
+		addr := st.Serial
+		if addr == "" && st.LastIP != "" {
+			addr = st.LastIP + ":5555"
+		}
+		rows = append(rows, RowState{
+			Key:    key,
+			Title:  m.displayNameFromKey(key, store.KnownDevice{Serial: st.Serial, Brand: st.Brand, Model: st.Model, Market: st.Market}),
+			Sub:    "",
+			Addr:   addr,
+			Online: false,
+			State:  "offline",
+			IsTV:   st.IsTV,
+		})
 	}
 
 	// ---- 局域网分组：纯无线设备列表（在线优先） ----

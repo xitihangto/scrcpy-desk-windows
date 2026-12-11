@@ -194,6 +194,37 @@ hasUSB:  true→false 且 hasWifi 仍 true → 🔌 xxx 的 USB 已断开，已�
 
 ---
 
+## 二·补五、核对身份只能用 SN
+
+**⛔ 判断"这是不是同一台设备"时，只认 SN，不要用 IP 兜底。**
+
+**理由：SN 必然存在（任何 Android 设备都有），IP 是可变的（DHCP 续租、切换网络）。**
+
+- **IP 的唯一用途：投屏连接（`adb connect <ip>:5555`）。**
+- **禁止**：`lastIP == ip`、`presence[ip]` 这类"用 IP 核对设备身份"的写法。
+- **允许**：把 `ip:port` 归一化成 SN 的那一步（`snOf` / `deviceKey` 内部按 IP 反查 SN）——
+  那是"从地址找设备"，不是"核对身份"。
+
+**踩过的坑**：同一台设备同时存在 `SN` 和 `旧 ip:port` 两个 key，按 IP 兜底会导致
+同一台机器显示两行（一在线一离线）、误报掉线、图标类型错乱。
+
+### 地址 → SN 的映射（`serialAlias`）：唯一合法的"从地址得到 SN"
+
+`adb devices` 只给 `ip:port` 不给 SN，所以必须**连上设备读一次**才知道 SN。
+
+- **`serialAlias[ip:port] = SN`** —— 这个映射**只在"连接设备成功读到 SN"时写入**，
+  是唯一允许的"从地址得到 SN"的途径。
+- **⛔ 绝不允许遍历 presence / 任何表反查 SN**（`lastIP == ip` 之类）。
+- **`serialAlias` 必须随 `presence` 一起清空**（重新探测 / 初始化 = 从零开始）。
+- **查 key 的顺序**：① USB 直接是 SN → ② 查 `serialAlias` 映射 → ③ 都没有就暂时用地址本身
+  （识别阶段读到 SN 后会固化，之后不再用地址）。
+
+**踩过的坑（真凶级别）**：识别时把 `serial` 字段改成了 SN，然后拿它去建映射 →
+`serialAlias[SN] = SN`，映射等于没建 → `deviceKey(ip:port)` 永远查不到 SN →
+同一台设备两套 key → 重复行反复出现。**建映射必须传原始 `ip:port`。**
+
+---
+
 ## 三、僵尸网段必须拦在 adb 之前
 
 **一个 /24 里"端口可达"的 IP 超过 200 个，判定为僵尸网段**（VPN 隧道 / 防火墙全端口回 SYN-ACK），

@@ -28,20 +28,14 @@ func (m *Model) connectWireless() {
 
 	addr := fmt.Sprintf("%s:%d", rec.IP, rec.Port)
 	m.logf("正在连接 %s …", addr)
+	// 启动 / 退出都已 kill-server（双保险），这里失败就失败，不再"遇错就重启 server"
+	// （那种做法会踢掉别的连接，反而是隐患；真遇到怪问题，用户重开 app 即可）。
 	if m.adb.Connect(addr) {
 		m.setHint("已连接 · "+addr, "ok")
 		m.logf("✅ 已连接 %s", addr)
 	} else {
-		// 一次失败后重启 adb server 再试（治 server 卡死），但投屏中绝不这么做
-		m.logf("连接失败，重启 adb server 后重试")
-		m.adb.KillServer()
-		if m.adb.Connect(addr) {
-			m.setHint("已连接 · "+addr, "ok")
-			m.logf("✅ 重启 adb 后连上 %s", addr)
-		} else {
-			m.setHint("连不上 "+addr+"：确认手机解锁、和电脑在同一 Wi-Fi", "bad")
-			m.logf("❌ 仍连不上 %s", addr)
-		}
+		m.setHint("连不上 "+addr+"：确认手机解锁、和电脑在同一 Wi-Fi", "bad")
+		m.logf("❌ 连不上 %s", addr)
 	}
 	m.refreshDevices(false)
 	m.flush()
@@ -100,7 +94,8 @@ func (m *Model) nameForRaw(serial, fallback string) string {
 
 func (m *Model) probeNewUSBFn() {
 	m.mu.Lock()
-	if m.busy || m.running {
+	// 扫描 / 识别 / 重新探测期间不跑变化检测（那时设备状态还没确定）
+	if m.busy || m.running || m.redetecting || m.progressFilling || m.scan.Running || m.scanStage == "identifying" {
 		m.mu.Unlock()
 		return
 	}
@@ -176,10 +171,24 @@ func (m *Model) probeNewUSBFn() {
 			allowProbe = true
 		}
 	}
-	// 拔掉的设备清空状态（插回来重新判断）
-	for key := range m.presence {
-		if !seen[key] {
+	// 掉线的设备**不删行**，只标记为离线（设备栏只增不减原则）。
+	// 真正清空只在「重新探测 / 初始化」时发生。
+	for key, st := range m.presence {
+		if seen[key] || st == nil {
+			continue
+		}
+		// 同一台设备的「旧 ip:port key」：它的 SN 已经以新 key 身份在场了 → 这是重复记录，直接删
+		if st.Serial != "" && seen[st.Serial] {
 			delete(m.presence, key)
+			m.debugf("[总参数] %s 是 %s 的旧地址记录，已合并删除", key, st.Serial)
+			continue
+		}
+		if st.IsOnline || st.HasUSB || st.HasWifi {
+			st.IsOnline = false
+			st.HasUSB = false
+			st.HasWifi = false
+			st.Probed = false
+			m.debugf("[总参数] %s 离线（保留行）", key)
 		}
 	}
 	// 找一台可以探测的 USB 设备
@@ -197,10 +206,13 @@ func (m *Model) probeNewUSBFn() {
 			}
 		}
 	}
+	inGrace := time.Now().Before(m.dropGraceUntil)
 	var notices []string
 	for key, old := range oldPresence {
 		if now, ok := m.presence[key]; !ok || now == nil {
-			notices = append(notices, "📴 "+m.nameFor(key, old.Name)+" 掉线了")
+			if !inGrace { // 宽限期内不报掉线（设备栏刚上屏，adb 还没稳定）
+				notices = append(notices, "📴 "+m.nameFor(key, old.Name)+" 掉线了")
+			}
 			continue
 		} else if old.HasWifi && !now.HasWifi && now.HasUSB {
 			notices = append(notices, "📴 "+m.nameFor(key, now.Name)+" 的无线连接断开，已切换为 USB 有线连接")
@@ -282,30 +294,16 @@ func (m *Model) detectUSB() {
 	}
 	m.mu.Unlock()
 	if serial == "" {
-		// 资源管理器能看到手机、adb 却看不到 —— 常见于 adb server 起得太早或驱动没装好。
-		// 先重启一次 server 再试；仍失败就把系统侧的设备状态写进日志，方便定位。
-		m.logf("adb 里没有 USB 设备，重启 adb server 后重试…")
-		m.adb.KillServer()
-		time.Sleep(1200 * time.Millisecond)
-		m.refreshDevices(false)
-		m.mu.Lock()
-		for _, d := range m.devices {
-			if d.IsUSB && d.Online() {
-				serial = d.Serial
-				break
-			}
+		// 不再"遇错就重启 server"（启动/退出都已 kill-server 双保险；这里 kill 会踢掉别的连接）。
+		// 直接把系统侧设备状态写进日志，方便定位。
+		if pnp := adb.PnPStatus(); pnp != "" {
+			m.logf("系统侧设备状态：\n%s", pnp)
+		} else {
+			m.logf("系统侧没找到 Android/HUAWEI 相关设备（可能被其它驱动占用）")
 		}
-		m.mu.Unlock()
-		if serial == "" {
-			if pnp := adb.PnPStatus(); pnp != "" {
-				m.logf("系统侧设备状态：\n%s", pnp)
-			} else {
-				m.logf("系统侧没找到 Android/HUAWEI 相关设备（可能被其它驱动占用）")
-			}
-			m.setHint("adb 看不到手机：检查手机上「USB 调试」是否开启并已授权", "warn")
-			m.flush()
-			return
-		}
+		m.setHint("adb 看不到手机：检查手机上「USB 调试」是否开启并已授权", "warn")
+		m.flush()
+		return
 	}
 	m.detectUSBFor(serial)
 }
@@ -412,6 +410,7 @@ func (m *Model) scanLAN() {
 	m.progressFilling = false
 	m.devices = nil
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空（重新探测/扫描期间）
+	m.serialAlias = map[string]string{}       // 地址→SN 映射同步清空（重新探测 = 从零开始）
 	m.announcedKeys = map[string]bool{}       // 本轮已报集合一起清空
 	m.active = ""                             // 1 号卡也清空，扫描期间显示默认状态
 	m.merged = nil
@@ -560,6 +559,30 @@ func (m *Model) scanLAN() {
 		if connected {
 			meta = m.adb.FetchMetaTimeout(addr, 1800*time.Millisecond)
 		}
+		// SN 必然存在。没读到真实 SN 时会被默认成 serial(ip:port) 本身，
+		// 所以要判断"SN 仍然等于地址"（而不是空）。
+		// adbd 刚连上时 getprop 常常返回空，要耐心多试几次（递增等待）。
+		if meta.SN == "" || meta.SN == addr {
+			// 实测：第一次 connect 常失败，第二次就 already connected。
+			// 所以先连到通为止（最多 4 次），再读；读不到就断开重连再来一轮。
+			for attempt := 1; attempt <= 4; attempt++ {
+				ok := m.adb.ConnectTimeout(addr, 2000*time.Millisecond)
+				m.debugf("[识别] %s 第 %d 次 connect=%v", addr, attempt, ok)
+				if ok {
+					time.Sleep(400 * time.Millisecond)
+					meta = m.adb.FetchMetaTimeout(addr, 2500*time.Millisecond)
+					m.debugf("[识别] %s 第 %d 次读到 SN=%q model=%q", addr, attempt, meta.SN, meta.Model)
+					if meta.SN != "" && meta.SN != addr {
+						break
+					}
+					// 连上了但 getprop 还空：断开清一下再试
+					m.adb.Disconnect(addr)
+					time.Sleep(300 * time.Millisecond)
+				} else {
+					time.Sleep(300 * time.Millisecond)
+				}
+			}
+		}
 		sn := meta.SN
 		switch {
 		case sn != "" && usbSNs[sn] && !usbMerged[sn]:
@@ -572,9 +595,14 @@ func (m *Model) scanLAN() {
 		case sn != "" && wifiSNs[sn]:
 			m.debugf("[识别] %s 的 SN %s 在扫描阶段已确认过，跳过", addr, sn)
 		default:
-			if sn != "" {
-				wifiSNs[sn] = true
+			// SN 必然存在，重试后仍是地址本身（没读到真 SN）→ 这一轮状态不好，
+			// 不带它进 lived（否则 key 会退化成 ip:port，造成重复行/误判离线）。
+			if sn == "" || sn == addr {
+				m.debugf("[识别] %s 重试后仍拿不到 SN，本轮跳过（下次再识别）", addr)
+				countMu.Unlock()
+				continue
 			}
+			wifiSNs[sn] = true
 			kd := store.KnownDevice{Serial: sn, Brand: meta.Brand, Model: meta.Model,
 				Market: meta.Market, Android: meta.Android, LastIP: ip, IsTV: meta.IsTV}
 			lived = append(lived, devInfo{serial: addr, isUSB: false, meta: kd})
@@ -635,21 +663,15 @@ func (m *Model) scanLAN() {
 		if d.meta.LastIP != "" {
 			st.LastIP = d.meta.LastIP
 		}
-		// 再按 ip:port 写一份
-		if d.serial != writeKey {
-			st2 := m.presence[d.serial]
-			if st2 == nil {
-				st2 = &DevicePresence{}
-				m.presence[d.serial] = st2
+		// 固化「地址 → SN」映射：这是唯一允许的"从地址得到 SN"的途径（连接设备读到的）
+		if kd.Serial != "" && !d.isUSB && strings.Contains(d.serial, ":") {
+			if m.serialAlias == nil {
+				m.serialAlias = map[string]string{}
 			}
-			st2.apply(kd, name)
-			st2.IsOnline = true
-			if d.isUSB {
-				st2.HasUSB = true
-			} else {
-				st2.HasWifi = true
-			}
+			m.serialAlias[d.serial] = kd.Serial
 		}
+		// 只用 SN 作为 key（设备身份一律认 SN），不再额外写一份 ip:port key ——
+		// 否则同一台设备会有两条记录，界面上重复显示。
 		m.mu.Unlock()
 	}
 	countMu.Unlock()
@@ -772,6 +794,7 @@ func (m *Model) scanLAN() {
 	m.mu.Lock()
 	m.devices = devs
 	m.merged = m.buildMerged(devs)
+	m.dropGraceUntil = time.Now().Add(2 * time.Second) // 上屏后 2 秒宽限期，不判掉线
 	m.scanFound = len(found)
 	m.redetecting = false
 	m.progressFilling = false
@@ -876,6 +899,10 @@ func (m *Model) startMirror() {
 	}
 
 	args := []string{"-s", serial}
+	// 窗口标题用设备市场名（HUAWEI P50），scrcpy 默认给的是型号代号（ABR-AL00）
+	if title := m.nameFor(m.snOf(serial), m.displayName(adb.Device{Serial: serial, State: "device"})); title != "" {
+		args = append(args, "--window-title", title)
+	}
 	if prefs.MaxSize != "0" {
 		args = append(args, "-m", prefs.MaxSize)
 	}
@@ -980,6 +1007,12 @@ func (m *Model) startMirror() {
 
 	r, err := scrcpy.Start(m.scrcpyExe, args, env,
 		func(line string) {
+			// 先记下"这条错误是不是编码器问题"，收尾时用它区分「不支持编码」和「真掉线」
+			if isCodecFailure(line) {
+				m.mu.Lock()
+				m.lastErrorWasCodec = true
+				m.mu.Unlock()
+			}
 			if friendly, ok := friendlyScrcpyLine(line, pn); ok {
 				m.logf("%s", friendly)
 			}
@@ -1056,7 +1089,26 @@ func (m *Model) onMirrorExit(code int) {
 	m.runner = nil
 	manual := m.stopReq
 	m.stopReq = false
+	codecFailed := m.lastErrorWasCodec
+	fallbackTried := m.codecFallbackTried
+	m.lastErrorWasCodec = false
 	m.mu.Unlock()
+
+	// 编码器创建失败：不是掉线，自动降级到 H.264 重试一次
+	if !manual && code != 0 && codecFailed && !fallbackTried {
+		m.mu.Lock()
+		m.codecFallbackTried = true
+		m.prefs.Codec = "h264"
+		m.mu.Unlock()
+		m.debugf("[编码] 检测到编码器不支持，5 秒后自动用 H.264 重试")
+		m.flush()
+		go m.startCodecFallbackCountdown(5)
+		return
+	}
+	m.mu.Lock()
+	m.codecFallbackTried = false
+	m.mu.Unlock()
+
 	if manual {
 		m.logf("已停止投屏")
 	} else if code == 0 {
@@ -1067,6 +1119,21 @@ func (m *Model) onMirrorExit(code int) {
 	}
 	m.flush()
 	go m.refreshDevices(false)
+}
+
+// startCodecFallbackCountdown 编码降级倒计时：每秒原地更新一行日志，结束后自动用 H.264 重投
+func (m *Model) startCodecFallbackCountdown(seconds int) {
+	m.logf("⚠️ 这台设备不支持 H.265 编码")
+	msg := fmt.Sprintf("⏳ %d 秒后自动用 H.264 重试…", seconds)
+	m.logf("%s", msg)
+	for i := seconds - 1; i > 0; i-- {
+		time.Sleep(time.Second)
+		m.logf("⏳ %d 秒后自动用 H.264 重试…", i)
+	}
+	time.Sleep(time.Second)
+	m.logf("▶️ 正在用 H.264 重试…")
+	m.flush()
+	m.startMirror()
 }
 
 func (m *Model) serverPath() string {
@@ -1285,6 +1352,13 @@ func (m *Model) finishScanProgress() {
 	holdThenDone()
 }
 
+// isCodecFailure 这条输出是不是"编码器创建失败"（设备不支持该编码）。
+// 只认 scrcpy 明确说的这两类，避免把真断线误判成编码问题。
+func isCodecFailure(line string) bool {
+	return strings.Contains(line, "Could not create default video encoder") ||
+		strings.Contains(line, "Failed to initialize video/")
+}
+
 // friendlyScrcpyLine 从 scrcpy 输出里只提取两条对用户有用的信息，其余一律丢弃。
 // （scrcpy 的日志绝大多数是程序员向的，不该出现在用户界面）
 func friendlyScrcpyLine(raw, preferredName string) (string, bool) {
@@ -1312,6 +1386,18 @@ func friendlyScrcpyLine(raw, preferredName string) (string, bool) {
 	}
 	// 画面尺寸：scrcpy 的 stdout 不是终端时是块缓冲，这条日志会憋到进程退出才出来，
 	// 显示出来就是"投屏结束才有尺寸"，纯属误导。直接丢弃。
+	// 设备不支持当前编码器：这里不输出，统一由 startCodecFallbackCountdown 说明
+	if isCodecFailure(line) {
+		return "", false
+	}
+	// 编码失败引发的连带错误：对用户没有意义，全部丢弃（真正的提示在收尾时统一给）
+	noise := []string{"Demuxer 'video': stream disabled due to connection error",
+		"Exception on thread Thread[video", "Demuxer error"}
+	for _, n := range noise {
+		if strings.Contains(line, n) {
+			return "", false
+		}
+	}
 	// 致命错误才提示
 	if strings.Contains(line, "ERROR:") {
 		return "❌ " + strings.ReplaceAll(line, "ERROR: ", ""), true
