@@ -31,7 +31,7 @@ else
   if [ "v$VER" = "$LAST_TAG" ]; then
     red "版本号 $VER 与最近 tag $LAST_TAG 相同，没有 bump"
   else
-    ok "版本号 $VER（上个 tag：${LAST_TAG:-无}）"
+    ok "版本号 ${VER}（上个 tag：${LAST_TAG:-无}）"
   fi
   # README 里也要提到这个版本
   if grep -q "$VER" README.md; then
