@@ -121,14 +121,148 @@ type merged struct {
 }
 
 // DevicePresence 设备栏的"总状态"：有没有 USB、有没有 WiFi 绿字、这一轮是否已探测过
+// DevicePresence 是设备栏的总参数。**这台设备的一切已知信息都在这里**，
+// 界面与提示一律从这里读，不要再去 known / record / 局部变量里另取一份。
 type DevicePresence struct {
+	// ——— 链路状态 ———
 	HasUSB   bool
 	HasWifi  bool
-	Probed   bool
-	LastIP   string
-	Name     string
-	IsPicked bool // 用户是否已选定这台（选中状态也属于总参数）
 	IsOnline bool // 当前是否在线（state=device），一切"在不在"的判断都看它
+
+	// ——— 设备参数（识别到的就一次性写全，不分批） ———
+	Serial  string
+	Brand   string
+	Model   string
+	Market  string
+	Android string
+	LastIP  string
+	Name    string
+	IsTV    bool
+
+	// ——— 交互/流程状态 ———
+	Probed   bool // 这一轮插着期间是否已探测过 WiFi
+	IsPicked bool // 用户是否已选定这台（选中状态也属于总参数）
+}
+
+// seedPresence 用当前设备列表把总参数建起来（链路状态 + 已知参数），
+// 让界面一显示设备就能立刻响应「选用」，不必等下一次轮询。调用方需已持锁。
+func (m *Model) seedPresence(list []adb.Device) {
+	if m.presence == nil {
+		m.presence = map[string]*DevicePresence{}
+	}
+	if m.announcedKeys == nil {
+		m.announcedKeys = map[string]bool{}
+	}
+	usbKeys := map[string]bool{}
+	wifiKeys := map[string]bool{}
+	ipByKey := map[string]string{}
+	for _, d := range list {
+		if !d.Online() {
+			continue
+		}
+		key := m.snOf(d.Serial)
+		if d.IsUSB {
+			usbKeys[key] = true
+		} else {
+			wifiKeys[key] = true
+			if ip := strings.SplitN(d.Serial, ":", 2)[0]; ip != "" {
+				ipByKey[key] = ip
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for key := range usbKeys {
+		seen[key] = true
+	}
+	for key := range wifiKeys {
+		seen[key] = true
+	}
+	for key := range seen {
+		isNew := !m.announcedKeys[key] // 只看"这一轮报过没"，与 presence 是否存在无关
+		st := m.presence[key]
+		if st == nil {
+			st = &DevicePresence{}
+			m.presence[key] = st
+		}
+		st.HasUSB = usbKeys[key]
+		st.HasWifi = wifiKeys[key]
+		st.IsOnline = true
+		if ip := ipByKey[key]; ip != "" {
+			st.LastIP = ip
+		}
+		if kd, ok := m.known[key]; ok {
+			st.apply(kd, m.displayNameFromKey(key, kd))
+		} else {
+			st.Name = m.displayNameFromKey(key, store.KnownDevice{})
+		}
+		if isNew {
+			m.announcedKeys[key] = true
+			icon := "[[PHONE]]"
+			kind := "手机/平板"
+			if st.IsTV {
+				icon = "[[TV]]"
+				kind = "电视/盒子"
+			}
+			// 先暂存，调用方解锁后统一输出（logf 不能持锁调用）
+			m.pendingPresenceLogs = append(m.pendingPresenceLogs,
+				icon+" 列表加入已识别设备（"+kind+"）："+st.Name)
+		}
+	}
+	for key := range m.presence {
+		if !seen[key] {
+			delete(m.presence, key)
+		}
+	}
+}
+
+// displayNameFromKey 按 key 取显示名（market 优先，brand+model 兜底）
+func (m *Model) displayNameFromKey(key string, kd store.KnownDevice) string {
+	if kd.Market != "" {
+		return kd.Market
+	}
+	if n := strings.TrimSpace(kd.Brand + " " + kd.Model); n != "" {
+		return n
+	}
+	return key
+}
+
+// flushPresenceLogs 把 seedPresence 暂存的日志输出（必须在释放锁之后调用）
+func (m *Model) flushPresenceLogs() {
+	m.mu.Lock()
+	logs := m.pendingPresenceLogs
+	m.pendingPresenceLogs = nil
+	m.mu.Unlock()
+	for _, l := range logs {
+		m.logf("%s", l)
+	}
+}
+
+// apply 把一份识别结果整块灌进来（一次性写完，避免"分批写入→界面先看到半截"）
+func (st *DevicePresence) apply(kd store.KnownDevice, displayName string) {
+	if kd.Serial != "" {
+		st.Serial = kd.Serial
+	}
+	if kd.Brand != "" {
+		st.Brand = kd.Brand
+	}
+	if kd.Model != "" {
+		st.Model = kd.Model
+	}
+	if kd.Market != "" {
+		st.Market = kd.Market
+	}
+	if kd.Android != "" {
+		st.Android = kd.Android
+	}
+	if kd.LastIP != "" {
+		st.LastIP = kd.LastIP
+	}
+	if kd.IsTV {
+		st.IsTV = true
+	}
+	if displayName != "" {
+		st.Name = displayName
+	}
 }
 
 type Model struct {
@@ -144,24 +278,26 @@ type Model struct {
 	record *store.DeviceRecord
 	known  map[string]store.KnownDevice
 
-	devices      []adb.Device
-	merged       []merged
-	log          []string
-	scan         ScanState
-	busy         bool
-	running      bool
-	usbMir       bool
-	mirrorSerial string                     // 投屏启动时用的 serial（用于 Wi-Fi/USB 自动切换判断）
-	switching    bool                       // 正在做链路自动切换，防重复触发
-	userPicked   string                     // 用户手动选的 serial（优先级最高，轮询不覆盖）
-	presence     map[string]*DevicePresence // 设备栏总状态（一切判断以它为准）
-	stopReq      bool                       // 用户主动停止：用来区分「手动停」和「意外中断」
-	paused       bool                       // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
-	hint         string
-	hintTone     string
-	notice       string
-	noticeAt     time.Time
-	scanFound    int // -1 = 还没扫过
+	devices             []adb.Device
+	merged              []merged
+	log                 []string
+	scan                ScanState
+	busy                bool
+	running             bool
+	usbMir              bool
+	mirrorSerial        string                     // 投屏启动时用的 serial（用于 Wi-Fi/USB 自动切换判断）
+	switching           bool                       // 正在做链路自动切换，防重复触发
+	userPicked          string                     // 用户手动选的 serial（优先级最高，轮询不覆盖）
+	presence            map[string]*DevicePresence // 设备栏总状态（一切判断以它为准）
+	announcedKeys       map[string]bool            // 本轮已打过「列表加入」的设备 key
+	pendingPresenceLogs []string                   // seedPresence 暂存的日志，解锁后统一输出
+	stopReq             bool                       // 用户主动停止：用来区分「手动停」和「意外中断」
+	paused              bool                       // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
+	hint                string
+	hintTone            string
+	notice              string
+	noticeAt            time.Time
+	scanFound           int // -1 = 还没扫过
 	// 探测进度显示（UI 用）：真实进度写 rawScanned，显示值 scanShown 平滑追赶
 	rawScanned      int
 	scanShown       int
@@ -389,10 +525,11 @@ func (m *Model) refreshDevices(first bool) {
 		if meta.SN == "" {
 			continue
 		}
-		m.known[d.Serial] = store.KnownDevice{
+		kd := store.KnownDevice{
 			Serial: meta.SN, Brand: meta.Brand, Model: meta.Model,
 			Market: meta.Market, Android: meta.Android,
 		}
+		m.known[d.Serial] = kd
 		changed = true
 		if meta.Model != "" || meta.Market != "" {
 			m.logf("🏷 已识别 %s（%s） · Android %s", m.displayName(d), meta.Model, meta.Android)
@@ -540,6 +677,17 @@ func (m *Model) snOf(serial string) string {
 
 // displayName 市场名优先，代号兜底（与 macOS 版一致）
 func (m *Model) displayName(d adb.Device) string {
+	// 先按"设备唯一 key（SN）"查，再退回按 serial 查。
+	// 否则 known 里若有一条只有 model 没有 market 的 ip:port 记录，
+	// 会盖过 SN 那条正确的，界面显示成 ABR-AL00 而不是 HUAWEI P50。
+	if kd, ok := m.known[m.snOf(d.Serial)]; ok {
+		if kd.Market != "" {
+			return kd.Market
+		}
+		if name := strings.TrimSpace(kd.Brand + " " + kd.Model); name != "" {
+			return name
+		}
+	}
 	if kd, ok := m.known[d.Serial]; ok {
 		if kd.Market != "" {
 			return kd.Market
@@ -712,7 +860,8 @@ func (m *Model) Handle(raw string) string {
 		m.userPicked = req.Serial
 		m.active = req.Serial
 		m.mu.Unlock()
-		m.logf("👆 手动选用 %s", req.Serial)
+		// 日志里用设备名（market 优先，代号兜底），别让用户看到 IP / 序列号
+		m.logf("👆 手动选用 %s", m.nameFor(key, ""))
 		m.flush()
 	case "setPref":
 		m.setPref(req.Key, req.Value)
@@ -1182,8 +1331,19 @@ func (m *Model) snapshot() Snapshot {
 		// 一台设备可能 USB 连着、也可能无线连着：只要 active 命中了它的任意一条链路，
 		// 这行就算"已选"。之前只比 rowSerial（优先 USB），在 active 指向 WiFi 时
 		// 会判成未选，表现为"点了选用没反应"。
-		row.Picked = (r.usb != nil && r.usb.Serial == m.active) ||
-			(r.wifi != nil && r.wifi.Serial == m.active)
+		// 选中状态只认总参数里的 IsPicked（由用户点「选用」写入），与 mac 一致。
+		// 不要用 m.active 判断 —— 那是"投屏目标"，可能被"只有一台就自动选"改掉，
+		// 会把自动选择显示成"用户选中了"。
+		pickedHit := func(d *adb.Device) bool {
+			if d == nil || !d.Online() {
+				return false
+			}
+			if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil {
+				return st.IsPicked
+			}
+			return false
+		}
+		row.Picked = pickedHit(r.usb) || pickedHit(r.wifi)
 		// 可投屏行数 > 1 时每一行都能选（USB 和 无线都算）
 		row.CanPick = m.pickableCount() > 1 && !row.Picked
 		// 电视判定：从缓存取（快判据或 features 补查写进去的）

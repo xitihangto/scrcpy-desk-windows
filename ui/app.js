@@ -323,8 +323,10 @@ function renderLaunch(s) {
     btn.disabled = false;
   } else {
     btn.textContent = "▶ 启动投屏";
-    const ready = s.status.hasDevice || s.usb.present || s.rows.length > 0;
-    btn.disabled = !ready || s.busy;
+    // 必须"已选定一台设备"才能投屏 —— 只要求"有设备"会把未选择也放行，
+    // 点下去就投了第一台，用户会以为系统替他选了。
+    const picked = s.rows.some((r) => r.picked);
+    btn.disabled = !picked || s.busy;
   }
 }
 

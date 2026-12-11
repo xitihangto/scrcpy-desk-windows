@@ -146,11 +146,19 @@ func (m *Model) probeNewUSBFn() {
 		hadWifi := st.HasWifi
 		st.HasUSB = usbKeys[key]
 		st.HasWifi = wifiKeys[key]
+		// 设备参数一次性整块灌进总参数（型号/market/Android/SN/电视标记）
 		for _, d := range m.devices {
-			if m.snOf(d.Serial) == key {
-				st.Name = m.displayName(d)
-				break
+			if m.snOf(d.Serial) != key {
+				continue
 			}
+			if kd, ok := m.known[key]; ok {
+				st.apply(kd, m.displayName(d))
+			} else if kd, ok := m.known[d.Serial]; ok {
+				st.apply(kd, m.displayName(d))
+			} else {
+				st.Name = m.displayName(d)
+			}
+			break
 		}
 		if ip, ok := wifiIPs[key]; ok {
 			st.LastIP = ip
@@ -398,6 +406,7 @@ func (m *Model) scanLAN() {
 	m.progressFilling = false
 	m.devices = nil
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空（重新探测/扫描期间）
+	m.announcedKeys = map[string]bool{}       // 本轮已报集合一起清空
 	m.active = ""                             // 1 号卡也清空，扫描期间显示默认状态
 	m.merged = nil
 	m.rawScanned = 0
@@ -467,6 +476,9 @@ func (m *Model) scanLAN() {
 				m.mu.Lock()
 				m.known[d.Serial] = kd
 				m.known[sn] = kd
+				// 注意：这里**不写 presence**。总参数统一由 seedPresence（设备上屏时）
+				// 和 probeNewUSBFn（每轮轮询）负责，避免识别过程抢先写入导致
+				// "设备已经算存在、seedPresence 就不再打『列表加入』日志"的不一致。
 				m.mu.Unlock()
 				m.debugf("[识别] USB %s → %s（%s）", sn, m.displayName(d), kd.Model)
 			}
@@ -682,28 +694,37 @@ func (m *Model) scanLAN() {
 	}
 	m.devices = devs
 	m.merged = m.buildMerged(devs)
-	// 同一帧里把 active 也定好，否则 1 号卡要等下一次 refreshDevices（最多 2 秒）才更新，
-	// 表现为"1 号卡落后半秒"。
-	if len(devs) == 1 {
-		m.active = devs[0].Serial
-	} else if len(devs) > 1 {
-		// 多台：优先无线，其次 USB（与 refreshDevices 的规则一致）
-		pick := ""
-		for _, d := range devs {
-			if !d.IsUSB {
-				pick = d.Serial
-				break
-			}
+	// 同一帧把总参数也建好：否则设备刚显示、presence 还是空的，
+	// 这一瞬间点「选用」会无效（要等下一次轮询才生效）。
+	m.seedPresence(devs)
+	// 同一帧里把 active 也定好，否则 1 号卡要等下一次 refreshDevices（最多 2 秒）才更新。
+	// 规则必须与 refreshDevices 完全一致：presence 里被标记的那台 → 只有一台在线时才自动选。
+	onlineCount := 0
+	onlySerial := ""
+	pickedSerial := ""
+	for _, d := range devs {
+		if !d.Online() {
+			continue
 		}
-		if pick == "" {
-			pick = devs[0].Serial
+		onlineCount++
+		onlySerial = d.Serial
+		if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil && st.IsPicked {
+			pickedSerial = d.Serial
 		}
-		m.active = pick
+	}
+	switch {
+	case pickedSerial != "":
+		m.active = pickedSerial
+	case onlineCount == 1:
+		m.active = onlySerial
+	default:
+		m.active = ""
 	}
 	m.redetecting = false
 	m.progressFilling = false
 	m.scanStage = ""
 	m.mu.Unlock()
+	m.flushPresenceLogs()
 	// 扫描结果为准：不再 refreshDevices，否则 adb 里的残留 transport 会把
 	// 刚扫描为空的结果又填回来（"幽灵设备"）。设备列表已由识别阶段写入。
 	m.flush()
@@ -738,6 +759,13 @@ func (m *Model) startMirror() {
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
+		return
+	}
+	// 后端兜底：必须"已选定一台"才允许投屏（多台时 m.active 为空就拒绝）
+	if m.active == "" && m.pickableCount() > 1 {
+		m.mu.Unlock()
+		m.logf("⚠️ 请先在设备栏选一台再投屏")
+		m.setHint("多台设备，请点击「选用」选定一台", "warn")
 		return
 	}
 	// 选目标设备（语义与 macOS 版 targetDevice 一致）：
@@ -1214,10 +1242,8 @@ func friendlyScrcpyLine(raw, preferredName string) (string, bool) {
 		}
 		return "✅ 投屏已启动：" + line[i+len("[server] INFO: Device: "):], true
 	}
-	// 画面尺寸
-	if i := strings.Index(line, "INFO: Texture: "); i >= 0 {
-		return "📺 画面尺寸 " + line[i+len("INFO: Texture: "):], true
-	}
+	// 画面尺寸：scrcpy 的 stdout 不是终端时是块缓冲，这条日志会憋到进程退出才出来，
+	// 显示出来就是"投屏结束才有尺寸"，纯属误导。直接丢弃。
 	// 致命错误才提示
 	if strings.Contains(line, "ERROR:") {
 		return "❌ " + strings.ReplaceAll(line, "ERROR: ", ""), true
