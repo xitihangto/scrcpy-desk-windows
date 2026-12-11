@@ -157,6 +157,10 @@ type ScanResult struct {
 // ScanAll 把所有网段的 IP 合并成一个大列表，一次性并发扫完（与 macOS 版一致）。
 // 这样 progress 回调用到的 hits 天然是"全局命中总数"，不需要按网段累加。
 // 返回 每个 IP → 所属网段前缀 的映射，供僵尸网段判定按段聚合。
+// OnHitIP 命中一个 IP 时回调（串行，在扫描过程中实时触发）。
+// 正常构建时由 actions.go 置为 nil，不影响任何行为。
+var OnHitIP func(ip string)
+
 func ScanAll(prefixes []string, port int, progress func(done, total, hits int)) map[string]string {
 	hosts := make([]string, 0, 254*len(prefixes))
 	prefixOfIP := make(map[string]string, cap(hosts))
@@ -174,7 +178,14 @@ func ScanAll(prefixes []string, port int, progress func(done, total, hits int)) 
 		done int
 	)
 	sem := make(chan struct{}, 64)
+	slowStep := demoSlowPerHost(len(hosts))
+	if slowStep > 0 {
+		debugf("[调试] 慢扫描：目标 %.1fs / %d 个地址 → 每个 %.1fms", slowScanTargetSecForLog(), len(hosts), float64(slowStep.Microseconds())/1000)
+	}
 	for _, h := range hosts {
+		// 【DEMO 专用·用完删除】串行 + 每地址固定 40ms，总耗时约 254×40ms ≈ 10 秒。
+		// 顺序与真实扫描一致（前面的地址先扫到），只是整体变慢。
+		demoSlow(slowStep)
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(ip string) {
@@ -185,6 +196,9 @@ func ScanAll(prefixes []string, port int, progress func(done, total, hits int)) 
 			cost := time.Since(t0)
 			if ok {
 				debugf("[扫描命中] %s:%d 耗时%.0fms（仅TCP可达，未验证）", ip, port, float64(cost.Milliseconds()))
+				if OnHitIP != nil {
+					OnHitIP(ip) // 【DEMO】实时回调
+				}
 			}
 			mu.Lock()
 			done++
@@ -220,7 +234,10 @@ func ScanOnly(prefix string, port int, progress func(done, total, hits int)) []s
 		done int
 	)
 	sem := make(chan struct{}, 64)
+	slowStep := demoSlowPerHost(len(hosts))
 	for _, h := range hosts {
+		// 【调试】串行 + 每地址固定延迟（由目标秒数算出），整体变慢但顺序与真实一致
+		demoSlow(slowStep)
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(ip string) {
@@ -231,6 +248,9 @@ func ScanOnly(prefix string, port int, progress func(done, total, hits int)) []s
 			cost := time.Since(t0)
 			if ok {
 				debugf("[扫描命中] %s:%d 耗时%.0fms（仅TCP可达，未验证）", ip, port, float64(cost.Milliseconds()))
+				if OnHitIP != nil {
+					OnHitIP(ip) // 【DEMO】实时回调
+				}
 			}
 			mu.Lock()
 			done++
@@ -280,7 +300,10 @@ func scanRound(hosts []string, port int, timeout time.Duration, progress func(in
 		done    int
 	)
 	sem := make(chan struct{}, 64)
+	slowStep := demoSlowPerHost(len(hosts))
 	for _, h := range hosts {
+		// 【调试】串行 + 每地址固定延迟（由目标秒数算出），整体变慢但顺序与真实一致
+		demoSlow(slowStep)
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(ip string) {

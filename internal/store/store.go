@@ -145,49 +145,13 @@ func (s *Store) SaveSettings(st Settings) {
 	writeJSON(s.path("settings.json"), st)
 }
 
-// LoadRecord 读上次设备
+// LoadRecord 设备信息一律不落盘（见 UI_FLOW.md），永远返回 nil
 func (s *Store) LoadRecord() *DeviceRecord {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var rec DeviceRecord
-	data, err := os.ReadFile(s.path("device.json"))
-	if err != nil {
-		return nil
-	}
-	if json.Unmarshal(data, &rec) != nil || rec.IP == "" {
-		return nil
-	}
-	if rec.Port == 0 {
-		rec.Port = 5555
-	}
-	return &rec
+	return nil
 }
 
-// SaveRecord 写上次设备
-func (s *Store) SaveRecord(rec DeviceRecord) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	writeJSON(s.path("device.json"), rec)
-}
-
-// LoadKnown 读机型缓存
-func (s *Store) LoadKnown() map[string]KnownDevice {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := map[string]KnownDevice{}
-	data, err := os.ReadFile(s.path("known.json"))
-	if err == nil {
-		_ = json.Unmarshal(data, &out)
-	}
-	return out
-}
-
-// SaveKnown 写机型缓存
-func (s *Store) SaveKnown(m map[string]KnownDevice) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	writeJSON(s.path("known.json"), m)
-}
+// SaveRecord 设备信息一律不落盘（见 UI_FLOW.md），空实现
+func (s *Store) SaveRecord(rec DeviceRecord) {}
 
 // Reset 清空所有数据（对应「重置 App」）
 // ClearLog 删日志文件并清空（重置用）
@@ -202,6 +166,7 @@ func (s *Store) ClearLog() {
 func (s *Store) ClearRecord() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// known.json 是历史遗留文件，顺手一起清掉
 	for _, n := range []string{"device.json", "known.json"} {
 		_ = os.Remove(s.path(n))
 	}

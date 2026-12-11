@@ -18,7 +18,7 @@ import (
 	"scrcpydesk/internal/store"
 )
 
-const appVersion = "0.2.3"
+const appVersion = "0.2.4"
 
 // ---------- 发给前端的状态 ----------
 
@@ -190,9 +190,7 @@ func (m *Model) seedPresence(list []adb.Device) {
 		if ip := ipByKey[key]; ip != "" {
 			st.LastIP = ip
 		}
-		if kd, ok := m.known[key]; ok {
-			st.apply(kd, m.displayNameFromKey(key, kd))
-		} else {
+		if st.Name == "" {
 			st.Name = m.displayNameFromKey(key, store.KnownDevice{})
 		}
 		if isNew {
@@ -276,7 +274,6 @@ type Model struct {
 
 	prefs  store.Settings
 	record *store.DeviceRecord
-	known  map[string]store.KnownDevice
 
 	devices             []adb.Device
 	merged              []merged
@@ -326,6 +323,17 @@ type Model struct {
 // doRedetect 是「重新探测」的唯一实现。启动初始化也直接调它，
 // 保证初始化与重新探测永远不会走成两套逻辑。
 func (m *Model) doRedetect() {
+	// 投屏期间不做重新探测：本函数会先清空 devices / presence，
+	// 而后续 scanLAN 又被 running 拦下 —— 会卡在"探测中却没扫描"的死状态。
+	// UI 已经把它置灰，这里再兜一道，防止将来新增入口时忘了。
+	m.mu.Lock()
+	isRunning := m.running
+	m.mu.Unlock()
+	if isRunning {
+		m.logf("⚠️ 投屏中不能重新探测，先点「停止投屏」")
+		m.debugf("[重新探测] 投屏中，忽略本次请求")
+		return
+	}
 	// 从零开始：先断开遗留的无线 adb 连接
 	m.dropStaleWireless("重新探测")
 	m.refreshDevices(false)
@@ -338,7 +346,6 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 		st:        st,
 		prefs:     st.LoadSettings(),
 		record:    st.LoadRecord(),
-		known:     st.LoadKnown(),
 		hint:      "软件正在初始化",
 		stopCh:    make(chan struct{}),
 		hintTone:  "warn",
@@ -377,7 +384,6 @@ func (m *Model) Run() {
 		// 记录文件只应该在"多设备选择"时起作用，单设备时一概不看。
 		m.mu.Lock()
 		m.record = nil
-		m.known = map[string]store.KnownDevice{}
 		m.active = ""
 		m.mu.Unlock()
 		m.st.ClearRecord() // 删磁盘上的记录，避免下次启动又读回来
@@ -510,16 +516,8 @@ func (m *Model) refreshDevices(first bool) {
 		if !d.Online() {
 			continue
 		}
-		if _, ok := m.known[d.Serial]; ok {
-			continue
-		}
-		if d.TCP() {
-			ip := strings.SplitN(d.Serial, ":", 2)[0]
-			if kd, ok := m.knownByIP(ip); ok {
-				m.known[d.Serial] = kd
-				changed = true
-				continue
-			}
+		if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil && st.Model != "" {
+			continue // 总参数里已经有参数了，不用再读
 		}
 		meta := m.adb.FetchMeta(d.Serial)
 		if meta.SN == "" {
@@ -529,7 +527,28 @@ func (m *Model) refreshDevices(first bool) {
 			Serial: meta.SN, Brand: meta.Brand, Model: meta.Model,
 			Market: meta.Market, Android: meta.Android,
 		}
-		m.known[d.Serial] = kd
+		// 参数直接进总参数，SN 和 ip:port 两个 key 都写
+		if m.presence == nil {
+			m.presence = map[string]*DevicePresence{}
+		}
+		dn := strings.TrimSpace(kd.Brand + " " + kd.Model)
+		if kd.Market != "" {
+			dn = kd.Market
+		}
+		st := m.presence[kd.Serial]
+		if st == nil {
+			st = &DevicePresence{}
+			m.presence[kd.Serial] = st
+		}
+		st.apply(kd, dn)
+		st.IsOnline = true
+		st2 := m.presence[d.Serial]
+		if st2 == nil {
+			st2 = &DevicePresence{}
+			m.presence[d.Serial] = st2
+		}
+		st2.apply(kd, dn)
+		st2.IsOnline = true
 		changed = true
 		if meta.Model != "" || meta.Market != "" {
 			m.logf("🏷 已识别 %s（%s） · Android %s", m.displayName(d), meta.Model, meta.Android)
@@ -538,7 +557,6 @@ func (m *Model) refreshDevices(first bool) {
 		}
 	}
 	if changed {
-		m.st.SaveKnown(m.known)
 	}
 
 	m.mu.Lock()
@@ -575,23 +593,36 @@ func (m *Model) refreshDevices(first bool) {
 	//   ① presence 里标了 IsPicked 且仍在线 → 用它
 	//   ② 只有一台在线 → 自动选它
 	//   ③ 多台且没人被标记 → 清空（界面显示「请选择」）
-	// 只统计"在线"的：一台 offline + 一台在线，应当自动选在线那台
+	// 先按 presence 刷新在线状态（原始 adb 记录）
+	for _, d := range m.devices {
+		key := m.snOf(d.Serial)
+		if st := m.presence[key]; st != nil {
+			st.IsOnline = d.Online()
+		}
+	}
+	// 关键：按**合并后的设备行**统计在线数，而不是原始 adb 记录。
+	// 双在线（USB+WiFi 同一台机器）在 devices 里是两条，若按条数算会误判成"多台"，
+	// 导致唯一一台机器也不自动选中。
 	onlineCount := 0
 	onlySerial := ""
 	pickedSerial := ""
-	for _, d := range m.devices {
-		key := m.snOf(d.Serial)
-		st := m.presence[key]
-		isOnline := d.Online()
-		if st != nil {
-			st.IsOnline = isOnline
+	for _, r := range m.merged {
+		var d *adb.Device
+		switch {
+		case r.wifi != nil && r.wifi.Online():
+			d = r.wifi
+		case r.usb != nil && r.usb.Online():
+			d = r.usb
+		case r.other != nil:
+			d = r.other
 		}
-		if !isOnline {
+		if d == nil || !d.Online() {
 			continue
 		}
 		onlineCount++
+		// 双在线优先取无线那条（与 1 号卡的 primary 一致）
 		onlySerial = d.Serial
-		if st != nil && st.IsPicked {
+		if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil && st.IsPicked {
 			pickedSerial = d.Serial
 		}
 	}
@@ -599,7 +630,15 @@ func (m *Model) refreshDevices(first bool) {
 	case pickedSerial != "":
 		m.active = pickedSerial
 	case onlineCount == 1:
-		m.active = onlySerial // 只有一台在线 → 自动选它
+		// 只有一台在线 → 自动选它。
+		//   - 设备栏 2 行及以上：这是"多设备里挑一台"，属于真正的选择 → 显示彩色圈
+		//   - 只有 1 行：根本没有可选对象，内部选中即可，不显示选择圈
+		m.active = onlySerial
+		if len(m.merged) > 1 {
+			if st, ok := m.presence[m.snOf(onlySerial)]; ok && st != nil {
+				st.IsPicked = true
+			}
+		}
 	default:
 		m.active = ""
 	}
@@ -654,51 +693,67 @@ func (m *Model) hasOnlineDevice() bool {
 	return false
 }
 
-func (m *Model) knownByIP(ip string) (store.KnownDevice, bool) {
-	for _, kd := range m.known {
-		if kd.LastIP == ip && kd.Serial != "" {
-			return kd, true
+func (m *Model) presenceByIP(ip string) (store.KnownDevice, bool) {
+	for _, st := range m.presence {
+		if st != nil && st.LastIP == ip && st.Serial != "" {
+			return store.KnownDevice{Serial: st.Serial, Brand: st.Brand, Model: st.Model,
+				Market: st.Market, Android: st.Android, LastIP: st.LastIP, IsTV: st.IsTV}, true
 		}
 	}
 	return store.KnownDevice{}, false
 }
 
 func (m *Model) snOf(serial string) string {
-	if kd, ok := m.known[serial]; ok && kd.Serial != "" {
-		return kd.Serial
+	// ① presence 里正好有这个 key
+	if st, ok := m.presence[serial]; ok && st != nil && st.Serial != "" {
+		return st.Serial
+	}
+	// ② 遍历 presence：某条的 Serial 字段就是它（presence 用 SN 做 key 的情况）
+	for _, st := range m.presence {
+		if st != nil && st.Serial != "" && st.Serial == serial {
+			return st.Serial
+		}
 	}
 	if !strings.Contains(serial, ":") {
 		return serial
 	}
-	// TCP 设备：缓存里还没有 SN 时，用 IP 作为稳定 key（不能返回空，
-	// 否则同一台设备在"有缓存/无缓存"两种刷新之间会切换 key，导致列表行反复重建）
+	// ③ TCP 设备：按 IP 找 presence 里的那条（presence 用 ip:port 做 key 时，Serial 里存了真 SN）
+	ip := strings.SplitN(serial, ":", 2)[0]
+	for _, st := range m.presence {
+		if st != nil && st.Serial != "" && st.LastIP == ip {
+			return st.Serial
+		}
+	}
+	// ④ 实在没有：用 IP 作为稳定 key（不能返回空，
+	// 否则同一台设备在"有/无 SN"两种刷新之间会切换 key，导致列表行反复重建）
 	return serial
 }
 
 // displayName 市场名优先，代号兜底（与 macOS 版一致）
 func (m *Model) displayName(d adb.Device) string {
-	// 先按"设备唯一 key（SN）"查，再退回按 serial 查。
-	// 否则 known 里若有一条只有 model 没有 market 的 ip:port 记录，
-	// 会盖过 SN 那条正确的，界面显示成 ABR-AL00 而不是 HUAWEI P50。
-	if kd, ok := m.known[m.snOf(d.Serial)]; ok {
-		if kd.Market != "" {
-			return kd.Market
+	// 总参数 presence 里已经有的名字最权威（扫描阶段拿到的 market 就在这儿）
+	if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil && st.Name != "" {
+		return st.Name
+	}
+	// 只认总参数 presence
+	if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil {
+		if st.Market != "" {
+			return st.Market
 		}
-		if name := strings.TrimSpace(kd.Brand + " " + kd.Model); name != "" {
+		if name := strings.TrimSpace(st.Brand + " " + st.Model); name != "" {
 			return name
 		}
 	}
-	if kd, ok := m.known[d.Serial]; ok {
-		if kd.Market != "" {
-			return kd.Market
+	if st, ok := m.presence[d.Serial]; ok && st != nil {
+		if st.Market != "" {
+			return st.Market
 		}
-		name := strings.TrimSpace(kd.Brand + " " + kd.Model)
-		if name != "" {
+		if name := strings.TrimSpace(st.Brand + " " + st.Model); name != "" {
 			return name
 		}
 	}
 	if ip := strings.SplitN(d.Serial, ":", 2)[0]; strings.Contains(d.Serial, ":") {
-		if kd, ok := m.knownByIP(ip); ok {
+		if kd, ok := m.presenceByIP(ip); ok {
 			if kd.Market != "" {
 				return kd.Market
 			}
@@ -839,6 +894,17 @@ func (m *Model) Handle(raw string) string {
 	case "fitWindow":
 		m.fitWindow()
 	case "redetect":
+		// 投屏期间禁止重新探测：会先清空设备与总参数，但 scanLAN 又被 running 拦下，
+		// 结果卡在"探测中却没有扫描"的死状态（界面 0% 不动、发现不了设备）。
+		m.mu.Lock()
+		busyRunning := m.running
+		m.mu.Unlock()
+		if busyRunning {
+			m.logf("⚠️ 投屏中不能重新探测，先点「停止投屏」")
+			m.setHint("投屏中不能重新探测，先停止投屏", "warn")
+			m.flush()
+			break
+		}
 		// 三合一总探测：刷新设备 + 扫描局域网（1 号卡「重新探测」按钮）
 		m.unpause()
 		m.logf("🔄 重新探测（设备 + 局域网 + USB）…")
@@ -1000,7 +1066,6 @@ func (m *Model) resetAll() {
 	m.runner = nil
 	m.stopReq = false
 	m.record = nil
-	m.known = map[string]store.KnownDevice{}
 	m.prefs = store.DefaultSettings()
 	m.active = ""
 	m.devices = nil
@@ -1208,12 +1273,10 @@ func (m *Model) snapshot() Snapshot {
 		st.Name = m.displayName(*selDev)
 		st.IsUSB = selDev.IsUSB
 		st.Addr = selDev.Serial
-		if kd, ok := m.known[selDev.Serial]; ok {
-			st.Model, st.SN, st.Android = kd.Model, kd.Serial, kd.Android
-		} else if ip := strings.SplitN(selDev.Serial, ":", 2)[0]; strings.Contains(selDev.Serial, ":") {
-			if kd, ok := m.knownByIP(ip); ok {
-				st.Model, st.SN, st.Android = kd.Model, kd.Serial, kd.Android
-			}
+		if ps, ok := m.presence[m.snOf(selDev.Serial)]; ok && ps != nil {
+			st.Model, st.SN, st.Android = ps.Model, ps.Serial, ps.Android
+		} else if ps, ok := m.presence[selDev.Serial]; ok && ps != nil {
+			st.Model, st.SN, st.Android = ps.Model, ps.Serial, ps.Android
 		}
 		st.Title = "即将投屏的设备"
 		st.Dot = "ok"
@@ -1263,16 +1326,14 @@ func (m *Model) snapshot() Snapshot {
 	scan.Stage = m.scanStage
 	scan.Identifying = m.scanStage == "identifying"
 	switch {
-	case scan.Running:
-		// 保留扫描过程文案（scanPhase 由 actions.go 写入）
+	case scan.Running, m.progressFilling:
+		// 扫描中和补满中走同一套：showFinishing 只由"进度条视觉到 75%"置位，
+		// 这里只管把文案拼上去，不掺任何其他条件。
 		if scan.Phase == "" {
 			scan.Phase = "探测中…"
 		}
-	case m.progressFilling:
-		// 不要覆盖"发现 N 台"——在前面那段后面追加，N 要一直看得见
 		if m.showFinishing {
-			if scan.Phase != "" && strings.Contains(scan.Phase, "发现") {
-				// 去掉原文案结尾的省略号，全句只在最末尾留一个
+			if strings.Contains(scan.Phase, "发现") {
 				base := strings.TrimSuffix(scan.Phase, "…")
 				scan.Phase = base + "，正在结束扫描…"
 			} else {
@@ -1316,15 +1377,15 @@ func (m *Model) snapshot() Snapshot {
 			row.Addr = r.usb.Serial
 		}
 		sub := []string{}
-		if kd, ok := m.known[d.Serial]; ok {
-			if kd.Model != "" {
-				sub = append(sub, kd.Model)
+		if ps, ok := m.presence[m.snOf(d.Serial)]; ok && ps != nil {
+			if ps.Model != "" {
+				sub = append(sub, ps.Model)
 			}
-			if kd.Serial != "" {
-				sub = append(sub, "SN "+kd.Serial)
+			if ps.Serial != "" {
+				sub = append(sub, "SN "+ps.Serial)
 			}
-			if kd.Android != "" {
-				sub = append(sub, "Android "+kd.Android)
+			if ps.Android != "" {
+				sub = append(sub, "Android "+ps.Android)
 			}
 		}
 		row.Sub = strings.Join(sub, " · ")
@@ -1344,13 +1405,13 @@ func (m *Model) snapshot() Snapshot {
 			return false
 		}
 		row.Picked = pickedHit(r.usb) || pickedHit(r.wifi)
-		// 可投屏行数 > 1 时每一行都能选（USB 和 无线都算）
-		row.CanPick = m.pickableCount() > 1 && !row.Picked
-		// 电视判定：从缓存取（快判据或 features 补查写进去的）
-		if kd, ok := m.known[d.Serial]; ok {
-			row.IsTV = kd.IsTV
-		} else if kd, ok := m.known[m.snOf(d.Serial)]; ok {
-			row.IsTV = kd.IsTV
+		// 与 mac 一致：只有"在线设备 ≥2 台"才出现「选用」按钮。
+		// 1 台在线（哪怕设备栏有 2 行、另一行离线）时，内部自动选中即可，不显示选择控件。
+		rowOnline := (r.usb != nil && r.usb.Online()) || (r.wifi != nil && r.wifi.Online())
+		row.CanPick = m.pickableCount() > 1 && rowOnline && !row.Picked
+		// 电视判定：只认总参数
+		if ps, ok := m.presence[m.snOf(d.Serial)]; ok && ps != nil {
+			row.IsTV = ps.IsTV
 		}
 		rows = append(rows, row)
 	}
@@ -1370,28 +1431,28 @@ func (m *Model) snapshot() Snapshot {
 			Current: w.Serial == m.active && w.Online(), // 当前投屏目标才绿字
 		}
 		sub := []string{}
-		if kd, ok := m.known[w.Serial]; ok {
-			lr.SN = kd.Serial
-			if kd.Model != "" {
-				sub = append(sub, kd.Model)
+		if ps, ok := m.presence[m.snOf(w.Serial)]; ok && ps != nil {
+			lr.SN = ps.Serial
+			if ps.Model != "" {
+				sub = append(sub, ps.Model)
 			}
-			if kd.Serial != "" {
-				sub = append(sub, "SN "+kd.Serial)
+			if ps.Serial != "" {
+				sub = append(sub, "SN "+ps.Serial)
 			}
-			if kd.Android != "" {
-				sub = append(sub, "Android "+kd.Android)
+			if ps.Android != "" {
+				sub = append(sub, "Android "+ps.Android)
 			}
 		} else if ip := strings.SplitN(w.Serial, ":", 2)[0]; strings.Contains(w.Serial, ":") {
-			if kd, ok := m.knownByIP(ip); ok {
-				lr.SN = kd.Serial
-				if kd.Model != "" {
-					sub = append(sub, kd.Model)
+			if ps, ok := m.presence[ip]; ok && ps != nil {
+				lr.SN = ps.Serial
+				if ps.Model != "" {
+					sub = append(sub, ps.Model)
 				}
-				if kd.Serial != "" {
-					sub = append(sub, "SN "+kd.Serial)
+				if ps.Serial != "" {
+					sub = append(sub, "SN "+ps.Serial)
 				}
-				if kd.Android != "" {
-					sub = append(sub, "Android "+kd.Android)
+				if ps.Android != "" {
+					sub = append(sub, "Android "+ps.Android)
 				}
 			}
 		}

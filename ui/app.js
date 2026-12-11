@@ -323,10 +323,13 @@ function renderLaunch(s) {
     btn.disabled = false;
   } else {
     btn.textContent = "▶ 启动投屏";
-    // 必须"已选定一台设备"才能投屏 —— 只要求"有设备"会把未选择也放行，
-    // 点下去就投了第一台，用户会以为系统替他选了。
-    const picked = s.rows.some((r) => r.picked);
-    btn.disabled = !picked || s.busy;
+    // 能投屏的两种情况：
+    //   ① 用户手动选定了某台（rows[].picked）
+    //   ② 只有一台在线 —— 后端内部会自动选它（"真 1 行"时刻意不设 picked，UI 不显示"已选"），
+    //      所以这里必须单独放行，否则唯一一台设备时按钮永远是灰的。
+    const onlineRows = s.rows.filter((r) => r.online);
+    const anyPicked = s.rows.some((r) => r.picked);
+    btn.disabled = !(anyPicked || onlineRows.length === 1) || s.busy;
   }
 }
 

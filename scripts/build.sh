@@ -41,6 +41,15 @@ pack() {
   cp "$ROOT/Resources/icon.ico" "$out/"
   ( cd "$DIST" && zip -qr "ScrcpyDesk-Windows-$arch.zip" "ScrcpyDesk-Windows-$arch" )
   echo "   → dist/ScrcpyDesk-Windows-$arch.zip"
+
+  # 调试版（慢扫描）：只在本地桌面生成，不进 dist、不进 zip、不进 git。
+  # 用途：把扫描拖到约 6 秒，让平时一闪而过的时序问题肉眼可见。
+  local slowdir="$HOME/Desktop/ScrcpyDesk-Windows-$arch"
+  if [ -d "$slowdir" ]; then
+    ( cd "$ROOT" && GOOS=windows GOARCH="$goarch" go build -tags slowscan -trimpath \
+        -ldflags "-s -w -H=windowsgui" -o "$slowdir/ScrcpyDesk-slow.exe" . )
+    echo "   → ~/Desktop/ScrcpyDesk-Windows-$arch/ScrcpyDesk-slow.exe（调试版·慢扫描）"
+  fi
 }
 
 pack amd64 "" amd64
