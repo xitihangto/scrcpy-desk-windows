@@ -39,6 +39,7 @@ func main() {
 	allowVirtual := flag.Bool("allow-virtual-nic", false, "仅调试：放行虚拟网卡（虚拟机内测试用，正式使用不要带）")
 	bypassAll := flag.Bool("bypass-all-filters", false, "仅调试：放行全部网卡/网段过滤，保留僵尸网段判定（实验用）")
 	slowScan := flag.Float64("slow-scan", 0, "仅调试：把整段扫描拖到约 N 秒（如 --slow-scan=6），便于肉眼观察时序")
+	fakeUSB := flag.Bool("fake-usb-six", false, "仅验证：扫描阶段额外注入 6 台假 USB 设备（与 macOS 同名同用法），正式使用不要带")
 	flag.Parse()
 
 	netprobe.AllowVirtual = *allowVirtual
@@ -58,6 +59,9 @@ func main() {
 		}
 	}
 	model := NewModel(st, nil)
+	if *fakeUSB {
+		model.fakeUSBCount = 6
+	}
 	model.debugf("[启动] 构建版本 %s（若与刚编译的时间不符，说明跑的是旧 exe）", buildStamp)
 	if *serve {
 		runServe(model, html)

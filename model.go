@@ -424,7 +424,22 @@ type Model struct {
 	debugfOn        bool   // 临时详细 debug
 	scanStage       string // 扫描阶段：scanning / finishing / identifying / ""（完成）
 	redetecting     bool   // 扫描期间：不 prune、不显示缓存设备、不自动重连
-	active          string // 当前选中的 serial
+
+	// 「发现 N 台设备」的 N：真实计数与显示计数分离（与 macOS 一致）。
+	// 真实计数 scanDeviceCount 只增不减；显示计数 scanShownCount 按半秒一拍追上去，
+	// 绝不一次跳多台、绝不加速闪现、绝不回退。
+	scanDeviceCount   int
+	scanShownCount    int
+	shownTickerOn     bool
+	shownLastChangeAt time.Time
+	shownTextLocked   bool // 进入「正在识别」后锁定文案，显示计数不再改它
+	scanEpoch         int  // 扫描轮次号：新一轮扫描顶掉上一轮残留的 ticker
+
+	// 验证用：--fake-usb-six 在扫描阶段额外注入 6 台假 USB 设备（不去真跑 adb）。
+	// 真实设备照常扫描、照常轮询；假设备只在扫描期存在，上屏后轮询会把它们判掉线。
+	// 用途只有一个：验证「开场就有好几台 USB」时 N 的逐台显示节奏。正式使用不要带这个参数。
+	fakeUSBCount int
+	active       string // 当前选中的 serial
 
 	hwnd         unsafe.Pointer // 主窗口句柄（自适应高度用）
 	animSeq      int            // 窗口高度动画序号（防并发动画打架）
@@ -485,6 +500,47 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 		m.adb = adb.Client{Bin: "adb"}
 	}
 	return m
+}
+
+// 假 USB 设备的固定档案（与 macOS 逐字一致）。序列号故意用 FAKE 开头，
+// 绝不会和真实设备撞 SN。按台数取前缀。
+var fakeUSBProfiles = []adb.Meta{
+	{SN: "FAKEUSB00000001", Brand: "Google", Model: "GVF6C", Market: "Pixel 7", Android: "14"},
+	{SN: "FAKEUSB00000002", Brand: "samsung", Model: "SM-S918B", Market: "Galaxy S23 Ultra", Android: "14"},
+	{SN: "FAKEUSB00000003", Brand: "Xiaomi", Model: "23127PN0CC", Market: "Xiaomi 14", Android: "14"},
+	{SN: "FAKEUSB00000004", Brand: "HUAWEI", Model: "ALN-AL00", Market: "HUAWEI Mate 60 Pro", Android: "12"},
+	{SN: "FAKEUSB00000005", Brand: "OPPO", Model: "PHZ110", Market: "OPPO Find X7", Android: "14"},
+	{SN: "FAKEUSB00000006", Brand: "vivo", Model: "V2309A", Market: "vivo X100 Pro", Android: "14"},
+}
+
+// fakeUSBDevices 本轮要注入的假 USB（按 fakeUSBCount 取前缀）。
+func (m *Model) fakeUSBDevices() []adb.Meta {
+	if m.fakeUSBCount <= 0 {
+		return nil
+	}
+	n := m.fakeUSBCount
+	if n > len(fakeUSBProfiles) {
+		n = len(fakeUSBProfiles)
+	}
+	return fakeUSBProfiles[:n]
+}
+
+// fakeUSBMeta 某个 serial 是不是假 USB 设备；是的话直接给预设档案，不去真跑 adb。
+func (m *Model) fakeUSBMeta(serial string) (adb.Meta, bool) {
+	for _, f := range m.fakeUSBDevices() {
+		if f.SN == serial {
+			return f, true
+		}
+	}
+	return adb.Meta{}, false
+}
+
+// fetchMeta 读设备参数；假 USB 设备直接返回预设档案。
+func (m *Model) fetchMeta(serial string, timeout time.Duration) adb.Meta {
+	if f, ok := m.fakeUSBMeta(serial); ok {
+		return f
+	}
+	return m.adb.FetchMetaTimeout(serial, timeout)
 }
 
 // Run 主循环：每 2 秒刷新一次
@@ -1294,6 +1350,11 @@ func (m *Model) resetAll() {
 	m.merged = nil
 	m.scan = ScanState{}
 	m.scanFound = -1
+	m.scanDeviceCount = 0
+	m.scanShownCount = 0
+	m.shownTickerOn = false
+	m.shownTextLocked = false
+	m.scanEpoch++ // 轮次号 +1：上一轮残留的显示计数 ticker 全部作废
 	m.notice = ""
 	m.mu.Unlock()
 

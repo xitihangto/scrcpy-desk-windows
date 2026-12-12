@@ -554,6 +554,14 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.scanShown = 0
 	m.scanStartAt = time.Now()
 	m.display75At = time.Time{}
+	// 新一轮扫描：轮次号 +1，上一轮残留的显示计数 ticker 全部作废
+	m.scanEpoch++
+	epoch := m.scanEpoch
+	m.scanDeviceCount = 0
+	m.scanShownCount = 0
+	m.shownTickerOn = false
+	m.shownTextLocked = false
+	m.shownLastChangeAt = time.Time{}
 	m.mu.Unlock()
 	m.startScanDisplayTicker()
 	m.flush()
@@ -587,20 +595,29 @@ func (m *Model) scanLAN(warmHits []string) {
 	// 文案与 macOS 一致：无命中时"扫描 x.x.x.1-254 的 5555 …"，有命中时"发现 N 个 adb 端口，继续扫…"
 	// USB 台数在扫描开始前就已全部确定：N 从**第一帧**起就是 USB 台数。
 	// （以前开场报 0、等 TCP 扫完再一次性改成 USB 数，阶段切换时 N 会一次跳好几台。）
-	usbList, usbErr := m.adb.Devices()
+	usbList, _ := m.adb.Devices()
+	// 验证用：追加假 USB 设备（只影响本轮扫描的统计与设备栏，不碰真实 adb）
+	for _, f := range m.fakeUSBDevices() {
+		usbList = append(usbList, adb.Device{Serial: f.SN, State: "device", IsUSB: true, Model: f.Model})
+	}
 	usbOnline := 0
-	if usbErr == nil {
-		for _, d := range usbList {
-			if d.IsUSB && d.Online() {
-				usbOnline++
-			}
+	for _, d := range usbList {
+		if d.IsUSB && d.Online() {
+			usbOnline++
 		}
 	}
 	m.mu.Lock()
-	// 扫描期间实时报 N（含 USB 已识别台数），识别阶段直接沿用这个 N，绝不重算
-	m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备", usbOnline)
+	// 真实计数从第一帧起就是 USB 台数；界面上的显示计数从 1 起步，一拍一拍追上去。
+	m.scanDeviceCount = usbOnline
+	m.scanShownCount = 0
+	if usbOnline >= 1 {
+		m.scanShownCount = 1
+	}
+	m.shownLastChangeAt = time.Now() // 开场这个数也算一次变化，第一拍要等满半秒
+	m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备…", m.scanShownCount)
 	m.mu.Unlock()
-	m.debugf("[N] 扫描开场 N=%d（USB 台数，第一帧就是它，之后只 +1）", usbOnline)
+	m.debugf("[N] 扫描开场 N=%d（USB 台数，真实值；显示从 %d 起步，之后只 +1）", usbOnline, 1)
+	m.kickShownTicker(epoch)
 	m.flush()
 
 	// ---- 阶段一：先扫 USB（不参与端口扫描），信息当场读齐 ----
@@ -612,28 +629,26 @@ func (m *Model) scanLAN(warmHits []string) {
 	var lived []devInfo
 	usbBySN := map[string]int{}
 	usbSNs := map[string]bool{}
-	if usbErr == nil {
-		for _, d := range usbList {
-			if d.IsUSB && d.Online() {
-				meta := m.adb.FetchMetaTimeout(d.Serial, 2*time.Second)
-				sn := meta.SN
-				if sn == "" {
-					sn = d.Serial
-				}
-				kd := store.KnownDevice{Serial: sn, Brand: meta.Brand, Model: meta.Model,
-					Market: meta.Market, Android: meta.Android, IsTV: meta.IsTV}
-				usbBySN[sn] = len(lived)
-				usbSNs[sn] = true
-				lived = append(lived, devInfo{serial: d.Serial, isUSB: true, meta: kd})
-				// 先把信息写进缓存，displayName 才能拿到 Market（P50 而不是 AL00）
-				m.mu.Lock()
-				// 注意：这里**不写 presence**。总参数统一由 seedPresence（设备上屏时）
-				// 和 probeNewUSBFn（每轮轮询）负责，避免识别过程抢先写入导致
-				// "设备已经算存在、seedPresence 就不再打『列表加入』日志"的不一致。
-				m.lastKnownIsTV[d.Serial] = meta.IsTV
-				m.mu.Unlock()
-				m.debugf("[识别] USB %s → %s（%s）", sn, m.displayName(d), kd.Model)
+	for _, d := range usbList {
+		if d.IsUSB && d.Online() {
+			meta := m.fetchMeta(d.Serial, 2*time.Second)
+			sn := meta.SN
+			if sn == "" {
+				sn = d.Serial
 			}
+			kd := store.KnownDevice{Serial: sn, Brand: meta.Brand, Model: meta.Model,
+				Market: meta.Market, Android: meta.Android, IsTV: meta.IsTV}
+			usbBySN[sn] = len(lived)
+			usbSNs[sn] = true
+			lived = append(lived, devInfo{serial: d.Serial, isUSB: true, meta: kd})
+			// 先把信息写进缓存，displayName 才能拿到 Market（P50 而不是 AL00）
+			m.mu.Lock()
+			// 注意：这里**不写 presence**。总参数统一由 seedPresence（设备上屏时）
+			// 和 probeNewUSBFn（每轮轮询）负责，避免识别过程抢先写入导致
+			// "设备已经算存在、seedPresence 就不再打『列表加入』日志"的不一致。
+			m.lastKnownIsTV[d.Serial] = meta.IsTV
+			m.mu.Unlock()
+			m.debugf("[识别] USB %s → %s（%s）", sn, m.displayName(d), kd.Model)
 		}
 	}
 
@@ -666,8 +681,10 @@ func (m *Model) scanLAN(warmHits []string) {
 	liveN := len(lived)
 	m.debugf("[N] 僵尸判定完成：USB=%d 候选=%d，N 从 %d 开始", len(lived), len(preHits), liveN)
 	m.mu.Lock()
-	m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备…", liveN)
+	m.scanDeviceCount = liveN
+	m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备…", m.scanShownCount)
 	m.mu.Unlock()
+	m.kickShownTicker(epoch)
 	m.flush()
 
 	// ---- 逐个确认候选：按 n / u 规则实时维护"发现 N 台" ----
@@ -690,8 +707,9 @@ func (m *Model) scanLAN(warmHits []string) {
 		// adbd 刚连上时 getprop 常常返回空，要耐心多试几次（递增等待）。
 		if meta.SN == "" || meta.SN == addr {
 			// 实测：第一次 connect 常失败，第二次就 already connected。
-			// 所以先连到通为止（最多 4 次），再读；读不到就断开重连再来一轮。
-			for attempt := 1; attempt <= 4; attempt++ {
+			// 扫描期是唯一机会（识别阶段不再兜底），所以这里最多**再试 2 次**（共 3 次尝试，
+			// 与 macOS 一致）；真锁屏/休眠时连多少次都没用，多试只是白等。
+			for attempt := 1; attempt <= 2; attempt++ {
 				ok := m.adb.ConnectTimeout(addr, 2000*time.Millisecond)
 				m.debugf("[识别] %s 第 %d 次 connect=%v", addr, attempt, ok)
 				if ok {
@@ -749,8 +767,10 @@ func (m *Model) scanLAN(warmHits []string) {
 		}
 		countMu.Unlock()
 		m.mu.Lock()
-		m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备…", n)
+		m.scanDeviceCount = n // 真实计数只增不减；界面数字由显示计数按半秒一拍放出来
+		m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备…", m.scanShownCount)
 		m.mu.Unlock()
+		m.kickShownTicker(epoch)
 		m.flush()
 	}
 	// 扫描结束：只停掉"扫描中"标记，然后补完进度条。
@@ -762,7 +782,19 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.pendingUnreachable = unreachable
 	m.mu.Unlock()
 	m.flush()
+	// 串行编排（与 macOS 一致）：
+	//   ① 进度条补满到 100%（不自带停留）
+	//   ② 显示计数按半秒一拍追平真实值（绝不加速、绝不跳；没追平就顺延）
+	//   ③ 进度条停在 100% 满 1.25 秒（文案「正在结束扫描」）
+	//   ④ 「正在识别 N 台设备」按固定停留下限走一遍（假识别）
+	//   ⑤ 设备栏 + 1号卡/2号卡 同一帧更新
+	// ② 与 ③ 串行：以前两者并行，进度条先收、数字还在跳，界面会露出一段空白。
 	m.finishScanProgress()
+	m.waitShownCaughtUp(epoch)
+	m.mu.Lock()
+	m.shownTextLocked = true
+	m.mu.Unlock()
+	m.holdAtFull(epoch)
 
 	// ---- 阶段三：识别阶段只做"假进度"（信息在扫描时已全部拿到）----
 	var targets []string
@@ -821,6 +853,7 @@ func (m *Model) scanLAN(warmHits []string) {
 	var found []string
 	if len(targets) > 0 {
 		m.mu.Lock()
+		m.shownTextLocked = true // 进了识别就锁定文案，显示计数不再改它
 		m.scan.Phase = fmt.Sprintf("正在识别 %d 台设备", len(targets))
 		m.showFinishing = false
 		m.scanStage = "identifying"
@@ -843,6 +876,10 @@ func (m *Model) scanLAN(warmHits []string) {
 		sn := d.meta.Serial
 		if sn == "" {
 			sn = d.serial
+		}
+		if _, fake := m.fakeUSBMeta(d.serial); fake {
+			// 验证用的假设备：不去真跑 adb shell
+			continue
 		}
 		if ps, ok := m.presence[sn]; ok && ps != nil && ps.IsTV {
 			// 快判据（getprop 里的 hdmi/characteristics）已经认出来了，不用补查
@@ -1510,8 +1547,9 @@ func (m *Model) startScanDisplayTicker() {
 	}()
 }
 
-// finishScanProgress 扫描真结束：剩余进度按"整条 2 秒"的节奏补完（减速），
-// 100% 停留 0.25 秒再收起。保证视觉上永远是完整的 2 秒过程。
+// finishScanProgress 扫描真结束：剩余进度按"整条 2 秒"的节奏补完（减速），补满到 100%。
+// **不含 100% 停留** —— 停留必须排在「显示计数追平」之后，由调用方串行编排
+// （waitShownCaughtUp → holdAtFull），否则会出现进度条没了、数字还在跳的空窗。
 func (m *Model) finishScanProgress() {
 	m.mu.Lock()
 	m.displayTickerOn = false
@@ -1525,9 +1563,8 @@ func (m *Model) finishScanProgress() {
 	elapsed := time.Since(m.scanStartAt).Seconds()
 	m.mu.Unlock()
 
-	// 先把进度条刷到 100%，再停留 1 秒让用户看清"已满"，然后收尾。
-	// （顺序很重要：先 sleep 再刷新的话，用户根本看不到 100% 的停留）
-	holdThenDone := func() {
+	// 把进度条刷到 100% 并显示「正在结束扫描」，停留交给 holdAtFull。
+	fillToFull := func() {
 		m.mu.Lock()
 		m.scanShown = total
 		m.scan.Progress = 1
@@ -1538,11 +1575,10 @@ func (m *Model) finishScanProgress() {
 		}
 		m.mu.Unlock()
 		m.flush()
-		time.Sleep(800 * time.Millisecond)
 	}
 
 	if cur >= total {
-		holdThenDone()
+		fillToFull()
 		return
 	}
 
@@ -1580,7 +1616,130 @@ func (m *Model) finishScanProgress() {
 		m.flush()
 		time.Sleep(time.Second / 60)
 	}
-	holdThenDone()
+	fillToFull()
+}
+
+// holdAtFull 串行第三步：进度条停在 100% 满 1.25 秒（文案「正在结束扫描」）。
+// 这一段里数字已经追平、不再变化，进度条也还在 —— 全程没有空窗。
+func (m *Model) holdAtFull(epoch int) {
+	m.mu.Lock()
+	if m.scanEpoch != epoch {
+		m.mu.Unlock()
+		return
+	}
+	m.showFinishing = true
+	m.mu.Unlock()
+	m.flush()
+	time.Sleep(1250 * time.Millisecond)
+	m.mu.Lock()
+	if m.scanEpoch != epoch {
+		m.mu.Unlock()
+		return
+	}
+	m.progressFilling = false
+	m.showFinishing = false
+	m.mu.Unlock()
+	m.flush()
+}
+
+// ---------- 显示计数（把真实台数按看得见的节奏放出来，与 macOS 一致） ----------
+
+// minShownHold 相邻两拍之间的最短间隔：任何一次数字变化之后，至少半秒内
+// 既不许再变，也不许被「正在识别」顶掉。约束的是相邻两拍，不是每拍都必须先等半秒。
+const minShownHold = 500 * time.Millisecond
+
+// kickShownTicker 显示计数开始追真实计数（已经在追就不重复启动）。
+func (m *Model) kickShownTicker(epoch int) {
+	m.mu.Lock()
+	if m.shownTickerOn || m.scanShownCount >= m.scanDeviceCount {
+		m.mu.Unlock()
+		return
+	}
+	m.shownTickerOn = true
+	m.mu.Unlock()
+	go m.shownStepLoop(epoch)
+}
+
+func (m *Model) shownStepLoop(epoch int) {
+	for {
+		m.mu.Lock()
+		// 被新一轮扫描顶掉：本轮残留的 ticker 直接作废，不能动新一轮的开关
+		if m.scanEpoch != epoch || m.running || !m.shownTickerOn {
+			m.shownTickerOn = false
+			m.mu.Unlock()
+			return
+		}
+		if m.scanShownCount >= m.scanDeviceCount {
+			m.shownTickerOn = false
+			m.mu.Unlock()
+			return
+		}
+		// 等到「距上一次数字变化 ≥ 半秒」再加 —— 数字必须真的停在屏幕上，不能一帧就跳走
+		delay := minShownHold - time.Since(m.shownLastChangeAt)
+		m.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+
+		m.mu.Lock()
+		if m.scanEpoch != epoch || m.running || !m.shownTickerOn {
+			m.shownTickerOn = false
+			m.mu.Unlock()
+			return
+		}
+		if m.scanShownCount >= m.scanDeviceCount {
+			m.shownTickerOn = false
+			m.mu.Unlock()
+			return
+		}
+		m.scanShownCount++
+		m.shownLastChangeAt = time.Now()
+		if !m.shownTextLocked {
+			m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备…", m.scanShownCount)
+		}
+		shown, real := m.scanShownCount, m.scanDeviceCount
+		done := shown >= real
+		if done {
+			m.shownTickerOn = false
+		}
+		m.mu.Unlock()
+		m.debugf("[N] 显示计数 → %d（真实 %d）", shown, real)
+		m.flush()
+		if done {
+			return
+		}
+	}
+}
+
+// waitShownCaughtUp 串行第二步：等显示计数追上真实值。
+// 绝不加速、绝不跳 —— 没追平就顺延；追平后**不再额外等最后一拍的半秒**，
+// 直接进 1.25 秒停留期（最后一个数字会在停留期里显示满 1.25 秒）。
+func (m *Model) waitShownCaughtUp(epoch int) {
+	began := time.Now()
+	logged := false
+	for {
+		m.mu.Lock()
+		if m.scanEpoch != epoch {
+			m.mu.Unlock()
+			return
+		}
+		caughtUp := m.scanShownCount >= m.scanDeviceCount
+		shown, real := m.scanShownCount, m.scanDeviceCount
+		tickerOn := m.shownTickerOn
+		m.mu.Unlock()
+		if caughtUp {
+			m.debugf("[N] 数字已追平（本段等待 %.2fs）", time.Since(began).Seconds())
+			return
+		}
+		if !tickerOn {
+			m.kickShownTicker(epoch)
+		}
+		if !logged && time.Since(began) >= minShownHold {
+			logged = true
+			m.debugf("[N] 数字还没追平，固有流程顺延（显示 %d / 真实 %d）", shown, real)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // isCodecFailure 这条输出是不是"编码器创建失败"（设备不支持该编码）。
