@@ -115,9 +115,18 @@ func (m *Model) retryOfflineWireless() {
 				m.debugf("[自动重连] %s 失败", a)
 				return
 			}
-			// 连上了先核对 SN：对不上说明这个 IP 已经归别的设备，必须忽略它
+			// 连上了先核对 SN：对不上说明这个 IP 已经归别的设备，必须忽略它。
+			// ⚠️ 只有**真读到了 SN**（meta.SNReal）才能比。FetchMeta 读失败时 SN 会被兜底成
+			// 地址本身，旧代码只判 `meta.SN != "" && meta.SN != expected`，于是「读失败」
+			// 被误判成「IP 换设备了」→ 删 serialAlias + 主动 Disconnect。
+			// 电视/盒子的 adb 时好时坏（connect 成功但 getprop 返回空），
+			// 实测被这一条连续误判 12 次、反复踢下线 —— 越帮越忙。
 			meta := m.adb.FetchMetaTimeout(a, 1800*time.Millisecond)
-			if meta.SN != "" && meta.SN != expected {
+			if !meta.SNReal {
+				m.debugf("[自动重连] %s 连上了但读不到 SN，本轮不核对（保留原映射，不断开）", a)
+				return
+			}
+			if meta.SN != expected {
 				m.debugf("[自动重连] %s 的 SN 变成了 %s（原为 %s），IP 已被别的设备占用，忽略", a, meta.SN, expected)
 				m.mu.Lock()
 				delete(m.serialAlias, a)
@@ -544,6 +553,10 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.redetecting = true
 	m.progressFilling = false
 	m.devices = nil
+	// 清空之前先留个底：识别失败的地址（扫到端口但读不到 SN）不能因此从设备栏消失，
+	// 否则「重新探测」会让电视这类 adb 时好时坏的设备反复消失 / 出现。
+	m.prevPresence = m.presence
+	m.prevAlias = m.serialAlias
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空（重新探测/扫描期间）
 	m.serialAlias = map[string]string{}       // 地址→SN 映射同步清空（重新探测 = 从零开始）
 	m.pendingUnreachable = nil                // 本轮「扫到端口但连不上」的地址重新收集
@@ -703,7 +716,7 @@ func (m *Model) scanLAN(warmHits []string) {
 			meta = m.adb.FetchMetaTimeout(addr, 1800*time.Millisecond)
 		}
 		// SN 必然存在。没读到真实 SN 时会被默认成 serial(ip:port) 本身，
-		// 所以要判断"SN 仍然等于地址"（而不是空）。
+		// 所以要判断"SN 仍然等于地址"（而不是空）—— 等价于 !meta.SNReal。
 		// adbd 刚连上时 getprop 常常返回空，要耐心多试几次（递增等待）。
 		if meta.SN == "" || meta.SN == addr {
 			// 实测：第一次 connect 常失败，第二次就 already connected。
@@ -780,6 +793,7 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.mu.Lock()
 	m.scan.Running = false
 	m.pendingUnreachable = unreachable
+	m.restoreUnreachablePresence(unreachable)
 	m.mu.Unlock()
 	m.flush()
 	// 串行编排（与 macOS 一致）：
@@ -1023,6 +1037,56 @@ func (m *Model) unreachableList() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]string(nil), m.pendingUnreachable...)
+}
+
+// restoreUnreachablePresence 把「扫到端口、但这一轮读不到 SN」的地址，
+// 按上一轮的总参数恢复成**离线记录**。调用方需已持锁。
+//
+// 为什么需要：scanLAN 开头会把 presence / serialAlias 整个清空（重新探测 = 从零开始）。
+// 设备 adb 时好时坏时（电视/盒子很常见：connect 成功但 getprop 返回空），识别阶段会把它
+// 判成 unreachable → 这一轮既不进 presence、也不进 found。于是设备栏里这一行直接消失，
+// 下次重新探测又可能识别成功再出现 —— 就是用户看到的「反复消失并加入的横跳」。
+//
+// 端口还开着说明设备还在网上，只是这一下没读到参数；
+// 按「设备栏只增不减，掉线只是状态变离线」的原则，保留离线行。
+// 上一轮根本没有记录的地址不动（那是真·新设备，不该凭端口就进设备栏）。
+//
+// ⛔ 只走两条合法路径，**不许用 LastIP 遍历反查 SN**（见 UI_FLOW「地址 → SN 的映射」）：
+//   ① prevAlias[addr] → SN → prevPresence[SN]（上一轮已固化的地址→SN 映射）
+//   ② prevPresence[addr]（这台设备的 presence key 本身就是地址，即一直没学到 SN）
+func (m *Model) restoreUnreachablePresence(unreachable []string) {
+	if len(unreachable) == 0 || len(m.prevPresence) == 0 {
+		return
+	}
+	for _, addr := range unreachable {
+		key, st := addr, m.prevPresence[addr]
+		if sn := m.prevAlias[addr]; sn != "" {
+			if p := m.prevPresence[sn]; p != nil {
+				key, st = sn, p
+			}
+		}
+		if st == nil {
+			continue // 上一轮不认识它：不凭端口就往设备栏里塞
+		}
+		if m.presence[key] != nil {
+			continue // 这一轮已经重新识别出来了，别覆盖
+		}
+		cp := *st
+		cp.IsOnline = false
+		cp.HasUSB = false
+		cp.HasWifi = false
+		cp.Probed = false
+		m.presence[key] = &cp
+		// 地址→SN 映射一并恢复：否则下一轮轮询 snOf(addr) 退化成地址本身，
+		// 会给同一台设备再造一条 ip:port 的 presence 记录 → 设备栏出现两行。
+		if m.serialAlias == nil {
+			m.serialAlias = map[string]string{}
+		}
+		m.serialAlias[addr] = key
+		m.debugf("[总参数] %s 本轮读不到 SN，保留上一轮的离线行", key)
+	}
+	m.prevPresence = nil
+	m.prevAlias = nil
 }
 
 // unreachableTexts 「扫到端口但连不上」的提示文案，按**能确定的设备类型**说话（与 macOS 一致）：

@@ -298,6 +298,30 @@ hasUSB:  true→false 且 hasWifi 仍 true → 🔌 xxx 的 USB 已断开，已�
 `serialAlias[SN] = SN`，映射等于没建 → `deviceKey(ip:port)` 永远查不到 SN →
 同一台设备两套 key → 重复行反复出现。**建映射必须传原始 `ip:port`。**
 
+### ⛔ `FetchMeta` 读失败时 SN 是「地址兜底」，不是真 SN
+
+`adb.FetchMetaTimeout` 里是 `m := Meta{SN: serial}`，只有读到 `ro.serialno` 才覆盖。
+所以**读失败时 `meta.SN` 非空、而且就等于地址本身**。
+
+- 判断「有没有真读到 SN」**必须看 `meta.SNReal`**，不能写 `meta.SN == ""`（那是死代码，永不成立）。
+- **绝不能拿兜底 SN 去跟期望 SN 比较** —— 那会把「读失败」误判成「这台 IP 换了一台设备」。
+  `retryOfflineWireless` 就踩过：误判后删 `serialAlias` 还主动 `Disconnect`，
+  电视这类 adb 时好时坏的设备被连续踢下线 12 次。
+
+### 重新探测不能让「这一轮没识别出来」的设备凭空消失
+
+`scanLAN` 开头会清空 `presence` / `serialAlias`（重新探测 = 从零开始）。
+识别失败的地址（扫到端口但读不到 SN）这一轮既不进 `presence` 也不进 `found`，
+之后轮询的 C 规则会把它当「未认识的新设备」丢掉 → **设备栏里这一行直接消失**，
+下次重新探测又可能识别成功再出现 —— 用户看到的「反复消失并加入的横跳」。
+
+`restoreUnreachablePresence` 负责把这类地址按**上一轮**的记录恢复成离线行：
+
+- 只走两条合法路径：① `prevAlias[addr]` → SN → `prevPresence[SN]`；② `prevPresence[addr]` 直接按 key。
+- ⛔ **不许用 `LastIP` 遍历反查 SN**（见上面铁律）。
+- 上一轮不认识的地址不动 —— 不凭「端口开着」就往设备栏里塞新设备。
+- 地址→SN 映射一并恢复，否则下一轮 `snOf(addr)` 退化成地址本身，会再造一条记录变两行。
+
 ---
 
 ## 三、僵尸网段必须拦在 adb 之前

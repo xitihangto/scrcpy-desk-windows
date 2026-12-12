@@ -146,7 +146,11 @@ func (c Client) Devices() ([]Device, error) {
 
 // Meta 是一台设备的机型信息
 type Meta struct {
-	SN      string
+	SN string
+	// SNReal = true 表示 SN 是真从 ro.serialno 读到的。
+	// false 表示没读到（getprop 失败 / 属性缺失），此时 SN 只是「地址兜底」——
+	// 调用方**不能**拿它跟期望 SN 比较，否则会把「读失败」误判成「这台 IP 换了一台设备」。
+	SNReal  bool
 	Brand   string
 	Model   string
 	Market  string // 市场名（HUAWEI P50）
@@ -189,6 +193,7 @@ func (c Client) FetchMetaTimeout(serial string, timeout time.Duration) Meta {
 	m.Android = strings.TrimSpace(values["ro.build.version.release"])
 	if sn := strings.TrimSpace(values["ro.serialno"]); sn != "" {
 		m.SN = sn
+		m.SNReal = true
 	}
 	for _, k := range marketKeys {
 		v := strings.TrimSpace(values[k])

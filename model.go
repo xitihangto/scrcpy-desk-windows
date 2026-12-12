@@ -400,6 +400,10 @@ type Model struct {
 	lastKnownIsTV map[string]bool
 	// 本轮扫描里「端口通但 adb 连不上 / 读不到 SN」的地址，供收尾提示用。
 	pendingUnreachable  []string
+	// 上一轮的总参数快照（scanLAN 清空 presence / serialAlias 之前留底）。
+	// 只用来把「扫到端口但这一轮读不到 SN」的设备恢复成离线行 —— 见 restoreUnreachablePresence。
+	prevPresence        map[string]*DevicePresence
+	prevAlias           map[string]string
 	announcedKeys       map[string]bool // 本轮已打过「列表加入」的设备 key
 	dropGraceUntil      time.Time       // 设备栏上屏后的宽限期，这段时间不判掉线
 	codecFallbackTried  bool            // 本次投屏是否已因编码不支持自动降级过
@@ -802,6 +806,10 @@ func (m *Model) refreshDevices(first bool) {
 			continue // 总参数里已经有参数了，不用再读
 		}
 		meta := m.adb.FetchMeta(d.Serial)
+		// ⚠️ `meta.SN == ""` 永远不会成立 —— FetchMeta 读失败时会把 SN 兜底成 serial 本身
+		// （adb.Meta{SN: serial}）。「有没有真读到 SN」要看 meta.SNReal。
+		// 读失败时照样建一条记录：让 isKnownSerialLocked 认得它，
+		// 否则下一轮轮询的 C 规则会把一台在线设备当「未认识的新设备」丢掉。
 		if meta.SN == "" {
 			continue
 		}
