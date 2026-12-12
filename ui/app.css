@@ -50,6 +50,7 @@ body::before {
   height: 100vh;
   padding: 14px 14px 15px 14px;
   gap: 14px;
+  position: relative;   /* 自绘滚动条以它为定位参照 */
 }
 
 /* ---------- 左栏 ---------- */
@@ -218,18 +219,47 @@ body::before {
 }
 
 /* 多设备（≥4 行）：窗口外框不再增高，改为右栏内部滚动。
-   只有这一档才允许滚动条，3 台及以内保持原样（不出现滚动条、宽度不变）。 */
+   原生滚动条隐藏（太粗、而且紧贴设备栏右边没有距离），改用自绘滑块，
+   所以内容宽度在 3 台与多设备之间完全一样 —— 不会出现「一多设备右栏就窄 8px」。 */
 .col-right.multi {
   overflow-y: auto;
   overflow-x: hidden;
-  scrollbar-gutter: stable;   /* 只在多设备档启用，避免 3 台内外观变窄 */
+  scrollbar-width: none;              /* Firefox / 新版 Chromium */
 }
+.col-right.multi::-webkit-scrollbar { display: none; }   /* WebView2 */
 /* 滚动档里任何一节都不许被压缩：压掉的就是「启动投屏」按钮和日志框 */
 .col-right.multi > * { flex-shrink: 0; }
 /* 日志框：高度由 applyRightLayout() 按「3 台时的实际大小」写进 style，
    这里只负责不参与弹性伸缩（flex:1 会盖掉写死的高度） */
 .col-right.multi .log-group { flex: 0 0 auto; }
 .col-right.multi .log { flex: none; }
+
+/* ---------- 右栏自绘滚动条 ----------
+   轨道 = app 右侧那 14px 留白（上 14 / 下 15 与右栏可视区对齐），
+   滑块 5px 宽、居中摆放 → 距设备栏右边和窗口右边各 4.5px，两边都有距离。
+   轨道不拦鼠标（pointer-events:none），只有滑块可拖。 */
+.rscroll {
+  position: absolute;
+  top: 14px; bottom: 15px;
+  right: 0; width: 14px;
+  pointer-events: none;
+  z-index: 5;
+}
+.rscroll-hidden { display: none; }
+.rscroll > i {
+  position: absolute;
+  left: 50%;
+  width: 5px;
+  margin-left: -2.5px;
+  top: 0;
+  border-radius: 3px;
+  background: rgba(0,0,0,.20);
+  transition: background .15s;
+  pointer-events: auto;
+  cursor: default;
+}
+.rscroll > i:hover { background: rgba(0,0,0,.34); }
+.rscroll.dragging > i { background: rgba(0,0,0,.42); transition: none; }
 
 .toolbar {
   height: 34px;
@@ -363,6 +393,11 @@ body::before {
 ::-webkit-scrollbar-thumb { background: rgba(0,0,0,.16); border-radius: 4px; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(0,0,0,.28); }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* 日志框里的滚动条：和右栏自绘滑块同一套观感（细、圆、半透明），不再用默认的粗条 */
+.log::-webkit-scrollbar { width: 6px; }
+.log::-webkit-scrollbar-thumb { background: rgba(0,0,0,.20); border-radius: 3px; }
+.log::-webkit-scrollbar-thumb:hover { background: rgba(0,0,0,.34); }
 
 /* ---------- 确认框 ---------- */
 .modal {
