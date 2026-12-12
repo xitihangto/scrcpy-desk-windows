@@ -307,6 +307,48 @@ func (st *DevicePresence) apply(kd store.KnownDevice, displayName string) {
 	}
 }
 
+// mergeFrom 把另一条记录并进来（用于「地址 key 的旧记录 → SN key」的收敛）。
+// 参数只补空、不覆盖已有值；交互状态（已选用 / 已探测）缺了才继承，
+// 链路状态取或 —— 合并只是过渡，下一轮 probeNewUSBFn 会按 adb 实时状态重算。
+func (st *DevicePresence) mergeFrom(other *DevicePresence) {
+	if other == nil || other == st {
+		return
+	}
+	if st.Serial == "" {
+		st.Serial = other.Serial
+	}
+	if st.Brand == "" {
+		st.Brand = other.Brand
+	}
+	if st.Model == "" {
+		st.Model = other.Model
+	}
+	if st.Market == "" {
+		st.Market = other.Market
+	}
+	if st.Android == "" {
+		st.Android = other.Android
+	}
+	if st.LastIP == "" {
+		st.LastIP = other.LastIP
+	}
+	if st.Name == "" {
+		st.Name = other.Name
+	}
+	if other.IsTV {
+		st.IsTV = true
+	}
+	if other.IsPicked {
+		st.IsPicked = true
+	}
+	if other.Probed {
+		st.Probed = true
+	}
+	st.HasUSB = st.HasUSB || other.HasUSB
+	st.HasWifi = st.HasWifi || other.HasWifi
+	st.IsOnline = st.IsOnline || other.IsOnline
+}
+
 type Model struct {
 	mu  sync.Mutex
 	adb adb.Client
@@ -645,26 +687,38 @@ func (m *Model) refreshDevices(first bool) {
 			Serial: meta.SN, Brand: meta.Brand, Model: meta.Model,
 			Market: meta.Market, Android: meta.Android,
 		}
-		// 参数直接进总参数，SN 和 ip:port 两个 key 都写
+		// 读到了真 SN（不是地址兜底）就固化「地址 → SN」映射 —— 连接设备读到 SN，
+		// 是唯一合法的「从地址得到 SN」途径（与 scanLAN、macOS rememberMeta 一致）。
+		// 固化之后 snOf 归一到 SN，总参数只用 SN 一个 key。
+		if meta.SN != d.Serial && strings.Contains(d.Serial, ":") {
+			if m.serialAlias == nil {
+				m.serialAlias = map[string]string{}
+			}
+			m.serialAlias[d.Serial] = meta.SN
+		}
+		// key 一律走 snOf：无线归一到刚固化的 SN；USB 的 serial 本身就是 SN。
+		key := m.snOf(d.Serial)
 		if m.presence == nil {
 			m.presence = map[string]*DevicePresence{}
 		}
 		// 拼法统一走 composeDisplayName（与 macOS rememberMeta 一致）
 		dn := composeDisplayName(kd.Brand, kd.Model, kd.Market, "")
-		st := m.presence[kd.Serial]
+		st := m.presence[key]
 		if st == nil {
 			st = &DevicePresence{}
-			m.presence[kd.Serial] = st
+			m.presence[key] = st
+		}
+		// 以前这里还会额外写一份 ip:port key（SN 和地址两个 key 都写）。
+		// 同一台设备留两条记录，两份原始数据可能不同步 —— 现场拼名字时会拼出两个不同的名字。
+		// 现在把地址 key 的旧记录并进 SN 再删掉，总参数只留一条。
+		if d.Serial != key {
+			if old, ok := m.presence[d.Serial]; ok && old != nil {
+				st.mergeFrom(old)
+				delete(m.presence, d.Serial)
+			}
 		}
 		st.apply(kd, dn)
 		st.IsOnline = true
-		st2 := m.presence[d.Serial]
-		if st2 == nil {
-			st2 = &DevicePresence{}
-			m.presence[d.Serial] = st2
-		}
-		st2.apply(kd, dn)
-		st2.IsOnline = true
 		changed = true
 		if meta.Model != "" || meta.Market != "" {
 			m.logf("🏷 已识别 %s（%s） · Android %s", m.displayName(d), meta.Model, meta.Android)
