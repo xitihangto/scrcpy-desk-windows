@@ -346,7 +346,7 @@ func (m *Model) doRedetect() {
 	// 从零开始：先断开遗留的无线 adb 连接
 	m.dropStaleWireless("重新探测")
 	m.refreshDevices(false)
-	m.logf("🌐 正在扫描局域网和 USB 设备…")
+	m.logf("🔍 正在扫描局域网和 USB 设备…")
 	m.scanLAN(nil)
 }
 
