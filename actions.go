@@ -546,6 +546,7 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.devices = nil
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空（重新探测/扫描期间）
 	m.serialAlias = map[string]string{}       // 地址→SN 映射同步清空（重新探测 = 从零开始）
+	m.pendingUnreachable = nil                // 本轮「扫到端口但连不上」的地址重新收集
 	m.announcedKeys = map[string]bool{}       // 本轮已报集合一起清空
 	m.active = ""                             // 1 号卡也清空，扫描期间显示默认状态
 	m.merged = nil
@@ -629,6 +630,7 @@ func (m *Model) scanLAN(warmHits []string) {
 				// 注意：这里**不写 presence**。总参数统一由 seedPresence（设备上屏时）
 				// 和 probeNewUSBFn（每轮轮询）负责，避免识别过程抢先写入导致
 				// "设备已经算存在、seedPresence 就不再打『列表加入』日志"的不一致。
+				m.lastKnownIsTV[d.Serial] = meta.IsTV
 				m.mu.Unlock()
 				m.debugf("[识别] USB %s → %s（%s）", sn, m.displayName(d), kd.Model)
 			}
@@ -673,6 +675,8 @@ func (m *Model) scanLAN(warmHits []string) {
 	//   WiFi 的 SN 与 USB 一致 → 同一台，n 不动、u-1（合并）
 	//   SN 不一致 / 没有 USB  → 新设备，n+1、u 不动
 	n := len(lived)
+	// 本轮「端口通但 adb 连不上 / 读不到 SN」的地址：不算一台，收尾时给一句按设备类型说的提示。
+	var unreachable []string
 	for _, ip := range preHits {
 		countMu.Lock()
 		addr := fmt.Sprintf("%s:%d", ip, port)
@@ -710,6 +714,9 @@ func (m *Model) scanLAN(warmHits []string) {
 		case sn != "" && usbSNs[sn] && !usbMerged[sn]:
 			// 与 USB 是同一台：N 不动（已单独统计过）
 			usbMerged[sn] = true
+			m.mu.Lock()
+			m.lastKnownIsTV[addr] = meta.IsTV
+			m.mu.Unlock()
 			m.debugf("[N] %s 的 SN %s 已在 USB 集合里，不计入", addr, sn)
 			if i, ok := usbBySN[sn]; ok {
 				lived[i].meta.LastIP = ip
@@ -721,7 +728,11 @@ func (m *Model) scanLAN(warmHits []string) {
 			// SN 必然存在，重试后仍是地址本身（没读到真 SN）→ 这一轮状态不好，
 			// 不带它进 lived（否则 key 会退化成 ip:port，造成重复行/误判离线）。
 			if sn == "" || sn == addr {
+				unreachable = append(unreachable, addr)
 				m.debugf("[识别] %s 重试后仍拿不到 SN，本轮跳过（下次再识别）", addr)
+				if st := m.adbStateOf(addr); st == "unauthorized" {
+					m.logf("%s 未授权：需要在手机上点「允许 USB 调试」", displayAddr(addr))
+				}
 				countMu.Unlock()
 				continue
 			}
@@ -729,6 +740,9 @@ func (m *Model) scanLAN(warmHits []string) {
 			kd := store.KnownDevice{Serial: sn, Brand: meta.Brand, Model: meta.Model,
 				Market: meta.Market, Android: meta.Android, LastIP: ip, IsTV: meta.IsTV}
 			lived = append(lived, devInfo{serial: addr, isUSB: false, meta: kd})
+			m.mu.Lock()
+			m.lastKnownIsTV[addr] = meta.IsTV
+			m.mu.Unlock()
 			n++
 			m.debugf("[N] 确认新设备 %s SN=%s → N=%d", addr, sn, n)
 			m.debugf("[识别] 无线 %s → %s %s / %s", addr, meta.Brand, meta.Model, meta.Market)
@@ -745,14 +759,19 @@ func (m *Model) scanLAN(warmHits []string) {
 	// 文案拼接统一由 model.go 的 Snapshot 负责。
 	m.mu.Lock()
 	m.scan.Running = false
+	m.pendingUnreachable = unreachable
 	m.mu.Unlock()
 	m.flush()
 	m.finishScanProgress()
 
 	// ---- 阶段三：识别阶段只做"假进度"（信息在扫描时已全部拿到）----
 	var targets []string
+	hasWifi := false
 	countMu.Lock()
 	for _, d := range lived {
+		if !d.isUSB {
+			hasWifi = true
+		}
 		targets = append(targets, d.serial)
 		kd := d.meta
 		if kd.Serial == "" {
@@ -894,17 +913,36 @@ func (m *Model) scanLAN(warmHits []string) {
 		time.Sleep(time.Duration((1.5 - el) * float64(time.Second)))
 	}
 	if len(found) == 0 {
+		unreach := m.unreachableList()
 		m.mu.Lock()
 		m.scanFound = 0
-		m.scan.Phase = "没发现设备"
 		m.redetecting = false
 		m.progressFilling = false
 		m.scanStage = ""
 		m.mu.Unlock()
-		m.setHint("未检测到设备，插线或点「重新探测」", "warn")
-		m.logf("探测结束：0 台")
+		if len(unreach) > 0 {
+			// 扫到了端口、但一台都连不上：不算"没发现设备"，给一句按类型说的提示
+			hint, phase, tip := m.unreachableTexts(unreach)
+			m.mu.Lock()
+			m.scan.Phase = phase
+			m.mu.Unlock()
+			m.setHint(hint, "warn")
+			m.logf(tip)
+			m.logf("探测结束：0 台（扫到端口但连不上）")
+		} else {
+			m.mu.Lock()
+			m.scan.Phase = "没发现设备"
+			m.mu.Unlock()
+			m.setHint("未检测到设备，插线或点「重新探测」", "warn")
+			m.logf("探测结束：0 台")
+		}
 		m.flush()
 		return
+	}
+	// 有 USB 兜底、但无线候选一个都连不上：照样给提示，只是不再判成"没发现设备"
+	if unreach := m.unreachableList(); len(unreach) > 0 && !hasWifi {
+		_, _, tip := m.unreachableTexts(unreach)
+		m.logf(tip)
 	}
 	m.debugf("[扫描] 结束，命中 %d 台：%s", len(found), strings.Join(found, ", "))
 	// 设备栏 / 总参数 / scanFound / active 已在假识别阶段预填充好，这里什么都不用补。
@@ -927,6 +965,69 @@ func (m *Model) scanLAN(warmHits []string) {
 	// 扫描结果为准：不再 refreshDevices，否则 adb 里的残留 transport 会把
 	// 刚扫描为空的结果又填回来（"幽灵设备"）。设备列表已由识别阶段写入。
 	m.flush()
+}
+
+// adbStateOf 查某个地址当前在 adb 里的状态（device / offline / unauthorized / 不在列表里）
+func (m *Model) adbStateOf(addr string) string {
+	list, err := m.adb.Devices()
+	if err != nil {
+		return ""
+	}
+	for _, d := range list {
+		if d.Serial == addr {
+			return d.State
+		}
+	}
+	return ""
+}
+
+// unreachableList 取本轮「扫到端口但连不上」的地址（拷贝一份，避免持锁外泄）
+func (m *Model) unreachableList() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.pendingUnreachable...)
+}
+
+// unreachableTexts 「扫到端口但连不上」的提示文案，按**能确定的设备类型**说话（与 macOS 一致）：
+// 认得出是手机 → 说锁屏；认得出是电视/盒子 → 说休眠；都认不出 → 不预设类型。
+// 类型只来自本次运行里识别过的记录（设备信息不落盘），所以"认不出"是常态，
+// 这时宁可说通用话，也不要对着电视盒子喊"解锁手机"。
+func (m *Model) unreachableTexts(addrs []string) (hint, phase, tip string) {
+	sawTV, sawPhone := false, false
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, a := range addrs {
+		isTV, ok := m.lastKnownIsTV[a]
+		if !ok {
+			if sn, has := m.serialAlias[a]; has {
+				if ps, ok2 := m.presence[sn]; ok2 && ps != nil {
+					isTV, ok = ps.IsTV, true
+				}
+			}
+		}
+		if !ok {
+			continue
+		}
+		if isTV {
+			sawTV = true
+		} else {
+			sawPhone = true
+		}
+	}
+	switch {
+	case sawTV && !sawPhone:
+		return "扫到端口但连不上，设备可能休眠",
+			"找到设备但连不上（可能休眠）",
+			"💡 提示：端口能扫到但连不上，设备大概休眠了 —— 唤醒后再试"
+	case sawPhone && !sawTV:
+		return "扫到端口但连不上，手机可能锁屏",
+			"找到设备但连不上（可能锁屏）",
+			"💡 提示：端口能扫到但连不上，手机大概锁屏了 —— 解锁后再试"
+	default:
+		return "扫到端口但连不上，设备可能息屏或休眠",
+			"找到设备但连不上（可能休眠）",
+			"💡 提示：端口能扫到但连不上，设备可能息屏或休眠了 —— 唤醒后再试"
+	}
 }
 
 // Shutdown 退出前的清理：停投屏、关 adb server，别在后台留东西

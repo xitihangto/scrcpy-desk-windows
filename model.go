@@ -382,25 +382,31 @@ type Model struct {
 	prefs  store.Settings
 	record *store.DeviceRecord
 
-	devices             []adb.Device
-	merged              []merged
-	log                 []string
-	scan                ScanState
-	busy                bool
-	running             bool
-	usbMir              bool
-	mirrorSerial        string                     // 投屏启动时用的 serial（用于 Wi-Fi/USB 自动切换判断）
-	switching           bool                       // 正在做链路自动切换，防重复触发
-	userPicked          string                     // 用户手动选的 serial（优先级最高，轮询不覆盖）
-	presence            map[string]*DevicePresence // 设备栏总状态（一切判断以它为准）
-	serialAlias         map[string]string          // 地址(ip:port) → SN 映射，只在连接设备读到 SN 时写入
-	announcedKeys       map[string]bool            // 本轮已打过「列表加入」的设备 key
-	dropGraceUntil      time.Time                  // 设备栏上屏后的宽限期，这段时间不判掉线
-	codecFallbackTried  bool                       // 本次投屏是否已因编码不支持自动降级过
-	lastErrorWasCodec   bool                       // 最近一条错误是否来自编码器创建失败
-	pendingPresenceLogs []string                   // seedPresence 暂存的日志，解锁后统一输出
-	stopReq             bool                       // 用户主动停止：用来区分「手动停」和「意外中断」
-	paused              bool                       // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
+	devices      []adb.Device
+	merged       []merged
+	log          []string
+	scan         ScanState
+	busy         bool
+	running      bool
+	usbMir       bool
+	mirrorSerial string                     // 投屏启动时用的 serial（用于 Wi-Fi/USB 自动切换判断）
+	switching    bool                       // 正在做链路自动切换，防重复触发
+	userPicked   string                     // 用户手动选的 serial（优先级最高，轮询不覆盖）
+	presence     map[string]*DevicePresence // 设备栏总状态（一切判断以它为准）
+	serialAlias  map[string]string          // 地址(ip:port) → SN 映射，只在连接设备读到 SN 时写入
+	// 地址（ip:port 或 USB 序列号）→ 上次识别到的「是不是电视/盒子」。
+	// 只在内存、**不落盘**；扫描清 presence / serialAlias 时不清它，
+	// 这样「上次认得出、这次连不上」的设备，提示文案还能说对话。重置 App 时清空。
+	lastKnownIsTV map[string]bool
+	// 本轮扫描里「端口通但 adb 连不上 / 读不到 SN」的地址，供收尾提示用。
+	pendingUnreachable  []string
+	announcedKeys       map[string]bool // 本轮已打过「列表加入」的设备 key
+	dropGraceUntil      time.Time       // 设备栏上屏后的宽限期，这段时间不判掉线
+	codecFallbackTried  bool            // 本次投屏是否已因编码不支持自动降级过
+	lastErrorWasCodec   bool            // 最近一条错误是否来自编码器创建失败
+	pendingPresenceLogs []string        // seedPresence 暂存的日志，解锁后统一输出
+	stopReq             bool            // 用户主动停止：用来区分「手动停」和「意外中断」
+	paused              bool            // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
 	hint                string
 	hintTone            string
 	notice              string
@@ -464,6 +470,7 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 		scanFound: -1,
 		debugfOn:  true, // 临时详细 debug
 
+		lastKnownIsTV: map[string]bool{},
 	}
 	exe, err := os.Executable()
 	if err == nil {
@@ -1282,6 +1289,8 @@ func (m *Model) resetAll() {
 	m.active = ""
 	m.devices = nil
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空，否则新设备会被当成"已存在"
+	m.lastKnownIsTV = map[string]bool{}       // 设备类型记忆也归零（提示文案退回不预设类型）
+	m.pendingUnreachable = nil
 	m.merged = nil
 	m.scan = ScanState{}
 	m.scanFound = -1
@@ -1552,7 +1561,9 @@ func (m *Model) snapshot() Snapshot {
 				scan.Phase = "正在结束扫描…"
 			}
 		}
-	case m.scanFound == 0:
+	case m.scanFound == 0 && scan.Phase == "":
+		// 收尾时已经给过结论（「没发现设备」或「找到设备但连不上」），这里只兜底空文案，
+		// 不能无脑覆盖 —— 否则连不上的提示会被这一句顶掉。
 		scan.Phase = "没发现设备"
 	}
 
