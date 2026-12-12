@@ -1725,19 +1725,6 @@ func (m *Model) snapshot() Snapshot {
 			if ps.Android != "" {
 				sub = append(sub, "Android "+ps.Android)
 			}
-		} else if ip := strings.SplitN(w.Serial, ":", 2)[0]; strings.Contains(w.Serial, ":") {
-			if ps, ok := m.presence[ip]; ok && ps != nil {
-				lr.SN = ps.Serial
-				if ps.Model != "" {
-					sub = append(sub, ps.Model)
-				}
-				if ps.Serial != "" {
-					sub = append(sub, "SN "+ps.Serial)
-				}
-				if ps.Android != "" {
-					sub = append(sub, "Android "+ps.Android)
-				}
-			}
 		}
 		lr.Sub = strings.Join(sub, " · ")
 		lanRows = append(lanRows, lr)
