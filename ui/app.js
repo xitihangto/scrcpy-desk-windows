@@ -172,7 +172,15 @@ function safeSerial(raw) {
 //   ② 量高度必须补上 col.scrollTop。getBoundingClientRect 的差值是视口里的相对位置，
 //      右栏一滚动它就变小 —— 不补的话用户往下滚一次，下一帧日志框就高一截
 //      （实测 74 → 324 → 574 → 824…，越滚越高）。
-const BASE_ROWS = 3;   // 默认窗口按 3 台设计
+// 两条基准，别混：
+//   SCROLL_ROWS —— 到第几行才开始内部滚动。1~3 台是常规用法，日志框弹性自适应；
+//                  4 台起是「极客玩法」，窗口外框不动、右栏内部滚动。
+//   LOG_BASE_ROWS —— ≥4 行时日志框固定成「第几台时的高度」。
+//                  定为 1 = 比原来的「3 台时」高出两个设备行（2 × 50px）。
+//                  起因：滚到底时日志框只有 3 台时那么矮，头重脚轻。
+//                  想换成「2 台时的高度」（只高一个设备行），把它改成 2 即可。
+const SCROLL_ROWS = 3;
+const LOG_BASE_ROWS = 1;
 const ROW_H = 50;      // .row 固定高度（见 app.css）
 let layoutRows = 1;    // 最近一次渲染出来的设备行数
 
@@ -180,16 +188,16 @@ function applyRightLayout(rowCount) {
   const col = document.querySelector(".col-right");
   const log = $("log");
   if (!col || !log) return;
-  if (rowCount <= BASE_ROWS) {
+  if (rowCount <= SCROLL_ROWS) {
     col.classList.remove("multi");
     log.style.height = "";
     return;
   }
   col.classList.add("multi");
-  // 日志框顶部在右栏内容里的偏移（补上滚动量），再按行数归一到「3 台时」的位置
+  // 日志框顶部在右栏内容里的偏移（补上滚动量），再按行数归一到「LOG_BASE_ROWS 台时」的位置
   const top = log.getBoundingClientRect().top - col.getBoundingClientRect().top + col.scrollTop;
-  const above3 = top - ROW_H * (rowCount - BASE_ROWS);
-  const px = Math.max(0, Math.round(col.clientHeight - above3)) + "px";
+  const aboveBase = top - ROW_H * (rowCount - LOG_BASE_ROWS);
+  const px = Math.max(0, Math.round(col.clientHeight - aboveBase)) + "px";
   if (log.style.height !== px) log.style.height = px;   // 值没变就不写，避免无谓重排
 }
 // 用户手动拉大窗口时重算（窗口最小尺寸已锁死，但可以拉大）
