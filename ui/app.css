@@ -48,7 +48,9 @@ body::before {
 .app {
   display: flex;
   height: 100vh;
-  padding: 14px 14px 15px 14px;
+  /* 右边距：右栏自绘滑块就画在这条留白的正中间（4px 滑块 → 两侧各 3px） */
+  --app-pad-r: 10px;
+  padding: 14px var(--app-pad-r) 15px 14px;
   gap: 14px;
   position: relative;   /* 自绘滚动条以它为定位参照 */
 }
@@ -234,32 +236,41 @@ body::before {
 .col-right.multi .log-group { flex: 0 0 auto; }
 .col-right.multi .log { flex: none; }
 
-/* ---------- 右栏自绘滚动条 ----------
-   轨道 = app 右侧那 14px 留白（上 14 / 下 15 与右栏可视区对齐），
-   滑块 5px 宽、居中摆放 → 距设备栏右边和窗口右边各 4.5px，两边都有距离。
-   轨道不拦鼠标（pointer-events:none），只有滑块可拖。 */
+/* ---------- 自绘滚动条（右栏一条、日志框一条） ----------
+   原生滚动条太粗、而且紧贴内容右边没有距离，两处都改成自绘：
+   滑块 4px 宽、圆角、半透明，可拖动；轨道不拦鼠标（pointer-events:none）。
+
+   右栏：轨道 = app 右侧那条留白（宽度 = --app-pad-r），滑块居中 → 两侧各留一半。
+   日志框：轨道贴在日志框内侧，离右边框 2px（right:3px 含 1px 边框），
+           上下各内缩 8px 避开圆角 —— 否则滑块会从圆角外面"穿模"出去。 */
 .rscroll {
   position: absolute;
   top: 14px; bottom: 15px;
-  right: 0; width: 14px;
+  right: 0; width: var(--app-pad-r);
   pointer-events: none;
   z-index: 5;
 }
-.rscroll-hidden { display: none; }
-.rscroll > i {
+.lscroll {
+  position: absolute;
+  right: 3px; width: 4px;      /* top / height 由 syncLogScrollbar() 按日志框现场写 */
+  pointer-events: none;
+  z-index: 3;
+}
+.sb-hidden { display: none; }   /* 滚不动时整条藏起来 */
+.rscroll > i, .lscroll > i {
   position: absolute;
   left: 50%;
-  width: 5px;
-  margin-left: -2.5px;
+  width: 4px;
+  margin-left: -2px;
   top: 0;
-  border-radius: 3px;
+  border-radius: 2px;
   background: rgba(0,0,0,.20);
   transition: background .15s;
   pointer-events: auto;
   cursor: default;
 }
-.rscroll > i:hover { background: rgba(0,0,0,.34); }
-.rscroll.dragging > i { background: rgba(0,0,0,.42); transition: none; }
+.rscroll > i:hover, .lscroll > i:hover { background: rgba(0,0,0,.34); }
+.rscroll.dragging > i, .lscroll.dragging > i { background: rgba(0,0,0,.42); transition: none; }
 
 .toolbar {
   height: 34px;
@@ -376,7 +387,7 @@ body::before {
 
 .launch-hint { text-align: center; font-size: 10.5px; color: var(--text-2); margin-top: -6px; }
 
-.log-group { flex: 1; min-height: 0; overflow: hidden; }
+.log-group { flex: 1; min-height: 0; overflow: hidden; position: relative; }
 .log {
   flex: 1;
   margin: 0; padding: 10px;
@@ -395,9 +406,9 @@ body::before {
 ::-webkit-scrollbar-track { background: transparent; }
 
 /* 日志框里的滚动条：和右栏自绘滑块同一套观感（细、圆、半透明），不再用默认的粗条 */
-.log::-webkit-scrollbar { width: 6px; }
-.log::-webkit-scrollbar-thumb { background: rgba(0,0,0,.20); border-radius: 3px; }
-.log::-webkit-scrollbar-thumb:hover { background: rgba(0,0,0,.34); }
+/* 日志框原生滚动条隐藏，改用上面那套自绘滑块 */
+.log { scrollbar-width: none; }
+.log::-webkit-scrollbar { display: none; }
 
 /* ---------- 确认框 ---------- */
 .modal {

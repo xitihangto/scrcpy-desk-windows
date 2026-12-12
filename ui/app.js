@@ -196,62 +196,94 @@ function applyRightLayout(rowCount) {
 window.addEventListener("resize", () => {
   applyRightLayout(layoutRows);
   syncRightScrollbar();
+  syncLogScrollbar();
 });
 
-// ---------- 右栏自绘滚动条 ----------
-// 原生滚动条太粗，而且紧贴设备栏右边、一点距离都没有。这里把滑块画在
-// 「设备栏右边 ↔ 窗口右边」那条 14px 留白的正中间（距两边各 4.5px）。
-// 原生滚动条已隐藏，所以内容宽度在 3 台与多设备之间完全一样，不再有宽度跳变。
-const RS_MIN_THUMB = 28;   // 滑块最小高度：内容再长也要抓得住
+// ---------- 自绘滚动条（右栏一条、日志框一条） ----------
+// 原生滚动条太粗，而且紧贴内容右边、一点距离都没有。两处都改成自绘：
+// 4px 宽、圆角、半透明、可拖动；轨道不拦鼠标（pointer-events:none），只有滑块能点。
+// 同类逻辑只留这一份 —— 两条都走 syncScrollbar() / bindThumbDrag()，不再各写各的。
+const SB_MIN_THUMB = { right: 28, log: 18 };   // 滑块最小高度：内容再长也抓得住
+const LS_INSET = 8;                            // 日志框轨道上下内缩，避开圆角（否则滑块从圆角外穿出去）
 
+// 把 scrollEl 的滚动状态映射到 bar / thumb 上；滚不动就整条藏起来
+function syncScrollbar(scrollEl, bar, thumb, minThumb) {
+  if (!scrollEl || !bar || !thumb) return;
+  const scrollable = scrollEl.scrollHeight - scrollEl.clientHeight;
+  if (scrollable <= 1) {
+    bar.classList.add("sb-hidden");
+    return;
+  }
+  bar.classList.remove("sb-hidden");
+  const trackH = bar.clientHeight;
+  const thumbH = Math.max(minThumb, Math.round(trackH * scrollEl.clientHeight / scrollEl.scrollHeight));
+  const travel = Math.max(1, trackH - thumbH);
+  const h = thumbH + "px";
+  const tf = "translateY(" + (travel * scrollEl.scrollTop / scrollable) + "px)";
+  if (thumb.style.height !== h) thumb.style.height = h;      // 值没变就不写，避免无谓重排
+  if (thumb.style.transform !== tf) thumb.style.transform = tf;
+}
+
+// 右栏：轨道 = app 右侧那条留白（宽度 --app-pad-r），滑块居中 → 两侧各留一半。
+// 原生滚动条已隐藏，所以内容宽度在 3 台与多设备之间完全一样，不再有宽度跳变。
 function syncRightScrollbar() {
   const col = document.querySelector(".col-right");
   const bar = $("rightScroll");
   const thumb = $("rightScrollThumb");
   if (!col || !bar || !thumb) return;
-  const scrollable = col.scrollHeight - col.clientHeight;
-  if (!col.classList.contains("multi") || scrollable <= 1) {
-    bar.classList.add("rscroll-hidden");
+  if (!col.classList.contains("multi")) {   // ≤3 台不滚动，轨道必须藏掉
+    bar.classList.add("sb-hidden");
     return;
   }
-  bar.classList.remove("rscroll-hidden");
-  const trackH = bar.clientHeight;
-  const thumbH = Math.max(RS_MIN_THUMB, Math.round(trackH * col.clientHeight / col.scrollHeight));
-  const travel = Math.max(1, trackH - thumbH);
-  thumb.style.height = thumbH + "px";
-  thumb.style.transform = "translateY(" + (travel * col.scrollTop / scrollable) + "px)";
+  syncScrollbar(col, bar, thumb, SB_MIN_THUMB.right);
+}
+
+// 日志框：轨道对齐日志框本体（不含上方「运行日志」标题），离右边框 2px、上下避开圆角
+function syncLogScrollbar() {
+  const log = $("log");
+  const bar = $("logScroll");
+  const thumb = $("logScrollThumb");
+  if (!log || !bar || !thumb) return;
+  // 日志框高度会随行数/窗口变（1 台时最高、3 台时最矮），所以轨道位置每帧现场算
+  const top = (log.offsetTop + LS_INSET) + "px";
+  const h = Math.max(0, log.offsetHeight - LS_INSET * 2) + "px";
+  if (bar.style.top !== top) bar.style.top = top;         // 值没变就不写，避免无谓重排
+  if (bar.style.height !== h) bar.style.height = h;
+  syncScrollbar(log, bar, thumb, SB_MIN_THUMB.log);
 }
 
 // 拖动滑块：按「滑块走 1px 对应内容走多少」换算，跟手
-let rsDrag = null;
-function bindRightScrollbar() {
-  const col = document.querySelector(".col-right");
-  const bar = $("rightScroll");
-  const thumb = $("rightScrollThumb");
-  if (!col || !bar || !thumb) return;
-  col.addEventListener("scroll", syncRightScrollbar, { passive: true });
+function bindThumbDrag(scrollEl, bar, thumb, sync) {
+  if (!scrollEl || !bar || !thumb) return;
+  let drag = null;
+  scrollEl.addEventListener("scroll", sync, { passive: true });
   thumb.addEventListener("pointerdown", (e) => {
     e.preventDefault();
-    rsDrag = { y: e.clientY, top: col.scrollTop, id: e.pointerId };
+    drag = { y: e.clientY, top: scrollEl.scrollTop, id: e.pointerId };
     try { thumb.setPointerCapture(e.pointerId); } catch (err) {}
     bar.classList.add("dragging");
   });
   thumb.addEventListener("pointermove", (e) => {
-    if (!rsDrag) return;
-    const scrollable = col.scrollHeight - col.clientHeight;
+    if (!drag) return;
+    const scrollable = scrollEl.scrollHeight - scrollEl.clientHeight;
     const travel = bar.clientHeight - thumb.offsetHeight;
     if (scrollable <= 0 || travel <= 0) return;
-    col.scrollTop = rsDrag.top + (e.clientY - rsDrag.y) * (scrollable / travel);
-    syncRightScrollbar();   // 立刻跟手，不等 scroll 事件（它要等下一帧）
+    scrollEl.scrollTop = drag.top + (e.clientY - drag.y) * (scrollable / travel);
+    sync();   // 立刻跟手，不等 scroll 事件（它要等下一帧）
   });
   const end = (e) => {
-    if (!rsDrag) return;
-    rsDrag = null;
+    if (!drag) return;
+    drag = null;
     try { thumb.releasePointerCapture(e.pointerId); } catch (err) {}
     bar.classList.remove("dragging");
   };
   thumb.addEventListener("pointerup", end);
   thumb.addEventListener("pointercancel", end);
+}
+
+function bindScrollbars() {
+  bindThumbDrag(document.querySelector(".col-right"), $("rightScroll"), $("rightScrollThumb"), syncRightScrollbar);
+  bindThumbDrag($("log"), $("logScroll"), $("logScrollThumb"), syncLogScrollbar);
 }
 
 // renderRows 只负责把行写进 DOM，并把真实行数记到 layoutRows。
@@ -507,6 +539,7 @@ function render(s) {
   renderLog(s);
   applyRightLayout(layoutRows);   // 整帧右栏都写完了，最后才量高度
   syncRightScrollbar();           // 滚动条跟在布局后面更新
+  syncLogScrollbar();
 }
 
 // 轻量确认框（WebView2 里 window.confirm 行为不可靠）
@@ -526,7 +559,7 @@ function closeModal(ok) {
 }
 
 function bind() {
-  bindRightScrollbar();
+  bindScrollbars();
   $("btnMirror").onclick = () => {
     if (!g_last) return;
     send({ cmd: g_last.running ? "stop" : "start" });

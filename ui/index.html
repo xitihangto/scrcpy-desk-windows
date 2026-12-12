@@ -46,11 +46,13 @@
     <section class="group log-group">
       <h2 class="group-title">运行日志</h2>
       <pre id="log" class="log"></pre>
+      <!-- 日志框自绘滚动条：贴在日志框内侧，离右边框 2px、上下避开圆角 -->
+      <div id="logScroll" class="lscroll sb-hidden"><i id="logScrollThumb"></i></div>
     </section>
   </main>
 
   <!-- 右栏自绘滚动条：画在「设备栏右边 ↔ 窗口右边」那条留白的正中间，不占内容宽度 -->
-  <div id="rightScroll" class="rscroll rscroll-hidden"><i id="rightScrollThumb"></i></div>
+  <div id="rightScroll" class="rscroll sb-hidden"><i id="rightScrollThumb"></i></div>
 </div>
 <div id="shortcutModal" class="modal modal-hidden">
   <div class="modal-card shortcut-card">
