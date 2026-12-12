@@ -193,7 +193,21 @@ func (m *Model) seedPresence(list []adb.Device) {
 			st.LastIP = ip
 		}
 		if st.Name == "" {
-			st.Name = m.displayNameFromKey(key, store.KnownDevice{})
+			// 与 macOS 的 seedPresence 一致：用这台设备本身去取显示名（mac 是 displayName(for: d)）。
+			// 以前这里传的是空 KnownDevice，displayNameFromKey 必然落到 return key，
+			// 于是名字退化成裸 SN 或 ip:port。
+			named := false
+			for i := range list {
+				if !list[i].Online() || m.snOf(list[i].Serial) != key {
+					continue
+				}
+				st.Name = m.displayName(list[i])
+				named = true
+				break
+			}
+			if !named {
+				st.Name = m.displayNameFromKey(key, store.KnownDevice{})
+			}
 		}
 		if isNew {
 			m.announcedKeys[key] = true
@@ -218,15 +232,40 @@ func (m *Model) seedPresence(list []adb.Device) {
 	}
 }
 
+// composeDisplayName 统一的显示名拼法，与 macOS 版 rememberMeta / displayName(for:) 完全一致：
+//   - market 非空：market 已带品牌（"HUAWEI P50"）就直接用；不带品牌（"P50"）则补上 brand
+//   - market 为空：退回 brand + model
+//   - 全空：返回 fallback
+//
+// 单一实现是刻意的：以前 actions.go / model.go 里有四套各拼各的写法，
+// 有的 market 独占、有的会补 brand，导致同一台设备在不同路径下名字不一样，
+// 双端也对不齐。现在所有调用点都走这里。
+func composeDisplayName(brand, model, market, fallback string) string {
+	br := strings.TrimSpace(brand)
+	mk := strings.TrimSpace(market)
+	if mk != "" {
+		// market 一般已经带品牌，品牌重复就别再拼一次
+		if br == "" || strings.HasPrefix(strings.ToLower(mk), strings.ToLower(br)) {
+			return mk
+		}
+		return br + " " + mk
+	}
+	parts := make([]string, 0, 2)
+	if br != "" {
+		parts = append(parts, br)
+	}
+	if md := strings.TrimSpace(model); md != "" {
+		parts = append(parts, md)
+	}
+	if len(parts) == 0 {
+		return fallback
+	}
+	return strings.Join(parts, " ")
+}
+
 // displayNameFromKey 按 key 取显示名（market 优先，brand+model 兜底）
 func (m *Model) displayNameFromKey(key string, kd store.KnownDevice) string {
-	if kd.Market != "" {
-		return kd.Market
-	}
-	if n := strings.TrimSpace(kd.Brand + " " + kd.Model); n != "" {
-		return n
-	}
-	return key
+	return composeDisplayName(kd.Brand, kd.Model, kd.Market, key)
 }
 
 // flushPresenceLogs 把 seedPresence 暂存的日志输出（必须在释放锁之后调用）
@@ -610,10 +649,8 @@ func (m *Model) refreshDevices(first bool) {
 		if m.presence == nil {
 			m.presence = map[string]*DevicePresence{}
 		}
-		dn := strings.TrimSpace(kd.Brand + " " + kd.Model)
-		if kd.Market != "" {
-			dn = kd.Market
-		}
+		// 拼法统一走 composeDisplayName（与 macOS rememberMeta 一致）
+		dn := composeDisplayName(kd.Brand, kd.Model, kd.Market, "")
 		st := m.presence[kd.Serial]
 		if st == nil {
 			st = &DevicePresence{}
@@ -804,30 +841,21 @@ func (m *Model) displayName(d adb.Device) string {
 	if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil && st.Name != "" {
 		return st.Name
 	}
-	// 只认总参数 presence
+	// 只认总参数 presence；拼法统一走 composeDisplayName
 	if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil {
-		if st.Market != "" {
-			return st.Market
-		}
-		if name := strings.TrimSpace(st.Brand + " " + st.Model); name != "" {
-			return name
+		if n := composeDisplayName(st.Brand, st.Model, st.Market, ""); n != "" {
+			return n
 		}
 	}
 	if st, ok := m.presence[d.Serial]; ok && st != nil {
-		if st.Market != "" {
-			return st.Market
-		}
-		if name := strings.TrimSpace(st.Brand + " " + st.Model); name != "" {
-			return name
+		if n := composeDisplayName(st.Brand, st.Model, st.Market, ""); n != "" {
+			return n
 		}
 	}
 	if ip := strings.SplitN(d.Serial, ":", 2)[0]; strings.Contains(d.Serial, ":") {
 		if kd, ok := m.presenceByIP(ip); ok {
-			if kd.Market != "" {
-				return kd.Market
-			}
-			if name := strings.TrimSpace(kd.Brand + " " + kd.Model); name != "" {
-				return name
+			if n := composeDisplayName(kd.Brand, kd.Model, kd.Market, ""); n != "" {
+				return n
 			}
 		}
 	}

@@ -76,14 +76,7 @@ func (m *Model) nameFor(serial, fallback string) string {
 
 func (m *Model) nameForRaw(serial, fallback string) string {
 	if pst, ok := m.presence[m.snOf(serial)]; ok && pst != nil {
-		kd := store.KnownDevice{Serial: pst.Serial, Brand: pst.Brand, Model: pst.Model, Market: pst.Market, Android: pst.Android, LastIP: pst.LastIP, IsTV: pst.IsTV}
-		if kd.Market != "" {
-			if strings.HasPrefix(strings.ToLower(kd.Market), strings.ToLower(kd.Brand)) {
-				return kd.Market
-			}
-			return strings.TrimSpace(kd.Brand + " " + kd.Market)
-		}
-		if n := strings.TrimSpace(kd.Brand + " " + kd.Model); n != "" {
+		if n := composeDisplayName(pst.Brand, pst.Model, pst.Market, ""); n != "" {
 			return n
 		}
 	}
@@ -743,10 +736,9 @@ func (m *Model) scanLAN(warmHits []string) {
 		if m.presence == nil {
 			m.presence = map[string]*DevicePresence{}
 		}
-		name := strings.TrimSpace(kd.Brand + " " + kd.Model)
-		if kd.Market != "" {
-			name = kd.Market
-		}
+		// 拼法统一走 composeDisplayName（与 macOS rememberMeta 一致）：
+		// market 优先，不带品牌时补 brand。空串交给 apply 守卫处理（不写空名）。
+		name := composeDisplayName(kd.Brand, kd.Model, kd.Market, "")
 		writeKey := kd.Serial
 		if writeKey == "" {
 			writeKey = d.serial
@@ -1101,27 +1093,16 @@ func (m *Model) startMirror() {
 	m.logf("   %s", strings.Join(paramParts, " · "))
 	m.flush()
 
-	// scrcpy 只会报型号代号（ABR-AL00），先算出已知市场名，供日志替换用
+	// scrcpy 只会报型号代号（ABR-AL00），先算出已知市场名，供日志替换用。
+	// 只在有 market 时才替换（没有就留空，别把代号换成光秃秃的品牌）。
 	pn := ""
-	if pst, ok := m.presence[m.snOf(serial)]; ok && pst != nil {
-		kd := store.KnownDevice{Serial: pst.Serial, Brand: pst.Brand, Model: pst.Model, Market: pst.Market, Android: pst.Android, LastIP: pst.LastIP, IsTV: pst.IsTV}
-		if kd.Market != "" {
-			if strings.HasPrefix(strings.ToLower(kd.Market), strings.ToLower(kd.Brand)) {
-				pn = kd.Market
-			} else {
-				pn = strings.TrimSpace(kd.Brand + " " + kd.Market)
-			}
-		}
+	if pst, ok := m.presence[m.snOf(serial)]; ok && pst != nil && pst.Market != "" {
+		pn = composeDisplayName(pst.Brand, "", pst.Market, "")
 	}
 	if pn == "" {
 		if sn := m.snOf(serial); sn != "" {
 			if ps, ok := m.presence[sn]; ok && ps != nil && ps.Market != "" {
-				kd := store.KnownDevice{Brand: ps.Brand, Market: ps.Market}
-				if strings.HasPrefix(strings.ToLower(kd.Market), strings.ToLower(kd.Brand)) {
-					pn = kd.Market
-				} else {
-					pn = strings.TrimSpace(kd.Brand + " " + kd.Market)
-				}
+				pn = composeDisplayName(ps.Brand, "", ps.Market, "")
 			}
 		}
 	}
