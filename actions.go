@@ -96,23 +96,37 @@ func (m *Model) retryOfflineWireless() {
 		m.mu.Unlock()
 		return
 	}
-	var addrs []string
-	for _, st := range m.presence {
+	type target struct{ addr, sn string }
+	var addrs []target
+	for key, st := range m.presence {
 		if st != nil && !st.IsOnline && st.LastIP != "" {
-			addrs = append(addrs, st.LastIP+":5555")
+			sn := st.Serial
+			if sn == "" {
+				sn = key
+			}
+			addrs = append(addrs, target{st.LastIP + ":5555", sn})
 		}
 	}
 	m.mu.Unlock()
-	for _, addr := range addrs {
-		m.debugf("[自动重连] 尝试 %s", addr)
-		go func(a string) {
-			ok := m.adb.ConnectTimeout(a, 1500*time.Millisecond)
-			if ok {
-				m.debugf("[自动重连] %s 成功", a)
-			} else {
+	for _, t := range addrs {
+		m.debugf("[自动重连] 尝试 %s（期望 SN %s）", t.addr, t.sn)
+		go func(a, expected string) {
+			if !m.adb.ConnectTimeout(a, 1500*time.Millisecond) {
 				m.debugf("[自动重连] %s 失败", a)
+				return
 			}
-		}(addr)
+			// 连上了先核对 SN：对不上说明这个 IP 已经归别的设备，必须忽略它
+			meta := m.adb.FetchMetaTimeout(a, 1800*time.Millisecond)
+			if meta.SN != "" && meta.SN != expected {
+				m.debugf("[自动重连] %s 的 SN 变成了 %s（原为 %s），IP 已被别的设备占用，忽略", a, meta.SN, expected)
+				m.mu.Lock()
+				delete(m.serialAlias, a)
+				m.mu.Unlock()
+				m.adb.Disconnect(a)
+				return
+			}
+			m.debugf("[自动重连] %s 成功，SN 核对通过", a)
+		}(t.addr, t.sn)
 	}
 }
 

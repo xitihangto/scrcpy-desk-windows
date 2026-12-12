@@ -618,6 +618,32 @@ func (m *Model) logf(format string, args ...any) {
 
 // ---------- 设备刷新 ----------
 
+// isKnownSerialLocked 判断这条 adb 记录能不能进设备栏（C 规则：非扫描时段只更新、不新增）。
+// 允许：① USB ② 已认识的无线地址（地址本身或地址→SN 映射已在总参数里）③ 该 IP 与某条记录的 LastIP 相同。
+// 调用方必须已持有 m.mu。
+func (m *Model) isKnownSerialLocked(serial string, usb bool) bool {
+	if usb {
+		return true
+	}
+	if m.presence[serial] != nil {
+		return true
+	}
+	if sn := m.snOf(serial); m.presence[sn] != nil {
+		return true
+	}
+	if strings.Contains(serial, ":") {
+		ip := strings.SplitN(serial, ":", 2)[0]
+		if ip != "" {
+			for _, st := range m.presence {
+				if st != nil && st.LastIP == ip {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (m *Model) refreshDevices(first bool) {
 	m.mu.Lock()
 	paused := m.paused
@@ -640,6 +666,20 @@ func (m *Model) refreshDevices(first bool) {
 		}
 		clean = append(clean, d)
 	}
+
+	// C 规则（与 macOS 一致）：非扫描时段设备栏绝不新增行，只有 USB 插入可以。
+	// 认不出来的新地址直接丢掉（要发现新设备请点「重新探测」）。
+	m.mu.Lock()
+	var known []adb.Device
+	for _, d := range clean {
+		if m.isKnownSerialLocked(d.Serial, d.IsUSB) {
+			known = append(known, d)
+		} else {
+			m.debugf("[轮询] 忽略未认识的新设备 %s（非扫描时段不新增，请点重新探测）", d.Serial)
+		}
+	}
+	m.mu.Unlock()
+	clean = known
 
 	// 掉线快速探测（与 macOS 一致）：无线设备直接 TCP 探一下端口。
 	// adb 自己发现 TCP 断开要 5 秒以上（socket 保活），主动探测能把它压到 1 秒内：
