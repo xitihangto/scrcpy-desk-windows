@@ -163,7 +163,7 @@ ScrcpyDesk-Windows-amd64\
 
 ```bash
 scripts/fetch-scrcpy.sh      # 拉 scrcpy 官方 win64 包到 vendor-bin/
-scripts/build.sh 0.2.6       # 交叉编译 amd64 + arm64，产出 dist/*.zip（参数是版本号）
+scripts/build.sh 0.2.7       # 交叉编译 amd64 + arm64，产出 dist/*.zip（参数是版本号）
 ```
 
 纯 Go 实现（`github.com/jchv/go-webview2`），**不需要 mingw/cgo**，在 macOS 上直接交叉编译。
@@ -178,7 +178,11 @@ scripts/build.sh 0.2.6       # 交叉编译 amd64 + arm64，产出 dist/*.zip（
 
 ## 数据存放
 
-`%APPDATA%\ScrcpyDesk\`：`settings.json`（画质）、`device.json`（上次设备）、`known.json`（机型缓存）、`last.log`（日志）
+`%APPDATA%\ScrcpyDesk\`：`settings.json`（画质）、`last.log`（日志）、`zombie_prefixes.json`（僵尸网段）
+
+**设备信息一律不落盘**：型号、序列号、地址只在内存里，重启即清空。
+旧版本留下的 `device.json`、`known.json` 会在启动时被清掉。
+另有 `debug.log` 在 exe 同级目录，记录扫描与连接细节，排查问题用。
 
 ## 许可
 
@@ -192,7 +196,7 @@ Apache-2.0。内嵌的 scrcpy / adb 遵循各自上游许可。
 
 > 每次发版前**必须**通读一遍 README，确认没有与当前版本/实际行为不符的内容。
 > 常见要查的点：
-> - 版本号示例（上面 `build.sh 0.2.6`、下面 `git tag v0.2.6`）
+> - 版本号示例（上面 `build.sh 0.2.7`、下面 `git tag v0.2.7`）
 > - 截图是否还是旧版本界面
 > - 功能描述有没有已经改掉/新增的
 > - 下载链接、系统要求
@@ -207,7 +211,7 @@ Apache-2.0。内嵌的 scrcpy / adb 遵循各自上游许可。
 4. 提交并打 tag：
 
 ```bash
-git tag v0.2.6 && git push origin v0.2.6
+git tag v0.2.7 && git push origin v0.2.7
 ```
 
 CI 会自动编译 amd64 / arm64、打入官方 scrcpy 3.3.3、创建 Release 并附 `SHA256SUMS.txt`。
