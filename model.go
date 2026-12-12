@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,7 +19,7 @@ import (
 	"scrcpydesk/internal/store"
 )
 
-const appVersion = "0.2.5"
+const appVersion = "0.2.6"
 
 // ---------- 发给前端的状态 ----------
 
@@ -81,6 +82,7 @@ type ScanState struct {
 	Pending     bool    `json:"pending"`     // 还没扫过（启动初期），避免闪"未检测到设备"
 	Stage       string  `json:"stage"`       // scanning / finishing / identifying / ""
 	Identifying bool    `json:"identifying"` // 识别阶段：进度条改为彩色流动
+	Warmup      bool    `json:"warmup"`      // 初始化预热阶段：固定 3.5 秒，只显示"正在预热" + 橙色渐变条
 }
 
 type Snapshot struct {
@@ -345,7 +347,7 @@ func (m *Model) doRedetect() {
 	m.dropStaleWireless("重新探测")
 	m.refreshDevices(false)
 	m.logf("🌐 正在扫描局域网和 USB 设备…")
-	m.scanLAN()
+	m.scanLAN(nil)
 }
 
 func NewModel(st *store.Store, emit func(string)) *Model {
@@ -385,6 +387,16 @@ func (m *Model) Run() {
 
 	// 初始化直接复用「重新探测」的流程（与按钮完全一致），不再单独拼一套
 	go func() {
+		// 预热 UI 状态先设好（在 Sleep 之前），保证 WebView 首帧就是"正在预热 + 橙色渐变条"，
+		// 不会先闪 0.5~1 秒的默认蓝底空条。
+		m.mu.Lock()
+		m.scan.Warmup = true
+		m.scan.Phase = "正在预热，请稍后"
+		m.scan.Redetect = true
+		m.scan.Pending = true
+		m.mu.Unlock()
+		m.flush()
+
 		// 先等 1 秒让 WebView 完成首帧渲染，否则 255 个并发探测会和渲染抢 CPU 导致白屏
 		time.Sleep(1000 * time.Millisecond)
 		// 初始化 = 重置：清空 IP 记录与机型缓存（只保留 log）。
@@ -398,9 +410,36 @@ func (m *Model) Run() {
 		// 实测会导致 disconnect 卡 3 秒、connect 全部失败（两台设备都认不出来）。
 		// 重新探测时 server 是健康的，所以没这问题。
 		m.logf("🚀 启动初始化，正在启动 adb server …")
-		m.adb.KillServer()
-		// 从这里开始 == 用户点了一次「重新探测」
-		m.doRedetect()
+		// 预热阶段（固定 3.5 秒）：kill + start server + TCP 扫网段排僵尸。
+		// 全程只动后台，界面就是死的"正在预热，请稍后"（橙色渐变条占位），不参与总参数。
+		warmT0 := time.Now()
+		// 启动时用"硬清理"：kill-server 偶尔杀不掉僵死的 server，会一直占着 5037
+		// 导致之后所有 connect 都失败（真机上表现为"扫得到却连不上"）。
+		m.adb.KillServerHard()
+		ifaces := netprobe.LocalIPv4s()
+		prefixes := make([]string, 0, len(ifaces))
+		for _, ifc := range ifaces {
+			prefixes = append(prefixes, ifc.Prefix)
+		}
+		port := 5555
+		if m.record != nil && m.record.Port != 0 {
+			port = m.record.Port
+		}
+		warmHits := m.warmupScan(prefixes, port, false)
+		m.debugf("[预热] kill+start+TCP 用时 %.2fs，去僵尸后 %d 个候选", time.Since(warmT0).Seconds(), len(warmHits))
+
+		// 补足到 3.5 秒（异步等待，不阻塞）
+		if remain := 3.5 - time.Since(warmT0).Seconds(); remain > 0 {
+			time.Sleep(time.Duration(remain * float64(time.Second)))
+		}
+
+		// 预热 → 扫描：一次性切换
+		m.mu.Lock()
+		m.scan.Warmup = false
+		m.scan.Phase = "正在扫描，发现 0 台设备…"
+		m.mu.Unlock()
+		m.flush()
+		m.scanLAN(warmHits)
 	}()
 	t := time.NewTicker(2 * time.Second)
 	for {
@@ -421,7 +460,8 @@ func (m *Model) Run() {
 				continue
 			}
 			m.refreshDevices(false)
-			m.probeNewUSBFn() // 新插的 USB：探测一次 Wi-Fi，不重试
+			m.probeNewUSBFn()        // 新插的 USB：探测一次 Wi-Fi，不重试
+			m.retryOfflineWireless() // 掉线的无线设备：每轮自动重连一次
 			m.flush()
 		}
 	}
@@ -518,6 +558,35 @@ func (m *Model) refreshDevices(first bool) {
 			continue
 		}
 		clean = append(clean, d)
+	}
+
+	// 掉线快速探测（与 macOS 一致）：无线设备直接 TCP 探一下端口。
+	// adb 自己发现 TCP 断开要 5 秒以上（socket 保活），主动探测能把它压到 1 秒内：
+	// 关 Wi-Fi 后下一轮轮询就发现端口不通 → 立刻 disconnect → 下一轮轮询就判离线。
+	if !m.running && !m.redetecting {
+		var alive []adb.Device
+		for _, d := range clean {
+			if d.IsUSB || !d.Online() {
+				alive = append(alive, d)
+				continue
+			}
+			host, portStr, ok := strings.Cut(d.Serial, ":")
+			if !ok || host == "" {
+				alive = append(alive, d)
+				continue
+			}
+			port := 5555
+			if n, err := strconv.Atoi(portStr); err == nil && n > 0 {
+				port = n
+			}
+			if netprobe.PortOpen(host, port, 600*time.Millisecond) {
+				alive = append(alive, d)
+				continue
+			}
+			m.adb.Disconnect(d.Serial)
+			m.debugf("[掉线探测] %s 端口不通，已断开", d.Serial)
+		}
+		clean = alive
 	}
 
 	// 新出现的设备读一次机型（TCP 设备优先按 IP 命中缓存）
@@ -890,7 +959,7 @@ func (m *Model) Handle(raw string) string {
 		go m.detectUSB()
 	case "scan":
 		m.unpause()
-		go m.scanLAN()
+		go m.scanLAN(nil)
 	case "fitWindow":
 		m.fitWindow()
 	case "redetect":
@@ -1433,30 +1502,79 @@ func (m *Model) snapshot() Snapshot {
 		}
 	}
 	scanBusy := m.redetecting || m.progressFilling || m.scan.Running || m.scanStage == "identifying"
-	for key, st := range m.presence {
-		if scanBusy || st == nil || onlineSNs[key] {
-			continue
+	// 离线行之间也要按 SN 去重：同一台设备可能同时留下 "SN 作 key" 和 "ip:port 作 key"
+	// 两条离线记录，只跟在线行比会重复显示两行离线。
+	// 先遍历 key==SN 的（信息最全），再遍历其余，保证留下的是完整那条。
+	seenSN := map[string]bool{}
+	for sn := range onlineSNs {
+		seenSN[sn] = true
+	}
+	// 已有行里出现过的"地址"（ip:port）：兜住"一行是 ip:port、一行是 SN"却因
+	// serialAlias 缺失关联不上的情况，避免同一台设备显示两行离线。
+	coveredAddr := map[string]bool{}
+	for _, r := range m.merged {
+		if r.wifi != nil {
+			coveredAddr[r.wifi.Serial] = true
 		}
-		// 这条离线记录的 SN 如果已经在在线行里出现过，说明是同一台，跳过
-		if st.Serial != "" && onlineSNs[st.Serial] {
-			continue
+		if r.usb != nil {
+			coveredAddr[r.usb.Serial] = true
+		}
+		if r.other != nil {
+			coveredAddr[r.other.Serial] = true
+		}
+	}
+	appendOffline := func(key string, st *DevicePresence) {
+		if scanBusy || st == nil || onlineSNs[key] {
+			return
+		}
+		if st.Serial != "" && seenSN[st.Serial] {
+			return
+		}
+		if st.LastIP != "" && coveredAddr[st.LastIP+":5555"] {
+			return
 		}
 		if st.Serial == "" && st.Name == "" && st.Model == "" {
-			continue
+			return
+		}
+		if st.Serial != "" {
+			seenSN[st.Serial] = true
 		}
 		addr := st.Serial
 		if addr == "" && st.LastIP != "" {
 			addr = st.LastIP + ":5555"
 		}
+		coveredAddr[addr] = true
+		// 离线行与在线行展示同一套信息（与 macOS 一致）：
+		// 标题下仍是「型号 · SN · Android」正常位置；地址位（IP）留空 —— 掉线后 IP 不再显示。
+		var sub []string
+		if st.Model != "" {
+			sub = append(sub, st.Model)
+		}
+		if st.Serial != "" {
+			sub = append(sub, "SN "+st.Serial)
+		}
+		if st.Android != "" {
+			sub = append(sub, "Android "+st.Android)
+		}
 		rows = append(rows, RowState{
 			Key:    key,
 			Title:  m.displayNameFromKey(key, store.KnownDevice{Serial: st.Serial, Brand: st.Brand, Model: st.Model, Market: st.Market}),
-			Sub:    "",
-			Addr:   addr,
+			Sub:    strings.Join(sub, " · "),
+			Addr:   "",
 			Online: false,
 			State:  "offline",
 			IsTV:   st.IsTV,
 		})
+	}
+	for key, st := range m.presence {
+		if st != nil && key == st.Serial {
+			appendOffline(key, st)
+		}
+	}
+	for key, st := range m.presence {
+		if st != nil && key != st.Serial {
+			appendOffline(key, st)
+		}
 	}
 
 	// ---- 局域网分组：纯无线设备列表（在线优先） ----

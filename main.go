@@ -29,15 +29,21 @@ var uiFS embed.FS
 //	release      → 日志放 %APPDATA%\ScrcpyDesk\
 var buildChannel = "dev"
 
+// buildStamp 由构建脚本用 -ldflags "-X main.buildStamp=..." 注入，
+// 启动时写进 debug.log —— 一眼就能确认跑的是不是刚编出来的那个 exe。
+var buildStamp = "dev"
+
 func main() {
 	debug := flag.Bool("debug", false, "打开 WebView2 调试（右键菜单 / devtools）")
 	serve := flag.Bool("serve", false, "不建窗口，改用本地 HTTP + 默认浏览器（WebView2 缺失时的兜底）")
 	allowVirtual := flag.Bool("allow-virtual-nic", false, "仅调试：放行虚拟网卡（虚拟机内测试用，正式使用不要带）")
 	bypassAll := flag.Bool("bypass-all-filters", false, "仅调试：放行全部网卡/网段过滤，保留僵尸网段判定（实验用）")
+	slowScan := flag.Float64("slow-scan", 0, "仅调试：把整段扫描拖到约 N 秒（如 --slow-scan=6），便于肉眼观察时序")
 	flag.Parse()
 
 	netprobe.AllowVirtual = *allowVirtual
 	netprobe.BypassAllFilters = *bypassAll
+	netprobe.SlowScanSeconds = *slowScan
 
 	html, err := readUI()
 	if err != nil {
@@ -52,6 +58,7 @@ func main() {
 		}
 	}
 	model := NewModel(st, nil)
+	model.debugf("[启动] 构建版本 %s（若与刚编译的时间不符，说明跑的是旧 exe）", buildStamp)
 	if *serve {
 		runServe(model, html)
 		return

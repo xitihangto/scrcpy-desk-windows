@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -92,6 +93,36 @@ func (m *Model) nameForRaw(serial, fallback string) string {
 	return fallback
 }
 
+// retryOfflineWireless 掉线无线设备自动重连（与 macOS 一致）：
+// 每轮 2 秒轮询把"已知地址但现在离线"的设备各 connect 一次；
+// 连上后下一轮轮询看到它在 adb 里就会自动标回在线，不用用户手点「连接」。
+func (m *Model) retryOfflineWireless() {
+	m.mu.Lock()
+	if m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
+		m.scan.Running || m.scanStage == "identifying" {
+		m.mu.Unlock()
+		return
+	}
+	var addrs []string
+	for _, st := range m.presence {
+		if st != nil && !st.IsOnline && st.LastIP != "" {
+			addrs = append(addrs, st.LastIP+":5555")
+		}
+	}
+	m.mu.Unlock()
+	for _, addr := range addrs {
+		m.debugf("[自动重连] 尝试 %s", addr)
+		go func(a string) {
+			ok := m.adb.ConnectTimeout(a, 1500*time.Millisecond)
+			if ok {
+				m.debugf("[自动重连] %s 成功", a)
+			} else {
+				m.debugf("[自动重连] %s 失败", a)
+			}
+		}(addr)
+	}
+}
+
 func (m *Model) probeNewUSBFn() {
 	m.mu.Lock()
 	// 扫描 / 识别 / 重新探测期间不跑变化检测（那时设备状态还没确定）
@@ -173,6 +204,13 @@ func (m *Model) probeNewUSBFn() {
 	}
 	// 掉线的设备**不删行**，只标记为离线（设备栏只增不减原则）。
 	// 真正清空只在「重新探测 / 初始化」时发生。
+	// ip → SN 对照：用来把"没学到 SN 的旧 ip 记录"并到"已知 SN 的记录"上。
+	ipToSN := map[string]string{}
+	for _, st := range m.presence {
+		if st != nil && st.Serial != "" && st.LastIP != "" {
+			ipToSN[st.LastIP] = st.Serial
+		}
+	}
 	for key, st := range m.presence {
 		if seen[key] || st == nil {
 			continue
@@ -183,12 +221,27 @@ func (m *Model) probeNewUSBFn() {
 			m.debugf("[总参数] %s 是 %s 的旧地址记录，已合并删除", key, st.Serial)
 			continue
 		}
+		// 这条记录没学到 SN，但同 IP 已经有已知 SN 的记录 → 同一台设备，删掉这条，
+		// 否则设备栏会出现两行离线（一行 SN、一行 ip:port）。
+		if st.Serial == "" {
+			ip := st.LastIP
+			if ip == "" && strings.Contains(key, ":") {
+				ip = strings.SplitN(key, ":", 2)[0]
+			}
+			if ip != "" {
+				if sn, ok := ipToSN[ip]; ok && sn != key {
+					delete(m.presence, key)
+					m.debugf("[总参数] %s 与 %s 同 IP，旧地址记录已合并删除", key, sn)
+					continue
+				}
+			}
+		}
 		if st.IsOnline || st.HasUSB || st.HasWifi {
 			st.IsOnline = false
 			st.HasUSB = false
 			st.HasWifi = false
 			st.Probed = false
-			m.debugf("[总参数] %s 离线（保留行）", key)
+			m.debugf("[总参数] %s 离线 serial=%q lastIP=%q name=%q（保留行）", key, st.Serial, st.LastIP, st.Name)
 		}
 	}
 	// 找一台可以探测的 USB 设备
@@ -389,7 +442,82 @@ func prefixOf(ip string) string {
 
 // ---------- 局域网扫描 ----------
 
-func (m *Model) scanLAN() {
+// warmupScan 纯 TCP 扫所有网段 + 僵尸网段判定（不做任何 adb 确认）。
+// 返回去掉僵尸后的候选 IP 列表。命中的僵尸 /24 前缀会落盘（下次启动直接跳过）。
+// report=true 时才更新界面进度（预热阶段传 false，界面必须纹丝不动）。
+// 僵尸判定每次都做（幂等）：已落盘的 /24 上面已跳过，判不到东西；万一新装 VPN 出现新僵尸段能兜住。
+func (m *Model) warmupScan(prefixes []string, port int, report bool) []string {
+	// 跳过已记录的僵尸 /24
+	saved := m.st.LoadZombiePrefixes()
+	skip := map[string]bool{}
+	for _, p := range saved {
+		skip[p] = true
+	}
+	active := make([]string, 0, len(prefixes))
+	for _, p := range prefixes {
+		if skip[p] {
+			continue
+		}
+		active = append(active, p)
+	}
+	if len(active) < len(prefixes) {
+		m.debugf("[僵尸清单] 跳过 %d 个已记录的 /24，只扫真网段", len(prefixes)-len(active))
+	}
+
+	hitMap := netprobe.ScanAll(active, port, func(done, total, hits int) {
+		if !report {
+			return
+		}
+		m.mu.Lock()
+		m.rawScanned = done
+		m.scanTotalUI = total
+		m.mu.Unlock()
+		m.flush()
+	})
+
+	byPrefix := map[string][]string{}
+	for ip, pfx := range hitMap {
+		byPrefix[pfx] = append(byPrefix[pfx], ip)
+	}
+	var preHits []string
+	changed := false
+	for pfx, hits := range byPrefix {
+		// [实验专用] 只有带 --bypass-all-filters 时才放行 192.168.1.x 里的已知设备
+		if netprobe.BypassAllFilters && strings.HasPrefix(pfx, "192.168.1") {
+			white := m.experimentWhitelist()
+			var keep []string
+			for _, ip := range hits {
+				if white[ip] {
+					keep = append(keep, ip)
+				}
+			}
+			m.debugf("[实验放行] %s 命中 %d 个，只保留已知设备 %v", pfx, len(hits), keep)
+			preHits = append(preHits, keep...)
+			continue
+		}
+		if len(hits) > netprobe.ZombieThreshold {
+			m.debugf("[僵尸网段] %s.0/24 命中 %d/254，整段跳过", pfx, len(hits))
+			if !skip[pfx] {
+				skip[pfx] = true
+				changed = true
+			}
+			continue
+		}
+		preHits = append(preHits, hits...)
+	}
+	if changed {
+		all := make([]string, 0, len(skip))
+		for p := range skip {
+			all = append(all, p)
+		}
+		sort.Strings(all)
+		m.st.SaveZombiePrefixes(all)
+		m.debugf("[僵尸清单] 已保存 %d 个 /24：%v", len(all), all)
+	}
+	return preHits
+}
+
+func (m *Model) scanLAN(warmHits []string) {
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
@@ -503,38 +631,13 @@ func (m *Model) scanLAN() {
 	}
 	// 扫描期间 N 固定为"已确认设备数"（此时只有 USB，通常是 0）。
 	// 不用 TCP 命中数 —— 那会把僵尸算进去，之后回落，用户会看到 2→1 的跳变。
-	hitMap := netprobe.ScanAll(prefixes, port, func(done, total, hits int) {
-		m.mu.Lock()
-		m.rawScanned = done
-		m.scanTotalUI = total
-		m.mu.Unlock()
-		m.flush()
-	})
-
-	// 按网段聚合，逐段做僵尸判定
-	byPrefix := map[string][]string{}
-	for ip, pfx := range hitMap {
-		byPrefix[pfx] = append(byPrefix[pfx], ip)
-	}
+	// 初始化：预热阶段已经扫好并判过僵尸 → 直接复用，不再重扫。
 	var preHits []string
-	for pfx, hits := range byPrefix {
-		// [实验专用] 只有带 --bypass-all-filters 时才放行 192.168.1.x 里的已知设备
-		if netprobe.BypassAllFilters && strings.HasPrefix(pfx, "192.168.1") {
-			var keep []string
-			for _, ip := range hits {
-				if ip == "192.168.1.12" || ip == "192.168.1.21" {
-					keep = append(keep, ip)
-				}
-			}
-			m.debugf("[实验放行] %s 命中 %d 个，只保留已知设备 %v", pfx, len(hits), keep)
-			preHits = append(preHits, keep...)
-			continue
-		}
-		if len(hits) > netprobe.ZombieThreshold {
-			m.debugf("[僵尸网段] %s.0/24 命中 %d/254，已跳过 adb 验证", pfx, len(hits))
-			continue
-		}
-		preHits = append(preHits, hits...)
+	if warmHits != nil {
+		preHits = warmHits
+		m.debugf("[扫描] 复用预热结果：%d 个候选（不重扫）", len(preHits))
+	} else {
+		preHits = m.warmupScan(prefixes, port, true)
 	}
 
 	// 僵尸判定完成。N 保持"已确认设备数"（= USB 台数），
@@ -830,6 +933,24 @@ func (m *Model) setBusy(v bool) {
 }
 
 // ---------- 投屏 ----------
+
+// experimentWhitelist 读取 exe 同级目录下的 experiment_whitelist.txt（本地文件，不进 git）。
+// 带 --bypass-all-filters 时，192.168.1.x 段只保留这些 IP（闪连会劫持整段，真设备也会被误判成僵尸）。
+func (m *Model) experimentWhitelist() map[string]bool {
+	out := map[string]bool{}
+	data, err := os.ReadFile(joinPath(m.exeDir, "experiment_whitelist.txt"))
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out[line] = true
+	}
+	return out
+}
 
 func (m *Model) startMirror() {
 	m.mu.Lock()

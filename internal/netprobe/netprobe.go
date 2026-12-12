@@ -177,7 +177,8 @@ func ScanAll(prefixes []string, port int, progress func(done, total, hits int)) 
 		hits = make(map[string]string, 64)
 		done int
 	)
-	sem := make(chan struct{}, 64)
+	// 全部一起并发（不分批，与 macOS 一致）：信号量容量 = 地址总数，等于不限制。
+	sem := make(chan struct{}, len(hosts))
 	slowStep := demoSlowPerHost(len(hosts))
 	if slowStep > 0 {
 		debugf("[调试] 慢扫描：目标 %.1fs / %d 个地址 → 每个 %.1fms", slowScanTargetSecForLog(), len(hosts), float64(slowStep.Microseconds())/1000)
@@ -192,7 +193,7 @@ func ScanAll(prefixes []string, port int, progress func(done, total, hits int)) 
 			defer wg.Done()
 			defer func() { <-sem }()
 			t0 := time.Now()
-			ok := portOpen(ip, port, 300*time.Millisecond)
+			ok := portOpen(ip, port, 600*time.Millisecond)
 			cost := time.Since(t0)
 			if ok {
 				debugf("[扫描命中] %s:%d 耗时%.0fms（仅TCP可达，未验证）", ip, port, float64(cost.Milliseconds()))
@@ -233,7 +234,8 @@ func ScanOnly(prefix string, port int, progress func(done, total, hits int)) []s
 		hits []string
 		done int
 	)
-	sem := make(chan struct{}, 64)
+	// 全部一起并发（不分批，与 macOS 一致）：信号量容量 = 地址总数，等于不限制。
+	sem := make(chan struct{}, len(hosts))
 	slowStep := demoSlowPerHost(len(hosts))
 	for _, h := range hosts {
 		// 【调试】串行 + 每地址固定延迟（由目标秒数算出），整体变慢但顺序与真实一致
@@ -244,7 +246,7 @@ func ScanOnly(prefix string, port int, progress func(done, total, hits int)) []s
 			defer wg.Done()
 			defer func() { <-sem }()
 			t0 := time.Now()
-			ok := portOpen(ip, port, 300*time.Millisecond)
+			ok := portOpen(ip, port, 600*time.Millisecond)
 			cost := time.Since(t0)
 			if ok {
 				debugf("[扫描命中] %s:%d 耗时%.0fms（仅TCP可达，未验证）", ip, port, float64(cost.Milliseconds()))
@@ -289,7 +291,7 @@ func Scan(prefix string, port int, progress func(done, total, hits int, newIP st
 	for i := 1; i <= 254; i++ {
 		hosts = append(hosts, prefix+"."+itoa(i))
 	}
-	return scanRound(hosts, port, 300*time.Millisecond, progress)
+	return scanRound(hosts, port, 600*time.Millisecond, progress)
 }
 
 func scanRound(hosts []string, port int, timeout time.Duration, progress func(int, int, int, string)) []ScanResult {
@@ -299,7 +301,8 @@ func scanRound(hosts []string, port int, timeout time.Duration, progress func(in
 		results []ScanResult
 		done    int
 	)
-	sem := make(chan struct{}, 64)
+	// 全部一起并发（不分批，与 macOS 一致）：信号量容量 = 地址总数，等于不限制。
+	sem := make(chan struct{}, len(hosts))
 	slowStep := demoSlowPerHost(len(hosts))
 	for _, h := range hosts {
 		// 【调试】串行 + 每地址固定延迟（由目标秒数算出），整体变慢但顺序与真实一致
@@ -332,6 +335,11 @@ func scanRound(hosts []string, port int, timeout time.Duration, progress func(in
 		progress(len(hosts), len(hosts), len(results), "")
 	}
 	return results
+}
+
+// PortOpen 供外部（掉线快速探测）调用：单次 TCP 探测某 IP:端口是否可达
+func PortOpen(ip string, port int, timeout time.Duration) bool {
+	return portOpen(ip, port, timeout)
 }
 
 func portOpen(ip string, port int, timeout time.Duration) bool {

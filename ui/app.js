@@ -160,6 +160,7 @@ function renderRows(s) {
     const text = s.scan.phase || "正在预热，请稍后…";
     // 识别阶段：进度条整条彩色渐变 + 色相流动，不显示百分比
     const identifying = !!(s.scan && s.scan.identifying);
+    const warmup = !!(s.scan && s.scan.warmup);
     const row = $("rows");
     const already = row.querySelector(".detecting-row");
     if (already) {
@@ -168,7 +169,7 @@ function renderRows(s) {
       const t = row.querySelector(".detecting-text");
       if (t) t.textContent = text;
       const pctEl = row.querySelector(".detecting-pct");
-      if (identifying) {
+      if (identifying || warmup) {
         if (pctEl) pctEl.remove();
       } else if (pctEl) {
         pctEl.textContent = pct + "%";
@@ -176,7 +177,14 @@ function renderRows(s) {
       const bar = row.querySelector(".detecting-bar");
       if (bar) {
         const isFlow = bar.classList.contains("flow");
-        if (identifying && !isFlow) {
+        const isWarm = bar.classList.contains("warmup");
+        if (warmup && !isWarm) {
+          bar.className = "detecting-bar warmup";
+          bar.innerHTML = "";
+        } else if (!warmup && isWarm) {
+          bar.className = "detecting-bar" + (identifying ? " flow" : "");
+          bar.innerHTML = identifying ? "" : `<i style="width:${pct}%"></i>`;
+        } else if (identifying && !isFlow && !isWarm) {
           bar.classList.add("flow");
           bar.innerHTML = "";
         } else if (!identifying && isFlow) {
@@ -190,10 +198,12 @@ function renderRows(s) {
       return;
     }
     // 首次创建
-    const pctHtml = identifying ? "" : `<span class="detecting-pct">${pct}%</span>`;
-    const barHtml = identifying
-      ? `<div class="detecting-bar flow"></div>`
-      : `<div class="detecting-bar"><i style="width:${pct}%"></i></div>`;
+    const pctHtml = (identifying || warmup) ? "" : `<span class="detecting-pct">${pct}%</span>`;
+    const barHtml = warmup
+      ? `<div class="detecting-bar warmup"></div>`
+      : (identifying
+        ? `<div class="detecting-bar flow"></div>`
+        : `<div class="detecting-bar"><i style="width:${pct}%"></i></div>`);
     setHTML("rows", `
       <div class="detecting-row">
         <div class="detecting-line">

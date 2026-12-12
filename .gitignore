@@ -15,3 +15,6 @@ Thumbs.db
 
 # 本地工具（与项目开发无关）
 scripts/pretty-shot.sh
+
+# 实验白名单（本地文件，不进 git）
+experiment_whitelist.txt

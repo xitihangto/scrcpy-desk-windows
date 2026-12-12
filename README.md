@@ -19,6 +19,26 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native.ps1 # 编译
 dist\run\ScrcpyDesk.exe
 ```
 
+
+> [!IMPORTANT]
+> ## ⚠️ 建议尽量别开 VPN（尤其是「全局代理 / TUN 模式」类的 VPN）
+>
+> **很多 VPN（如闪连、Clash、Surge 的 TUN 模式等）会劫持整个局域网网段**——
+> 对网段里**每一个不存在**的 IP 都回 SYN-ACK，伪装成"端口全开"。
+>
+> 表现就是：**扫描时明明没几台设备，却显示几十上百台"僵尸设备"**，
+> 或者**你自己的设备反而扫不到 / 连不上**。
+>
+> **所以建议：扫描 / 投屏期间尽量别开 VPN。**
+>
+> **如果一定要开，也没关系——只要你自己测一下：开着 VPN 时局域网扫描和投屏都正常，
+> 那就可以继续用。**
+>
+> ### 👉 如果开着确实影响了（扫不到设备、连不上、投屏断），那就只能先关掉 VPN 再投屏。
+>
+> 本程序已内置僵尸网段拦截（一个 /24 里命中超过 200 个就整段丢弃）做兜底，
+> 但这只是补救，不能替代"自己测一下是否受影响"。
+
 ## ⚠️ 重要：首次使用前必须先装手机驱动
 
 > **这是本程序最常见的“装了却认不到手机”的原因。**
@@ -143,7 +163,7 @@ ScrcpyDesk-Windows-amd64\
 
 ```bash
 scripts/fetch-scrcpy.sh      # 拉 scrcpy 官方 win64 包到 vendor-bin/
-scripts/build.sh 0.2.5       # 交叉编译 amd64 + arm64，产出 dist/*.zip（参数是版本号）
+scripts/build.sh 0.2.6       # 交叉编译 amd64 + arm64，产出 dist/*.zip（参数是版本号）
 ```
 
 纯 Go 实现（`github.com/jchv/go-webview2`），**不需要 mingw/cgo**，在 macOS 上直接交叉编译。
@@ -172,7 +192,7 @@ Apache-2.0。内嵌的 scrcpy / adb 遵循各自上游许可。
 
 > 每次发版前**必须**通读一遍 README，确认没有与当前版本/实际行为不符的内容。
 > 常见要查的点：
-> - 版本号示例（上面 `build.sh 0.2.5`、下面 `git tag v0.2.5`）
+> - 版本号示例（上面 `build.sh 0.2.6`、下面 `git tag v0.2.6`）
 > - 截图是否还是旧版本界面
 > - 功能描述有没有已经改掉/新增的
 > - 下载链接、系统要求
@@ -187,7 +207,7 @@ Apache-2.0。内嵌的 scrcpy / adb 遵循各自上游许可。
 4. 提交并打 tag：
 
 ```bash
-git tag v0.2.5 && git push origin v0.2.5
+git tag v0.2.6 && git push origin v0.2.6
 ```
 
 CI 会自动编译 amd64 / arm64、打入官方 scrcpy 3.3.3、创建 Release 并附 `SHA256SUMS.txt`。

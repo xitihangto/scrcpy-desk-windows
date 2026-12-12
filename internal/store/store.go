@@ -175,9 +175,33 @@ func (s *Store) ClearRecord() {
 func (s *Store) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, n := range []string{"settings.json", "device.json", "known.json"} {
+	for _, n := range []string{"settings.json", "device.json", "known.json", "zombie_prefixes.json"} {
 		_ = os.Remove(s.path(n))
 	}
+}
+
+// LoadZombiePrefixes 读取已确认的僵尸 /24 前缀（文件不存在返回空）
+func (s *Store) LoadZombiePrefixes() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := os.ReadFile(s.path("zombie_prefixes.json"))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	_ = json.Unmarshal(data, &out)
+	return out
+}
+
+// SaveZombiePrefixes 保存僵尸 /24 前缀
+func (s *Store) SaveZombiePrefixes(prefixes []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := json.MarshalIndent(prefixes, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(s.path("zombie_prefixes.json"), data, 0o644)
 }
 
 // Log 追加一行日志到 last.log，超过 512KB 时裁到末尾 128KB

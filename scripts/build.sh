@@ -29,8 +29,9 @@ pack() {
   local arch="$1" suffix="$2" goarch="$3"
   local out="$DIST/ScrcpyDesk-Windows-$arch"
   echo "== 编译 windows/$goarch"
-  ( cd "$ROOT" && GOOS=windows GOARCH="$goarch" go build -trimpath \
-      -ldflags "-s -w -H=windowsgui -X main.buildChannel=${CHANNEL:-dev}" -o "$out/ScrcpyDesk.exe" . )
+  ( cd "$ROOT" && STAMP=$(date +%y%m%d-%H%M)
+    GOOS=windows GOARCH="$goarch" go build -trimpath \
+      -ldflags "-s -w -H=windowsgui -X main.buildChannel=${CHANNEL:-dev} -X main.buildStamp=$STAMP" -o "$out/ScrcpyDesk.exe" . )
   mkdir -p "$out/bin" "$out/Resources"
   for f in "${SC_FILES[@]}"; do
     if [ -f "$VENDOR/$f" ]; then cp "$VENDOR/$f" "$out/bin/"; fi
@@ -42,14 +43,9 @@ pack() {
   ( cd "$DIST" && zip -qr "ScrcpyDesk-Windows-$arch.zip" "ScrcpyDesk-Windows-$arch" )
   echo "   → dist/ScrcpyDesk-Windows-$arch.zip"
 
-  # 调试版（慢扫描）：只在本地桌面生成，不进 dist、不进 zip、不进 git。
-  # 用途：把扫描拖到约 6 秒，让平时一闪而过的时序问题肉眼可见。
-  local slowdir="$HOME/Desktop/ScrcpyDesk-Windows-$arch"
-  if [ -d "$slowdir" ]; then
-    ( cd "$ROOT" && GOOS=windows GOARCH="$goarch" go build -tags slowscan -trimpath \
-        -ldflags "-s -w -H=windowsgui" -o "$slowdir/ScrcpyDesk-slow.exe" . )
-    echo "   → ~/Desktop/ScrcpyDesk-Windows-$arch/ScrcpyDesk-slow.exe（调试版·慢扫描）"
-  fi
+  # 慢扫描调试：不再生成 slow.exe（避免装错版本），改为启动参数：
+  #   ScrcpyDesk.exe --slow-scan=6
+
 }
 
 pack amd64 "" amd64
