@@ -28,15 +28,15 @@ func (m *Model) connectWireless() {
 	defer m.setBusy(false)
 
 	addr := fmt.Sprintf("%s:%d", rec.IP, rec.Port)
-	m.logf("正在连接 %s …", addr)
+	m.logf("正在连接 %s …", displayAddr(addr))
 	// 启动 / 退出都已 kill-server（双保险），这里失败就失败，不再"遇错就重启 server"
 	// （那种做法会踢掉别的连接，反而是隐患；真遇到怪问题，用户重开 app 即可）。
 	if m.adb.Connect(addr) {
-		m.setHint("已连接 · "+addr, "ok")
-		m.logf("✅ 已连接 %s", addr)
+		m.setHint("已连接 · "+displayAddr(addr), "ok")
+		m.logf("✅ 已连接 %s", displayAddr(addr))
 	} else {
-		m.setHint("连不上 "+addr+"：确认手机解锁、和电脑在同一 Wi-Fi", "bad")
-		m.logf("❌ 连不上 %s", addr)
+		m.setHint("连不上 "+displayAddr(addr)+"：确认手机解锁、和电脑在同一 Wi-Fi", "bad")
+		m.logf("❌ 连不上 %s", displayAddr(addr))
 	}
 	m.refreshDevices(false)
 	m.flush()
@@ -54,7 +54,7 @@ func (m *Model) disconnectWireless() {
 	defer m.setBusy(false)
 	addr := fmt.Sprintf("%s:%d", rec.IP, rec.Port)
 	m.adb.Disconnect(addr)
-	m.logf("已断开 %s", addr)
+	m.logf("已断开 %s", displayAddr(addr))
 	m.setHint("已断开，点「连接」可重连", "warn")
 	m.refreshDevices(false)
 	m.flush()
@@ -406,12 +406,12 @@ func (m *Model) detectUSBFor(serial string) {
 	time.Sleep(1200 * time.Millisecond)
 	if m.adb.Connect(addr) {
 		m.debugf("[连接] 成功 %s", addr)
-		m.setHint("无线已连接，可以拔线了 · "+addr, "ok")
+		m.setHint("无线已连接，可以拔线了 · "+displayAddr(addr), "ok")
 		m.debugf("[连接] 已切到无线 %s", addr)
-		m.logf("✅ 已切到无线 %s", addr)
+		m.logf("✅ 已切到无线 %s", displayAddr(addr))
 	} else {
 		m.setHint("切无线失败，可继续用 USB 投屏", "warn")
-		m.logf("❌ connect %s 失败", addr)
+		m.logf("❌ connect %s 失败", displayAddr(addr))
 	}
 	m.saveRecord(ip, serial)
 	m.refreshDevices(false)
@@ -700,7 +700,7 @@ func (m *Model) scanLAN(warmHits []string) {
 			usbMerged[sn] = true
 			if i, ok := usbBySN[sn]; ok {
 				lived[i].meta.LastIP = ip
-				m.logf("🔗 %s 与 USB 是同一台设备（SN %s），已合并", addr, sn)
+				m.logf("🔗 %s 与 USB 是同一台设备（SN %s），已合并", displayAddr(addr), sn)
 			}
 		case sn != "" && wifiSNs[sn]:
 			m.debugf("[识别] %s 的 SN %s 在扫描阶段已确认过，跳过", addr, sn)
@@ -1103,7 +1103,7 @@ func (m *Model) startMirror() {
 	if isUSB {
 		via = "USB"
 	}
-	m.logf("🚀 开始投屏（%s %s）", via, serial)
+	m.logf("🚀 开始投屏（%s %s）", via, displayAddr(serial))
 	m.logf("   %s", strings.Join(paramParts, " · "))
 	m.flush()
 

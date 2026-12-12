@@ -240,6 +240,27 @@ func (m *Model) seedPresence(list []adb.Device) {
 // 单一实现是刻意的：以前 actions.go / model.go 里有四套各拼各的写法，
 // 有的 market 独占、有的会补 brand，导致同一台设备在不同路径下名字不一样，
 // 双端也对不齐。现在所有调用点都走这里。
+// displayAddr 是界面展示用的地址：只留 IP，去掉冒号和端口。
+// 2026-12-12 用户要求：本 App 给普通人用，端口号看不懂，而且 IP 末位和 5555 连在一起容易看错。
+// 与 macOS 端 displayAddr 同规则。只用于「给人看的字」，
+// 内部逻辑（adb connect / 字典 key / 前端 data-pick）一律继续用完整 ip:port。
+func displayAddr(raw string) string {
+	s := strings.TrimSpace(raw)
+	host, port, ok := strings.Cut(s, ":")
+	if !ok || host == "" || port == "" || strings.Contains(port, ":") {
+		return s
+	}
+	if len(strings.Split(host, ".")) != 4 {
+		return s
+	}
+	for _, c := range port {
+		if c < '0' || c > '9' {
+			return s
+		}
+	}
+	return host
+}
+
 func composeDisplayName(brand, model, market, fallback string) string {
 	br := strings.TrimSpace(brand)
 	mk := strings.TrimSpace(market)
@@ -871,7 +892,7 @@ func (m *Model) refreshDevices(first bool) {
 			if strings.Contains(cur, ":") {
 				via = "Wi-Fi"
 			}
-			m.logf("🔀 链路变化，自动切到 %s（%s）", via, cur)
+			m.logf("🔀 链路变化，自动切到 %s（%s）", via, displayAddr(cur))
 			go m.restartMirror()
 		}
 	}
@@ -1272,7 +1293,7 @@ func (m *Model) resetAll() {
 	}
 	for _, a := range addrs {
 		m.adb.Disconnect(a)
-		m.logf("已断开 %s", a)
+		m.logf("已断开 %s", displayAddr(a))
 	}
 
 	// ② 持久化归零（设置 / 记录 / 机型缓存 / 日志）

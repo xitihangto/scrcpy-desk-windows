@@ -58,7 +58,7 @@ function renderStatus(s) {
     const detail = [st.model, st.sn ? "SN " + st.sn : "", st.android ? "Android " + st.android : ""]
       .filter(Boolean).join(" · ");
     const connIcon = st.isUsb ? ICON_USB : ICON_WIFI_WHITE;   // 青绿卡上用白色，蓝色太接近背景
-    const connText = st.isUsb ? "USB 有线 · " + esc(st.addr) : esc(st.addr);
+    const connText = st.isUsb ? "USB 有线 · " + esc(st.addr) : esc(displayAddr(st.addr));
     body = `
       <div class="hero-name">${esc(st.name)}</div>
       ${detail ? `<div class="hero-detail">${esc(detail)}</div>` : ""}
@@ -138,6 +138,16 @@ function friendlyState(raw) {
     case "": case "unknown": return "已断开";
     default: return "设备离线";     // 任何脏数据都不直接显示
   }
+}
+
+// 界面展示用的地址：只留 IP，去掉冒号和端口（与 macOS 端 displayAddr 同规则）。
+// 端口号普通人看不懂，而且 IP 末位和 5555 连在一起容易看错。
+// 只用于给人看的字；data-pick / 内部逻辑继续用完整的 ip:port。
+function displayAddr(raw) {
+  const s = String(raw || "").trim();
+  const parts = s.split(":");
+  if (parts.length === 2 && parts[0].split(".").length === 4 && /^\d+$/.test(parts[1])) return parts[0];
+  return s;
 }
 
 // 只显示形如 IP:端口 或正常序列号的串；异常时兜底，避免 adb 输出截断后出现「adb:」这类乱码
@@ -257,7 +267,7 @@ function renderRows(s) {
         <div class="row-sub">${esc(r.sub)}</div>
       </div>
       <div class="row-right">
-        ${r.addr ? `<span class="row-addr">${esc(safeSerial(r.addr))}</span>` : ""}
+        ${r.addr ? `<span class="row-addr">${esc(displayAddr(safeSerial(r.addr)))}</span>` : ""}
         ${tags}${pick}
       </div>
     </div>`;
