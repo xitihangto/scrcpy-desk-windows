@@ -163,14 +163,20 @@ function safeSerial(raw) {
 //   ≤3 行：与原来完全一样 —— 无滚动条、日志框弹性撑满、底边距不变。
 //   ≥4 行：右栏内部滚动；日志框固定为「3 台时」的实际大小，
 //           所以滚到底的底边距与 3 台时一致，滚动距离恒为 50 × (行数 - 3)。
-// 行数每变一次就调一次（renderRows 里调），不靠定时器、不靠扫描结束事件：
-// 扫描期固定是 1 行（探测行），收尾那一帧才切到真实行数。
+// 行数由 renderRows 记下，整帧渲染结束后（render 末尾）再调 applyRightLayout：
+// 不靠定时器、不靠扫描结束事件，扫描期固定 1 行（探测行），收尾那一帧才切到真实行数。
+//
+// ⛔ 两个已经踩过的坑，别再犯：
+//   ① 布局必须放在整帧渲染的最后。右栏还有参数区、启动按钮、日志要写 DOM，
+//      放在 renderRows 里量到的是「参数区还没渲染」的高度（实测日志框被算高一大截）。
+//   ② 量高度必须补上 col.scrollTop。getBoundingClientRect 的差值是视口里的相对位置，
+//      右栏一滚动它就变小 —— 不补的话用户往下滚一次，下一帧日志框就高一截
+//      （实测 74 → 324 → 574 → 824…，越滚越高）。
 const BASE_ROWS = 3;   // 默认窗口按 3 台设计
 const ROW_H = 50;      // .row 固定高度（见 app.css）
-let layoutRows = 1;
+let layoutRows = 1;    // 最近一次渲染出来的设备行数
 
 function applyRightLayout(rowCount) {
-  layoutRows = rowCount;
   const col = document.querySelector(".col-right");
   const log = $("log");
   if (!col || !log) return;
@@ -180,20 +186,19 @@ function applyRightLayout(rowCount) {
     return;
   }
   col.classList.add("multi");
-  // 日志框顶部到右栏顶的距离；扣掉多出来的行就是「3 台时」的位置。
-  // 用 getBoundingClientRect 差值：不受滚动位置影响，也不依赖 offsetParent 链。
-  const above = log.getBoundingClientRect().top - col.getBoundingClientRect().top
-              - ROW_H * (rowCount - BASE_ROWS);
-  log.style.height = Math.max(0, col.clientHeight - above) + "px";
+  // 日志框顶部在右栏内容里的偏移（补上滚动量），再按行数归一到「3 台时」的位置
+  const top = log.getBoundingClientRect().top - col.getBoundingClientRect().top + col.scrollTop;
+  const above3 = top - ROW_H * (rowCount - BASE_ROWS);
+  const px = Math.max(0, Math.round(col.clientHeight - above3)) + "px";
+  if (log.style.height !== px) log.style.height = px;   // 值没变就不写，避免无谓重排
 }
 // 用户手动拉大窗口时重算（窗口最小尺寸已锁死，但可以拉大）
 window.addEventListener("resize", () => applyRightLayout(layoutRows));
 
-// renderRows 先把行渲染进 DOM，再按真实行数排右栏布局。
-// 顺序不能反：布局要量「日志框顶部在哪」，行数没写进 DOM 之前量到的是上一帧的位置。
+// renderRows 只负责把行写进 DOM，并把真实行数记到 layoutRows。
+// 布局不在这里做 —— 见上面「坑 ①」，要等整帧右栏都渲染完再量。
 function renderRows(s) {
-  const n = renderRowsDOM(s);
-  applyRightLayout(n);
+  layoutRows = renderRowsDOM(s);
 }
 
 function renderRowsDOM(s) {
@@ -441,6 +446,7 @@ function render(s) {
   renderChip(s);
   renderHint(s);
   renderLog(s);
+  applyRightLayout(layoutRows);   // 整帧右栏都写完了，最后才量高度
 }
 
 // 轻量确认框（WebView2 里 window.confirm 行为不可靠）

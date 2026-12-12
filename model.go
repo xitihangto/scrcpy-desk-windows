@@ -1672,12 +1672,22 @@ func (m *Model) snapshot() Snapshot {
 			IsTV:   st.IsTV,
 		})
 	}
-	for key, st := range m.presence {
+	// presence 是 map，Go 的遍历顺序每次随机 → 离线行会每 2 秒重新洗牌：
+	// 界面上看就是设备行"乱跳"，前端每帧都得重建 DOM，鼠标悬停和点「选用」还会被打断。
+	// 先把 key 排好序再遍历，保证同一批设备的顺序永远一致。
+	presenceKeys := make([]string, 0, len(m.presence))
+	for key := range m.presence {
+		presenceKeys = append(presenceKeys, key)
+	}
+	sort.Strings(presenceKeys)
+	for _, key := range presenceKeys {
+		st := m.presence[key]
 		if st != nil && key == st.Serial {
 			appendOffline(key, st)
 		}
 	}
-	for key, st := range m.presence {
+	for _, key := range presenceKeys {
+		st := m.presence[key]
 		if st != nil && key != st.Serial {
 			appendOffline(key, st)
 		}
