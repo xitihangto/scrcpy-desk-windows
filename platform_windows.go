@@ -207,17 +207,3 @@ func minMaxInfoProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	return 0
 }
 
-// resizeWindowSize 直接把窗口设为指定【总】宽高（像素），不动位置
-func resizeWindowSize(hwnd unsafe.Pointer, totalW, totalH int) {
-	user32 := syscall.NewLazyDLL("user32.dll")
-	getWindowRect := user32.NewProc("GetWindowRect")
-	setWindowPos := user32.NewProc("SetWindowPos")
-	var r struct{ Left, Top, Right, Bottom int32 }
-	if ok, _, _ := getWindowRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&r))); ok == 0 {
-		return
-	}
-	const swpNoZOrder = 0x0004
-	const swpNoActivate = 0x0010
-	setWindowPos.Call(uintptr(hwnd), 0, uintptr(r.Left), uintptr(r.Top),
-		uintptr(totalW), uintptr(totalH), swpNoZOrder|swpNoActivate)
-}

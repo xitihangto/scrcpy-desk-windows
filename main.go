@@ -93,9 +93,9 @@ func main() {
 	if hwnd := w.Window(); hwnd != nil {
 		setWindowIcon(hwnd, joinPath(exeDir(), "Resources", "icon.ico"))
 		model.setHWND(hwnd)
-		// 窗口布局稳定后记录初始总尺寸（供 fitWindow 用），再锁最小尺寸
+		// 窗口外框固定（不再按设备行数增高）；布局稳定后把当前总尺寸锁成最小尺寸，
+		// 防止用户把窗口缩到比默认更小
 		time.AfterFunc(800*time.Millisecond, func() {
-			model.captureInitSize()
 			if w, h := windowRectPhysical(hwnd); w > 0 && h > 0 {
 				setMinWindowSize(hwnd, w, h) // 用稳定后的总尺寸当最小
 			}

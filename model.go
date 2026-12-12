@@ -441,9 +441,7 @@ type Model struct {
 	fakeUSBCount int
 	active       string // 当前选中的 serial
 
-	hwnd         unsafe.Pointer // 主窗口句柄（自适应高度用）
-	animSeq      int            // 窗口高度动画序号（防并发动画打架）
-	initW, initH int32          // 初始窗口总尺寸（像素），fitWindow 以此为准
+	hwnd unsafe.Pointer // 主窗口句柄（锁最小尺寸用；窗口不再按行数自适应）
 
 	emit     func(string)
 	emitMu   sync.Mutex
@@ -1166,8 +1164,6 @@ func (m *Model) Handle(raw string) string {
 	case "scan":
 		m.unpause()
 		go m.scanLAN(nil)
-	case "fitWindow":
-		m.fitWindow()
 	case "redetect":
 		// 投屏期间禁止重新探测：会先清空设备与总参数，但 scanLAN 又被 running 拦下，
 		// 结果卡在"探测中却没有扫描"的死状态（界面 0% 不动、发现不了设备）。
@@ -1373,22 +1369,8 @@ func (m *Model) resetAll() {
 	m.log = nil
 	m.mu.Unlock()
 
-	// ③ 窗口恢复初始尺寸（重置 = 回到刚安装的大小，用记录的初始总尺寸）
-	m.mu.Lock()
-	hwnd := m.hwnd
-	iw, ih := m.initW, m.initH
-	m.mu.Unlock()
-	if hwnd != nil {
-		if iw <= 0 || ih <= 0 {
-			w, h := windowRectPhysical(hwnd)
-			iw, ih = int32(w), int32(h)
-		}
-		if iw > 0 && ih > 0 {
-			resizeWindowSize(hwnd, int(iw), int(ih))
-		}
-	}
-
-	// ④ 停止自动行为，直到用户手动恢复
+	// ③ 停止自动行为，直到用户手动恢复
+	// （窗口尺寸不再参与：外框固定，重置不碰用户自己拉出来的窗口大小）
 	m.logf("🧹 已重置：连接已断开，记录 / 机型缓存 / 画质设置已清空")
 	m.logf("⏸ 自动探测已暂停：点「开始探测」或重启 App 才会重新开始")
 	m.flush()
@@ -1438,97 +1420,6 @@ func (m *Model) setHWND(h unsafe.Pointer) {
 	m.mu.Lock()
 	m.hwnd = h
 	m.mu.Unlock()
-}
-
-// captureInitSize 在窗口布局稳定后记录初始总尺寸（作为 fitWindow 基准）
-func (m *Model) captureInitSize() {
-	m.mu.Lock()
-	hwnd := m.hwnd
-	m.mu.Unlock()
-	if hwnd == nil {
-		return
-	}
-	w, h := windowRectPhysical(hwnd)
-	if w <= 0 || h <= 0 {
-		return
-	}
-	m.mu.Lock()
-	m.initW, m.initH = int32(w), int32(h)
-	m.mu.Unlock()
-}
-
-// fitWindow 按设备行/局域网行数量调整窗口高度（行数 >1 时增高，叠加）。
-// 与 macOS 的 fitWindowToRows 逻辑一致。
-func (m *Model) fitWindow() {
-	m.mu.Lock()
-	if m.hwnd == nil {
-		m.mu.Unlock()
-		return
-	}
-	devRows := len(m.merged)
-	hwnd := m.hwnd
-	initW, initH := m.initW, m.initH
-	m.mu.Unlock()
-
-	if hwnd == nil {
-		return
-	}
-	if initW == 0 || initH == 0 {
-		// 还没 capture 到稳定尺寸 → 用当前窗口尺寸兜底并锁定
-		w, h := windowRectPhysical(hwnd)
-		initW, initH = int32(w), int32(h)
-		m.mu.Lock()
-		m.initW, m.initH = initW, initH
-		m.mu.Unlock()
-	}
-	// 前 3 行 = 初始尺寸；≥4 行起在初始总高上加行（每行 72 物理）
-	extra := max0(devRows - 3)
-	targetH := int(initH) + extra*72
-	m.animateWindowHeight(hwnd, int(initW), targetH)
-}
-
-// animateWindowHeight 把窗口高度从当前值平滑过渡到 targetH（约 220ms、每帧几像素）
-func (m *Model) animateWindowHeight(hwnd unsafe.Pointer, totalW, targetH int) {
-	_, curH := windowRectPhysical(hwnd)
-	if curH == targetH {
-		resizeWindowSize(hwnd, totalW, targetH)
-		return
-	}
-	// 记录本次动画的 token，期间有新动画则中止旧的
-	m.mu.Lock()
-	m.animSeq++
-	seq := m.animSeq
-	m.mu.Unlock()
-
-	go func() {
-		const frames = 30 // 帧数
-		const tick = 17   // ms/帧（约 500ms 总时长）
-		startH := curH
-		for i := 1; i <= frames; i++ {
-			m.mu.Lock()
-			if seq != m.animSeq || m.hwnd == nil { // 有新动画或窗口没了 → 中止
-				m.mu.Unlock()
-				return
-			}
-			m.mu.Unlock()
-			// easeOutCubic 缓动
-			t := float64(i) / float64(frames)
-			eased := 1 - pow3(1-t)
-			h := startH + int(float64(targetH-startH)*eased)
-			resizeWindowSize(hwnd, totalW, h)
-			time.Sleep(tick * time.Millisecond)
-		}
-		resizeWindowSize(hwnd, totalW, targetH)
-	}()
-}
-
-func pow3(x float64) float64 { return x * x * x }
-
-func max0(v int) int {
-	if v < 0 {
-		return 0
-	}
-	return v
 }
 
 func (m *Model) snapshot() Snapshot {

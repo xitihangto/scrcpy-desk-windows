@@ -26,7 +26,6 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 let last = null;
-let lastScanRunning = false;
 let g_last = null;
 
 // ---------- 图标 ----------
@@ -159,7 +158,45 @@ function safeSerial(raw) {
   return "设备地址未知";
 }
 
+// ---------- 右栏布局：设备行数 → 是否内部滚动 ----------
+// 窗口外框固定不变（后端不再按行数增高窗口）。
+//   ≤3 行：与原来完全一样 —— 无滚动条、日志框弹性撑满、底边距不变。
+//   ≥4 行：右栏内部滚动；日志框固定为「3 台时」的实际大小，
+//           所以滚到底的底边距与 3 台时一致，滚动距离恒为 50 × (行数 - 3)。
+// 行数每变一次就调一次（renderRows 里调），不靠定时器、不靠扫描结束事件：
+// 扫描期固定是 1 行（探测行），收尾那一帧才切到真实行数。
+const BASE_ROWS = 3;   // 默认窗口按 3 台设计
+const ROW_H = 50;      // .row 固定高度（见 app.css）
+let layoutRows = 1;
+
+function applyRightLayout(rowCount) {
+  layoutRows = rowCount;
+  const col = document.querySelector(".col-right");
+  const log = $("log");
+  if (!col || !log) return;
+  if (rowCount <= BASE_ROWS) {
+    col.classList.remove("multi");
+    log.style.height = "";
+    return;
+  }
+  col.classList.add("multi");
+  // 日志框顶部到右栏顶的距离；扣掉多出来的行就是「3 台时」的位置。
+  // 用 getBoundingClientRect 差值：不受滚动位置影响，也不依赖 offsetParent 链。
+  const above = log.getBoundingClientRect().top - col.getBoundingClientRect().top
+              - ROW_H * (rowCount - BASE_ROWS);
+  log.style.height = Math.max(0, col.clientHeight - above) + "px";
+}
+// 用户手动拉大窗口时重算（窗口最小尺寸已锁死，但可以拉大）
+window.addEventListener("resize", () => applyRightLayout(layoutRows));
+
+// renderRows 先把行渲染进 DOM，再按真实行数排右栏布局。
+// 顺序不能反：布局要量「日志框顶部在哪」，行数没写进 DOM 之前量到的是上一帧的位置。
 function renderRows(s) {
+  const n = renderRowsDOM(s);
+  applyRightLayout(n);
+}
+
+function renderRowsDOM(s) {
   // 三个阶段（与 macOS 一致）：scanning → finishing → identifying，任一阶段都显示探测行
   const stage = (s.scan && s.scan.stage) || "";
   const scanning = stage === "scanning" || stage === "finishing" || stage === "identifying"
@@ -205,7 +242,7 @@ function renderRows(s) {
           if (i) i.style.width = pct + "%";
         }
       }
-      return;
+      return 1;   // 探测行永远按 1 行算（扫描期与 1 台时完全一样）
     }
     // 首次创建
     const pctHtml = (identifying || warmup) ? "" : `<span class="detecting-pct">${pct}%</span>`;
@@ -223,7 +260,7 @@ function renderRows(s) {
         </div>
         ${barHtml}
       </div>`);
-    return;
+    return 1;
   }
   if (!s.rows.length) {
     // 无设备：主体一行 + 辅助小字，高度对齐"探测中/单设备"，避免容器抖动
@@ -238,7 +275,7 @@ function renderRows(s) {
         </div>
         <div class="row-right"></div>
       </div>`);
-    return;
+    return 1;   // 占位行也是 1 行
   }
   setHTML("rows", s.rows.map((r) => {
     // 离线设备（既无 USB 也无 WiFi）：显示红色"设备离线"图标
@@ -280,6 +317,7 @@ function renderRows(s) {
       if (row) send({ cmd: "choose", serial: addr });
     };
   });
+  return s.rows.length;   // 真实设备行数：几行就按几行排
 }
 
 
@@ -393,11 +431,6 @@ function setHTML(id, html) {
 
 function render(s) {
   last = s;
-  // 探测结束（scan running → false）时，通知后端按行数调整窗口高度
-  if (lastScanRunning && !s.scan.running) {
-    setTimeout(() => send({ cmd: "fitWindow" }), 300);
-  }
-  lastScanRunning = s.scan.running;
   renderStatus(s);
   renderUSB(s);
   renderQuality(s);

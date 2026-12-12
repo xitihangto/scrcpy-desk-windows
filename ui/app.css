@@ -217,14 +217,25 @@ body::before {
   overflow: hidden;   /* 整栏不滚动：高度不准时由日志框弹性吸收 */
 }
 
+/* 多设备（≥4 行）：窗口外框不再增高，改为右栏内部滚动。
+   只有这一档才允许滚动条，3 台及以内保持原样（不出现滚动条、宽度不变）。 */
+.col-right.multi {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;   /* 只在多设备档启用，避免 3 台内外观变窄 */
+}
+/* 滚动档里任何一节都不许被压缩：压掉的就是「启动投屏」按钮和日志框 */
+.col-right.multi > * { flex-shrink: 0; }
+/* 日志框：高度由 applyRightLayout() 按「3 台时的实际大小」写进 style，
+   这里只负责不参与弹性伸缩（flex:1 会盖掉写死的高度） */
+.col-right.multi .log-group { flex: 0 0 auto; }
+.col-right.multi .log { flex: none; }
+
 .toolbar {
   height: 34px;
   display: flex; align-items: center; justify-content: center;
   gap: 8px;
   border-bottom: 1px solid var(--line);
-  position: sticky; top: 0;
-  background: var(--bg);
-  z-index: 2;
 }
 .toolbar h1 { font-size: 13px; font-weight: 700; margin: 0; }
 .chip {
