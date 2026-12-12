@@ -584,10 +584,22 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.scanTotalUI = 254
 	m.mu.Unlock()
 	// 文案与 macOS 一致：无命中时"扫描 x.x.x.1-254 的 5555 …"，有命中时"发现 N 个 adb 端口，继续扫…"
+	// USB 台数在扫描开始前就已全部确定：N 从**第一帧**起就是 USB 台数。
+	// （以前开场报 0、等 TCP 扫完再一次性改成 USB 数，阶段切换时 N 会一次跳好几台。）
+	usbList, usbErr := m.adb.Devices()
+	usbOnline := 0
+	if usbErr == nil {
+		for _, d := range usbList {
+			if d.IsUSB && d.Online() {
+				usbOnline++
+			}
+		}
+	}
 	m.mu.Lock()
 	// 扫描期间实时报 N（含 USB 已识别台数），识别阶段直接沿用这个 N，绝不重算
-	m.scan.Phase = "正在扫描，发现 0 台设备"
+	m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备", usbOnline)
 	m.mu.Unlock()
+	m.debugf("[N] 扫描开场 N=%d（USB 台数，第一帧就是它，之后只 +1）", usbOnline)
 	m.flush()
 
 	// ---- 阶段一：先扫 USB（不参与端口扫描），信息当场读齐 ----
@@ -599,8 +611,8 @@ func (m *Model) scanLAN(warmHits []string) {
 	var lived []devInfo
 	usbBySN := map[string]int{}
 	usbSNs := map[string]bool{}
-	if list, err := m.adb.Devices(); err == nil {
-		for _, d := range list {
+	if usbErr == nil {
+		for _, d := range usbList {
 			if d.IsUSB && d.Online() {
 				meta := m.adb.FetchMetaTimeout(d.Serial, 2*time.Second)
 				sn := meta.SN
@@ -698,6 +710,7 @@ func (m *Model) scanLAN(warmHits []string) {
 		case sn != "" && usbSNs[sn] && !usbMerged[sn]:
 			// 与 USB 是同一台：N 不动（已单独统计过）
 			usbMerged[sn] = true
+			m.debugf("[N] %s 的 SN %s 已在 USB 集合里，不计入", addr, sn)
 			if i, ok := usbBySN[sn]; ok {
 				lived[i].meta.LastIP = ip
 				m.logf("🔗 %s 与 USB 是同一台设备（SN %s），已合并", displayAddr(addr), sn)
@@ -717,6 +730,7 @@ func (m *Model) scanLAN(warmHits []string) {
 				Market: meta.Market, Android: meta.Android, LastIP: ip, IsTV: meta.IsTV}
 			lived = append(lived, devInfo{serial: addr, isUSB: false, meta: kd})
 			n++
+			m.debugf("[N] 确认新设备 %s SN=%s → N=%d", addr, sn, n)
 			m.debugf("[识别] 无线 %s → %s %s / %s", addr, meta.Brand, meta.Model, meta.Market)
 		}
 		countMu.Unlock()
