@@ -41,6 +41,21 @@ else
   fi
 fi
 
+# 2·一) README / CHANGELOG 一致性（与 macOS 版一致）
+# 用户 2026-12-12 要求：本地先自己查，没问题再推 CI —— 别让 CI 跑到最后才因为文档失败。
+info "README 一致性"
+if [ -x ./scripts/check-readme.sh ]; then
+  if ./scripts/check-readme.sh >/tmp/preflight_readme.log 2>&1; then
+    ok "README 一致性检查通过（提醒项见 /tmp/preflight_readme.log）"
+    grep -E "^⚠️" /tmp/preflight_readme.log | head -12
+  else
+    red "README 一致性检查失败："
+    tail -20 /tmp/preflight_readme.log
+  fi
+else
+  red "缺少 scripts/check-readme.sh"
+fi
+
 # 3) go vet（CI 会跑，本地先过一遍）
 info "go vet"
 if GOOS=windows GOARCH=arm64 go vet -unsafeptr=false ./... >/tmp/preflight_vet.log 2>&1; then
