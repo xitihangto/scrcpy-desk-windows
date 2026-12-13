@@ -884,7 +884,15 @@ func (m *Model) scanLAN(warmHits []string) {
 	if len(targets) > 0 {
 		m.mu.Lock()
 		m.shownTextLocked = true // 进了识别就锁定文案，显示计数不再改它
-		m.scan.Phase = fmt.Sprintf("正在识别 %d 台设备", len(targets))
+		// ⚠️ **按 SN 去重**（2026-12-13）：targets 里同一台设备可能同时有 USB 和无线
+		// 两条地址（判重分支已把同台的无线地址加进 lived），直接 len(targets) 会把
+		// 一台算成两台 —— 扫描阶段显示「发现 1 台」、识别阶段却变成「正在识别 2 台」。
+		// macOS 用的是 scanDeviceCount（按 SN 去重），两端口径必须一致。
+		identifySNs := map[string]bool{}
+		for _, addr := range targets {
+			identifySNs[m.snOf(addr)] = true
+		}
+		m.scan.Phase = fmt.Sprintf("正在识别 %d 台设备", len(identifySNs))
 		m.showFinishing = false
 		m.scanStage = "identifying"
 		m.mu.Unlock()
@@ -1021,7 +1029,15 @@ func (m *Model) scanLAN(warmHits []string) {
 		_, _, tip := m.unreachableTexts(unreach)
 		m.logf(tip)
 	}
-	m.debugf("[扫描] 结束，命中 %d 台：%s", len(found), strings.Join(found, ", "))
+	// ⚠️ **按 SN 去重**（2026-12-13）：与 USB 同台的无线地址也进了 found，
+	// 直接取长度会把同一台机器算成 2 台。与 macOS 的 scanResultCount() 同构。
+	// （界面只用 scanFound 判断"扫过了 / 有没有设备"，不显示台数，但口径必须两端一致。）
+	foundSNs := map[string]bool{}
+	for _, addr := range found {
+		foundSNs[m.snOf(addr)] = true
+	}
+	// 调试日志也按 SN 去重报台数（与界面口径一致，避免日志里一台报成两台）
+	m.debugf("[扫描] 结束，命中 %d 台（地址 %d 条）：%s", len(foundSNs), len(found), strings.Join(found, ", "))
 	// 设备栏 / 总参数 / scanFound / active 已在假识别阶段预填充好，这里什么都不用补。
 	// 收尾这一帧同时做三件事：填设备栏 → 解除探测态 → 输出「列表加入」日志，
 	// 保证 UI 与日志严格同步（预填充只建了 presence，没动显示层）。
@@ -1033,13 +1049,6 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.devices = devs
 	m.merged = m.buildMerged(devs)
 	m.dropGraceUntil = time.Now().Add(2 * time.Second) // 上屏后 2 秒宽限期，不判掉线
-	// ⚠️ **按 SN 去重**（2026-12-13）：与 USB 同台的无线地址也进了 found，
-	// 直接取长度会把同一台机器算成 2 台。与 macOS 的 scanResultCount() 同构。
-	// （界面只用它判断"扫过了 / 有没有设备"，不显示台数，但口径必须两端一致。）
-	foundSNs := map[string]bool{}
-	for _, addr := range found {
-		foundSNs[m.snOf(addr)] = true
-	}
 	m.scanFound = len(foundSNs)
 	m.redetecting = false
 	m.progressFilling = false
