@@ -148,6 +148,43 @@ type DevicePresence struct {
 
 // seedPresence 用当前设备列表把总参数建起来（链路状态 + 已知参数），
 // 让界面一显示设备就能立刻响应「选用」，不必等下一次轮询。调用方需已持锁。
+// keepRowOrder 让新列表沿用当前设备栏的行序（已存在的按原位置，新设备追加到末尾）。
+// 设备栏行序完全由 m.devices 的顺序决定，而来源不同顺序不同：
+//
+//	扫描/识别 → 按 IP 扫到的顺序；轮询 → adb devices 的顺序。
+//
+// 不统一就会"上屏第一帧一个顺序，2 秒后互换，之后才稳定"。
+// 调用方必须持有 m.mu。
+func (m *Model) keepRowOrder(list []adb.Device) []adb.Device {
+	if len(m.devices) == 0 {
+		return list
+	}
+	idx := map[string]int{}
+	for i, d := range m.devices {
+		idx[d.Serial] = i
+		if k := m.snOf(d.Serial); k != "" {
+			if _, ok := idx[k]; !ok {
+				idx[k] = i
+			}
+		}
+	}
+	rank := func(d adb.Device) int {
+		if i, ok := idx[d.Serial]; ok {
+			return i
+		}
+		if k := m.snOf(d.Serial); k != "" {
+			if i, ok := idx[k]; ok {
+				return i
+			}
+		}
+		return 1 << 30
+	}
+	out := make([]adb.Device, len(list))
+	copy(out, list)
+	sort.SliceStable(out, func(a, b int) bool { return rank(out[a]) < rank(out[b]) })
+	return out
+}
+
 func (m *Model) seedPresence(list []adb.Device) {
 	if m.presence == nil {
 		m.presence = map[string]*DevicePresence{}
@@ -876,7 +913,7 @@ func (m *Model) refreshDevices(first bool) {
 		}
 		m.debugf("[设备] 列表更新：%s", strings.Join(b, ", "))
 	}
-	m.devices = clean
+	m.devices = m.keepRowOrder(clean)
 	m.merged = m.buildMerged(clean)
 	// 目标选择：**无线优先，USB 兜底**
 	// 只要有任何一台无线在线，就把 active 指向它；

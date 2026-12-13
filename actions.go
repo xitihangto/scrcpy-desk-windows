@@ -1045,6 +1045,25 @@ func (m *Model) scanLAN(warmHits []string) {
 	for _, addr := range found {
 		devs = append(devs, adb.Device{Serial: addr, State: "device", IsUSB: !strings.Contains(addr, ":")})
 	}
+	// 行序对齐 adb devices 的顺序：上屏第一帧若按扫描序、2 秒后轮询按 adb 序，
+	// 用户会看到两行互换一次才稳定（与 macOS 同一问题）。
+	if cur, err := m.adb.Devices(); err == nil {
+		order := map[string]int{}
+		for i, d := range cur {
+			order[d.Serial] = i
+		}
+		sort.SliceStable(devs, func(a, b int) bool {
+			ra, oka := order[devs[a].Serial]
+			rb, okb := order[devs[b].Serial]
+			if !oka {
+				ra = 1 << 30
+			}
+			if !okb {
+				rb = 1 << 30
+			}
+			return ra < rb
+		})
+	}
 	m.mu.Lock()
 	m.devices = devs
 	m.merged = m.buildMerged(devs)
@@ -1094,8 +1113,9 @@ func (m *Model) unreachableList() []string {
 // 上一轮根本没有记录的地址不动（那是真·新设备，不该凭端口就进设备栏）。
 //
 // ⛔ 只走两条合法路径，**不许用 LastIP 遍历反查 SN**（见 UI_FLOW「地址 → SN 的映射」）：
-//   ① prevAlias[addr] → SN → prevPresence[SN]（上一轮已固化的地址→SN 映射）
-//   ② prevPresence[addr]（这台设备的 presence key 本身就是地址，即一直没学到 SN）
+//
+//	① prevAlias[addr] → SN → prevPresence[SN]（上一轮已固化的地址→SN 映射）
+//	② prevPresence[addr]（这台设备的 presence key 本身就是地址，即一直没学到 SN）
 func (m *Model) restoreUnreachablePresence(unreachable []string) {
 	if len(unreachable) == 0 || len(m.prevPresence) == 0 {
 		return
