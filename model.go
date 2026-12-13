@@ -808,9 +808,13 @@ func (m *Model) refreshDevices(first bool) {
 		meta := m.adb.FetchMeta(d.Serial)
 		// ⚠️ `meta.SN == ""` 永远不会成立 —— FetchMeta 读失败时会把 SN 兜底成 serial 本身
 		// （adb.Meta{SN: serial}）。「有没有真读到 SN」要看 meta.SNReal。
-		// 读失败时照样建一条记录：让 isKnownSerialLocked 认得它，
-		// 否则下一轮轮询的 C 规则会把一台在线设备当「未认识的新设备」丢掉。
-		if meta.SN == "" {
+		//
+		// ⚠️ **读不到真 SN 时不能建记录**（2026-12-13 修）：
+		// 无线设备读失败时 key 会退化成 ip:port，与同一台机器用真 SN 建的那条记录
+		// 并存 → 设备栏出现两行（一行在线的 SN 行、一行离线的地址行，SN 显示成地址本身）。
+		// C 规则那边另有 isKnownSerialLocked 按 LastIP 兜底认得它，不会被当新设备丢掉。
+		if !meta.SNReal {
+			m.debugf("[轮询] %s 读不到真 SN（SNReal=false），本轮不建记录，避免与 SN 行重复", d.Serial)
 			continue
 		}
 		kd := store.KnownDevice{

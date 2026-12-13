@@ -1113,6 +1113,29 @@ func (m *Model) restoreUnreachablePresence(unreachable []string) {
 		if m.presence[key] != nil {
 			continue // 这一轮已经重新识别出来了，别覆盖
 		}
+		// ⚠️ **同一台设备本轮已用 SN 认出来了 → 这条地址记录必须丢弃**（2026-12-13 修）：
+		// 之前某轮读不到 SN 时留下的「地址 key」记录，会在这一轮被恢复成离线行；
+		// 而同一台机器本轮已经用真 SN 重新识别成在线行 —— 两行并存，
+		// 表现就是截图里那样：一行 HUAWEI P50 在线、一行 192.168.1.12:5555 离线。
+		// ⛔ 判据只用「上一轮的地址→SN 映射」与「上一轮 presence 的 LastIP」，
+		//    **绝不用 IP 反查 SN**（铁律）—— 这里查的是本轮 presence 里已有的 key，
+		//    且只比对上一轮记录下来的 LastIP，不做新的地址→身份推断。
+		ip := strings.SplitN(addr, ":", 2)[0]
+		dupOfSN := ""
+		for k, cur := range m.presence {
+			if cur == nil || k == key {
+				continue
+			}
+			// 本轮已存在的记录里，LastIP 与这个地址相同 → 同一台机器
+			if ip != "" && cur.LastIP == ip {
+				dupOfSN = k
+				break
+			}
+		}
+		if dupOfSN != "" {
+			m.debugf("[总参数] %s 与本轮已识别的 %s 同 IP（%s），旧地址记录丢弃，不恢复离线行", key, dupOfSN, ip)
+			continue
+		}
 		cp := *st
 		cp.IsOnline = false
 		cp.HasUSB = false
@@ -1121,10 +1144,13 @@ func (m *Model) restoreUnreachablePresence(unreachable []string) {
 		m.presence[key] = &cp
 		// 地址→SN 映射一并恢复：否则下一轮轮询 snOf(addr) 退化成地址本身，
 		// 会给同一台设备再造一条 ip:port 的 presence 记录 → 设备栏出现两行。
+		// ⚠️ key 本身就是地址时**不能写**（自己映射自己等于没映射，反而让 snOf 以为学到了 SN）。
 		if m.serialAlias == nil {
 			m.serialAlias = map[string]string{}
 		}
-		m.serialAlias[addr] = key
+		if key != addr {
+			m.serialAlias[addr] = key
+		}
 		m.debugf("[总参数] %s 本轮读不到 SN，保留上一轮的离线行", key)
 	}
 	m.prevPresence = nil
