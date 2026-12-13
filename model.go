@@ -399,7 +399,7 @@ type Model struct {
 	// 这样「上次认得出、这次连不上」的设备，提示文案还能说对话。重置 App 时清空。
 	lastKnownIsTV map[string]bool
 	// 本轮扫描里「端口通但 adb 连不上 / 读不到 SN」的地址，供收尾提示用。
-	pendingUnreachable  []string
+	pendingUnreachable []string
 	// 上一轮的总参数快照（scanLAN 清空 presence / serialAlias 之前留底）。
 	// 只用来把「扫到端口但这一轮读不到 SN」的设备恢复成离线行 —— 见 restoreUnreachablePresence。
 	prevPresence        map[string]*DevicePresence
@@ -657,7 +657,9 @@ func (m *Model) dropStaleWireless(reason string) {
 	m.flush()
 }
 
-// logDiagnostics 把关键路径是否就绪写进日志，方便用户第一时间定位"缺文件"
+// logDiagnostics 把关键路径是否就绪写进日志，方便用户第一时间定位"缺文件"。
+// 只在**缺东西**时说话：一切正常就安静（与 macOS 一致 —— mac 没有「环境就绪」这条日志，
+// 启动后第一行就是探测相关的话）。
 func (m *Model) logDiagnostics() {
 	type item struct{ name, path string }
 	items := []item{
@@ -671,9 +673,7 @@ func (m *Model) logDiagnostics() {
 			m.logf("⚠️ 缺少 %s：%s", it.name, it.path)
 		}
 	}
-	if _, err := os.Stat(m.adb.Bin); err == nil {
-		m.logf("✅ 环境就绪")
-	} else {
+	if _, err := os.Stat(m.adb.Bin); err != nil {
 		m.logf("⚠️ 找不到内嵌 adb，尝试使用 PATH 里的 adb")
 	}
 }
