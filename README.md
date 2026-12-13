@@ -188,6 +188,10 @@ scripts/build.sh 0.2.8       # 交叉编译 amd64 + arm64，产出 dist/*.zip（
 
 Apache-2.0。内嵌的 scrcpy / adb 遵循各自上游许可。
 
+## 更新日志
+
+完整历史在 **[CHANGELOG.md](CHANGELOG.md)**。
+
 ## 发版
 
 **所有发布包都由 CI 构建，本地不产出发布物。**
