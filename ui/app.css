@@ -127,7 +127,12 @@ body::before {
 .card-addr.dim { opacity: .55; font-weight: 600; letter-spacing: 3px; }
 
 .card-desc { font-size: 10.5px; line-height: 1.55; color: rgba(255,255,255,.85); }
-.card-note { font-size: 10.5px; color: rgba(255,255,255,.85); margin: 6px 0 8px; }
+/* 2 号卡的「USB 设备名 + 序列号」：超出 228px 就用 … 截断，不换行。
+   ⚠️ 别和 .card-desc 一起改 —— .card-desc 是说明段落，本来就该换行。 */
+.card-note {
+  font-size: 10.5px; color: rgba(255,255,255,.85); margin: 6px 0 8px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .card-note strong { font-weight: 700; color: #fff; }
 .card-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
@@ -482,9 +487,15 @@ body::before {
 }
 
 /* ---------- 1号卡：设备具象化 ---------- */
+/* ---------- 左栏单行省略号（2026-12-13 用户定：1 号卡、2 号卡全部兜底） ----------
+   「兜底」＝名字长到一行放不下时用 … 截断，不让它换行把卡片撑高。
+   只做 1 号卡（状态卡）与 2 号卡（USB 卡）；3 号卡（画质）实测最多字的选项也不换行、
+   4 号卡（关于）内容是固定的，都不需要（用户明确）。
+   ⚠️ 卡片内容宽度 = 250 − 11×2 = 228px，超出部分靠下面这几条截断。 */
 .hero-name {
   font-size: 15px; font-weight: 700; color: #fff;
   margin-top: 4px; line-height: 1.25;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .hero-name.hero-empty { color: rgba(255,255,255,.88); font-size: 14px; }
 .hero-detail {
@@ -497,6 +508,13 @@ body::before {
   margin-top: 8px; font-size: 12px; font-weight: 600;
   color: rgba(255,255,255,.92);
   font-family: "SF Mono", Menlo, Consolas, monospace;
+  overflow: hidden;
+}
+/* 连接方式那行是「图标 + 文字」横排：图标不许被压扁，文字才截断。
+   ⛔ 两边都要给：只给 span 加省略号、不给 svg 关掉压缩，文字变长时图标会被挤成一条细线。 */
+.hero-conn > svg { flex: 0 0 auto; }
+.hero-conn > span {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .hero-hint { font-size: 10px; color: rgba(255,255,255,.75); margin-top: 6px; }
 /* 重新探测按钮：单独样式
