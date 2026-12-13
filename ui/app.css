@@ -278,6 +278,25 @@ body::before {
   gap: 8px;
   border-bottom: 1px solid var(--line);
 }
+/* ---------- 工具栏吸顶（2026-12-13 用户要求） ----------
+   只在 ≥4 台的「极客玩法」档生效：右栏内部滚动时工具栏钉在视口顶部，
+   设备行从它下面滑过去。1~3 台不滚动，**这里一条规则都不该生效**
+   （所以整块都挂在 .multi 下，保证常规用法观感与改动前逐像素一致）。
+
+   ⛔ 不透明底色 + z-index 缺一不可：
+      底色透明 → 滚过去的设备行会从工具栏里「穿过去又露头」（PENDING 十四节点名的坑）；
+      z-index 低于内容 → 行会盖在工具栏上面，等于没吸顶。
+      底色用 --bg（与页面底色相同），未滚动时看不出任何差别。 */
+.col-right.multi .toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 4;                /* 高于日志框滑块(.lscroll=3)，低于右栏自绘滑块(.rscroll=5) */
+  background: var(--bg);
+}
+/* 真的被顶住（scrollTop > 0）才加投影，标出「它是浮在内容上面的」；
+   不滚动时没有投影，避免 1~3 台以外的多设备初始态多出一道阴影 */
+.col-right.multi .toolbar.stuck { box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+
 .toolbar h1 { font-size: 13px; font-weight: 700; margin: 0; }
 .chip {
   font-size: 10px; font-weight: 700; color: var(--accent);

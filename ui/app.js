@@ -240,11 +240,22 @@ function syncRightScrollbar() {
   const bar = $("rightScroll");
   const thumb = $("rightScrollThumb");
   if (!col || !bar || !thumb) return;
+  syncToolbarStuck(col);          // 工具栏吸顶的「顶住了没有」跟右栏滚动状态走同一处
   if (!col.classList.contains("multi")) {   // ≤3 台不滚动，轨道必须藏掉
     bar.classList.add("sb-hidden");
     return;
   }
   syncScrollbar(col, bar, thumb, SB_MIN_THUMB.right);
+}
+
+// 工具栏吸顶：position: sticky 由 CSS 负责（只在 .multi 档生效），
+// 这里只负责「真的被顶住了吗」—— 顶住才加投影，1~3 台与多设备的初始态都不该有阴影。
+// 走 scroll 事件 + 每帧渲染后调用，跟右栏滚动条同一条更新链，不另起定时器。
+function syncToolbarStuck(col) {
+  const tb = document.querySelector(".toolbar");
+  if (!tb) return;
+  const stuck = col.classList.contains("multi") && col.scrollTop > 0;
+  if (tb.classList.contains("stuck") !== stuck) tb.classList.toggle("stuck", stuck);
 }
 
 // 日志框：轨道对齐日志框本体（不含上方「运行日志」标题），离右边框 2px、上下避开圆角
