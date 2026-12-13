@@ -747,12 +747,28 @@ func (m *Model) scanLAN(warmHits []string) {
 			usbMerged[sn] = true
 			m.mu.Lock()
 			m.lastKnownIsTV[addr] = meta.IsTV
+			// ⚠️ **必须固化「地址 → SN」映射**（2026-12-13 与 macOS 对齐补上）：
+			// 少了这句，这条无线地址之后 snOf() 查不到 SN，会退化成 ip:port 作 key，
+			// 同一台机器在设备栏里出现两行（在线 ip:port 行 + 离线 SN 行）。
+			if m.serialAlias == nil {
+				m.serialAlias = map[string]string{}
+			}
+			m.serialAlias[addr] = sn
 			m.mu.Unlock()
-			m.debugf("[N] %s 的 SN %s 已在 USB 集合里，不计入", addr, sn)
+			m.debugf("[N] %s 的 SN %s 已在 USB 集合里，不计入 N；但已加入上屏列表并固化地址映射", addr, sn)
 			if i, ok := usbBySN[sn]; ok {
 				lived[i].meta.LastIP = ip
-				m.logf("🔗 %s 与 USB 是同一台设备（SN %s），已合并", displayAddr(addr), sn)
 			}
+			// ⚠️ **必须也进 lived**（2026-12-13 与 macOS 对齐补上）：
+			// 上屏那一帧的数据源是 targets（来自 lived）→ found → devs。
+			// 不加的话，USB 已插线的设备上屏时只有 USB 一条，WiFi 要等 2 秒后
+			// 下一轮轮询才被带进来 —— 用户看到「WiFi 慢半拍才出现」，
+			// 违反「设备栏与卡片同一帧出现」的铁律。
+			// N 不计它（usbMerged 已标记），所以计数不受影响。
+			lived = append(lived, devInfo{serial: addr, isUSB: false, meta: store.KnownDevice{
+				Serial: sn, Brand: meta.Brand, Model: meta.Model, Market: meta.Market,
+				Android: meta.Android, LastIP: ip, IsTV: meta.IsTV}})
+			m.logf("🔗 %s 与 USB 是同一台设备（SN %s），已合并", displayAddr(addr), sn)
 		case sn != "" && wifiSNs[sn]:
 			m.debugf("[识别] %s 的 SN %s 在扫描阶段已确认过，跳过", addr, sn)
 		default:
@@ -886,10 +902,18 @@ func (m *Model) scanLAN(warmHits []string) {
 
 	// 快判据没认出电视的，趁"正在识别"这段补查一次 features（命中任一条即判定电视）
 	tvStart := time.Now()
+	// ⚠️ **同一台设备只查一次**（2026-12-13）：与 USB 同台的无线地址也会进 lived，
+	// 不去重的话同一台机器会查两遍 features，每遍最多 3 秒 —— 假识别的 1.5 秒
+	// 停留会被白白撑长。按 SN 去重，与 macOS 的「已有结论就跳过」同构。
+	tvChecked := map[string]bool{}
 	for _, d := range lived {
 		sn := d.meta.Serial
 		if sn == "" {
 			sn = d.serial
+		}
+		if tvChecked[sn] {
+			m.debugf("[电视判定] %s 与已查过的设备同 SN（%s），跳过", d.serial, sn)
+			continue
 		}
 		if _, fake := m.fakeUSBMeta(d.serial); fake {
 			// 验证用的假设备：不去真跑 adb shell
@@ -898,8 +922,10 @@ func (m *Model) scanLAN(warmHits []string) {
 		if ps, ok := m.presence[sn]; ok && ps != nil && ps.IsTV {
 			// 快判据（getprop 里的 hdmi/characteristics）已经认出来了，不用补查
 			m.debugf("[电视判定] %s 快判据命中 → TV（无需 features）", d.serial)
+			tvChecked[sn] = true
 			continue
 		}
+		tvChecked[sn] = true
 		t0 := time.Now()
 		out := m.adb.Shell(d.serial, "pm list features | grep -E 'leanback|live_tv|television'", 3*time.Second)
 		cost := time.Since(t0).Seconds()
@@ -1007,7 +1033,14 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.devices = devs
 	m.merged = m.buildMerged(devs)
 	m.dropGraceUntil = time.Now().Add(2 * time.Second) // 上屏后 2 秒宽限期，不判掉线
-	m.scanFound = len(found)
+	// ⚠️ **按 SN 去重**（2026-12-13）：与 USB 同台的无线地址也进了 found，
+	// 直接取长度会把同一台机器算成 2 台。与 macOS 的 scanResultCount() 同构。
+	// （界面只用它判断"扫过了 / 有没有设备"，不显示台数，但口径必须两端一致。）
+	foundSNs := map[string]bool{}
+	for _, addr := range found {
+		foundSNs[m.snOf(addr)] = true
+	}
+	m.scanFound = len(foundSNs)
 	m.redetecting = false
 	m.progressFilling = false
 	m.scanStage = ""
