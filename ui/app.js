@@ -526,17 +526,29 @@ function renderChip(s) {
 }
 
 let lastLogLen = -1;
+let lastLogHTML = null;
 function renderLog(s) {
   const el = $("log");
-  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
-  const hasNew = s.log.length !== lastLogLen;
-  lastLogLen = s.log.length;
   // 后端用占位符 [[TV]] / [[PHONE]] 表示设备类别，这里换成黑色 SVG（跨平台一致）
   const html = s.log.map((line) =>
     esc(line)
       .replaceAll("[[TV]]", LOG_ICON_TV)
       .replaceAll("[[PHONE]]", LOG_ICON_PHONE)
   ).join("\n");
+  // ⚠️ **内容没变就整个函数直接返回，一个字节都不碰 DOM**（2026-12-14 用户定）。
+  //
+  // 原来每次推送都 `el.innerHTML = html` 整块重建 —— 哪怕内容一模一样。
+  // 后果：用户正在选中文字（想复制长文案里那条命令）时，下一帧 DOM 被换掉、选区丢失，
+  // 表现为「能选但老跳」。僵死期间更明显：那时每轮都判僵死跳过、日志根本没变，
+  // 纯粹是白重建。
+  //
+  // ⛔ 只做「不变就不碰」，**不要加「保留选区」那种复杂处理** ——
+  // 用户无意中点了一下日志区就可能导致日志无法自动滚到最下方，反而更糟。
+  if (html === lastLogHTML) return;
+  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+  const hasNew = s.log.length !== lastLogLen;
+  lastLogLen = s.log.length;
+  lastLogHTML = html;
   el.innerHTML = html;
   if (atBottom || hasNew) el.scrollTop = el.scrollHeight;
 }

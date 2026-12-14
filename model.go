@@ -499,6 +499,29 @@ type Model struct {
 	// 轮询读到空列表就把设备全标离线，1~2 秒后才连回来（闪一下）。
 	healGraceUntil time.Time
 
+	// ——— 僵死期间记住设备栏选择（2026-12-14 用户定，改了「掉线就清选择」的铁律）———
+	//
+	// **背景**：僵死时服务根本不回应，设备被判「离线」是**假的** ——
+	// 不是设备真的走了，是 app 看不见它了。原来 `reconcileUserPickLocked` 一看手选那台
+	// 离线就清空全部标记与「最后选的那台」，等服务恢复设备回来，用户得重新选一遍。
+	// 真机实测日志：`[选择] 手选设备 FPP0221914004477 已掉线 → 清空已选标记与「最后选的那台」`。
+	//
+	// **规则**：
+	//   ① 确诊僵死那一刻（自己的 / 别人的 / 投屏中，**全都算**）拍一张选择快照
+	//   ② 僵死期间 + 恢复后宽限内**不判掉线** —— 选择对账直接跳过
+	//   ③ 服务恢复后设备回来 → 自动恢复标记与投屏目标
+	//   ④ 设备真的没回来 → 宽限期过了照旧清掉，不留孤儿标记
+	//   ⑤ 用户期间手动改选 / 取消 → 快照作废，尊重用户最新操作
+	//   ⑥ 快照**只在内存**，不落盘 —— app 重启就没了（僵死横跨重启不恢复）
+	//
+	// 快照里记的是身份（SN），与 userPicked 同一个口径。
+	stuckPickSN string
+	// 僵死快照是否还有效。用户手动改选 / 取消 / 重置 / 重新探测都会让它作废。
+	stuckPickValid bool
+	// 僵死恢复后的宽限截止时刻：这段时间内仍然不判掉线，等设备重连回来。
+	// 用时间戳不用布尔 —— 万一恢复流程卡住，宽限也会自己到期，不会永久不判掉线。
+	stuckPickHoldUntil time.Time
+
 	stopReq   bool // 用户主动停止：用来区分「手动停」和「意外中断」
 	paused    bool // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
 	hint      string
@@ -747,6 +770,8 @@ func (m *Model) Run() {
 				m.mu.Unlock()
 				if needReset {
 					m.debugf("[健康] adb server 已恢复响应")
+					// 服务活了：给一段宽限不判掉线，等设备重连回来（选择不会丢）
+					m.releaseStuckPick()
 				}
 			case adb.ServerUnresponsive:
 				m.debugf("[健康] adb server 僵死（5037 连得上但不回应 host:version）")
@@ -1147,8 +1172,17 @@ func (m *Model) refreshDevices(first bool) {
 		// ⚠️ **不写「已选」标记**（标记只属于用户手点）：只剩一台时界面上本来就不出现选择控件；
 		// 万一之后第二台上线，自动选中留下的标记会变成「有胶囊却投不了」的孤儿标记。
 		// 顺手清掉其他设备残留的标记（掉线那台的标记不会自己消失）。
+		//
+		// ⚠️ **僵死期间与恢复宽限内不许清**（2026-12-14 用户定）：
+		// 僵死时设备「离线」是假的，这里一清就把用户的选择抹掉了。
+		// 只清「真正掉线那台」的残留标记 —— 僵死期间一律不清。
+		holdPick := m.pickHoldLocked()
 		for k, st := range m.presence {
 			if st != nil && st.IsPicked {
+				if holdPick {
+					m.debugf("[选择] 僵死/宽限内，保留 %s 的已选标记（不清）", k)
+					continue
+				}
 				st.IsPicked = false
 				m.debugf("[选择] 只剩 %s 在线，清掉 %s 残留的已选标记", onlySerial, k)
 			}
@@ -1217,6 +1251,10 @@ func (m *Model) pickReconcileBlockedLocked() bool {
 // 清掉全部「已选」标记与「最后选的那台」，整体回到无人被选中的状态。
 // **绝不允许标记或投屏目标落到别的设备上。**
 //
+// ⚠️ **例外：僵死期间与恢复宽限内不判掉线**（2026-12-14 用户定，改了这条铁律）——
+// 僵死时服务根本不回应，设备「离线」是**假的**（app 看不见它，不是设备真的走了）。
+// 这时清选择等于让用户白选一遍。详见 Model 的 stuckPickSN 字段注释。
+//
 // 调用方必须已持有 m.mu。掉线判定一律交给轮询，这里不主动问 adb。
 func (m *Model) reconcileUserPickLocked() {
 	if m.userPicked == "" {
@@ -1225,6 +1263,10 @@ func (m *Model) reconcileUserPickLocked() {
 	// 扫描 / 识别 / 重新探测期间总参数正在重建，这时的"查不到"不算掉线
 	// （条件与 macOS reconcileUserPick 逐条对应：比设备栏那处多判一个「扫描中」）
 	if m.pickReconcileBlockedLocked() {
+		return
+	}
+	// 僵死期间 / 恢复宽限内不判掉线 —— 设备「离线」是假的
+	if m.pickHoldLocked() {
 		return
 	}
 	key := m.userPicked
@@ -1470,6 +1512,8 @@ func (m *Model) Handle(raw string) string {
 		}
 		m.userPicked = key
 		m.active = req.Serial
+		// 僵死期间用户自己改选了 → 僵死快照作废，恢复时**不许**拿旧的覆盖回去
+		m.invalidateStuckPickLocked("用户手动改选")
 		m.mu.Unlock()
 		// 日志里用设备名（market 优先，代号兜底），别让用户看到 IP / 序列号
 		m.logf("👆 手动选用 %s", m.nameFor(key, ""))
@@ -1486,6 +1530,8 @@ func (m *Model) Handle(raw string) string {
 		}
 		m.userPicked = ""
 		m.active = ""
+		// 僵死期间用户自己取消了 → 僵死快照作废，恢复时**不许**把选择还原回去
+		m.invalidateStuckPickLocked("用户手动取消")
 		m.mu.Unlock()
 		m.debugf("[操作] 点「已选」取消选择 → %s", key)
 		m.logf("↩️ 已取消选择，请重新选用一台设备")
@@ -1628,6 +1674,8 @@ func (m *Model) resetAll() {
 	m.prefs = store.DefaultSettings()
 	m.active = ""
 	m.userPicked = "" // 「最后选的那台」跟着清：标记已随总参数一起没了
+	// 重置 = 一切归零，僵死快照也作废（2026-12-14 用户定）
+	m.invalidateStuckPickLocked("重置 App")
 	m.devices = nil
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空，否则新设备会被当成"已存在"
 	m.rowOrder = map[string]int{}             // 行序记忆也归零（重置 = 从零开始）

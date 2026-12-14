@@ -962,6 +962,8 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.announcedKeys = map[string]bool{} // 本轮已报集合一起清空
 	m.active = ""                       // 1 号卡也清空，扫描期间显示默认状态
 	m.userPicked = ""                   // 「最后选的那台」跟着清：标记已随总参数一起没了
+	// 重新探测 = 一切重来，僵死快照也作废（2026-12-14 用户定）
+	m.invalidateStuckPickLocked("重新探测")
 	m.merged = nil
 	m.rawScanned = 0
 	m.scanShown = 0

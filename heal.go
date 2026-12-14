@@ -31,6 +31,17 @@ const serverStuckOwnGuide = "❗ adb 服务重启失败，请重启本 app 以�
 // 占用者只要不是 adb（实测是用户自己用 PowerShell 起的假服务），
 // 用户照做完全无效、端口一直被占、app 每轮都判僵死并跳过 → 表现为「界面在、设备栏永远不更新」。
 // app 其实**已经查到了**进程号和完整路径，文案里却没带上，白白浪费。
+// ⚠️ **最后一句不能说「重开本 App」**（2026-12-14 真机实测推翻）：
+// 用户手打那条命令之后**什么都没做** —— 轮询自己发现服务活了，两台设备自动重连回来
+// （还核对了序列号），投屏 / 取消 / 重新探测全部正常。日志印证：
+//
+//	[健康] 5037 占用者：查不到        ← 用户清掉了占用者
+//	[健康] adb server 已恢复响应
+//	[自动重连] 192.168.1.21:5555 成功，SN 核对通过
+//	[自动重连] 192.168.1.12:5555 成功，SN 核对通过
+//
+// 所以写「执行完不用重开本 App —— 服务一恢复，设备会自动连回来」，
+// 免得用户白重启一次（重启会丢掉设备栏的选择状态）。
 func serverStuckGuide(pid int, path string) string {
 	if pid > 0 {
 		who := path
@@ -43,7 +54,7 @@ func serverStuckGuide(pid int, path string) string {
 方法：按 Win + R，输入「cmd」，按回车打开命令提示符
 然后粘贴代码：按 Ctrl + V，再按回车执行。
 ⚠️ 代价：所有连着的安卓设备都会断开，别的正在用 adb 的程序也会断线。
-执行完重开本 App 就能恢复。`, who, pid, pid)
+执行完不用重开本 App —— 服务一恢复，设备会自动连回来。`, who, pid, pid)
 	}
 	// 查不到占用者（netstat 超时 / 没有 LISTENING 那一条）→ 没进程号可给，只能给通用命令
 	return `❗ adb 服务卡死了，无法连接设备，需清理后台。
@@ -52,7 +63,7 @@ func serverStuckGuide(pid int, path string) string {
 方法：按 Win + R，输入「cmd」，按回车打开命令提示符
 然后粘贴代码：按 Ctrl + V，再按回车执行。
 ⚠️ 代价：所有连着的安卓设备都会断开，别的正在用 adb 的程序也会断线。
-执行完重开本 App 就能恢复。`
+执行完不用重开本 App —— 服务一恢复，设备会自动连回来。`
 }
 
 // healingOrGrace 自愈是否进行中 / 是否还在自愈成功后的宽限期内。
@@ -97,6 +108,91 @@ func (m *Model) noteHealingBlocked() {
 	m.logfForce("正在恢复 adb 服务，请稍后再尝试点击")
 }
 
+// ——— 僵死期间记住设备栏选择（2026-12-14 用户定）———
+
+// stuckPickHoldDuration 服务恢复后多久之内仍然不判掉线。
+//
+// 要盖住「服务刚活、设备还在重连」那一小段：实测服务恢复后 0.3 秒内两台就自动重连回来了，
+// 但那是设备本来就在线的情况；设备要重新握手时会慢一些。给 8 秒足够宽裕。
+const stuckPickHoldDuration = 8 * time.Second
+
+// snapshotPickForStuck 确诊僵死那一刻拍一张选择快照。
+//
+// ⚠️ **自己的 / 别人的 / 投屏中，三种僵死全都算**（2026-12-14 用户明确「任何僵死」）。
+// 僵死时设备「离线」是假的 —— 服务不回应，app 看不见它，不是设备真的走了。
+//
+// 已有快照时不覆盖（僵死期间每 2 秒都会再确诊一次，不能把用户期间的手动改选冲掉）。
+func (m *Model) snapshotPickForStuck() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stuckPickValid {
+		return // 已经有快照了，别覆盖
+	}
+	if m.userPicked == "" {
+		// 本来就没人被选中 —— 记一个「有效但为空」的快照，
+		// 免得僵死期间用户手选了一台、恢复后又被当成「僵死前的选择」覆盖掉。
+		m.stuckPickSN = ""
+		m.stuckPickValid = true
+		m.debugf("[选择] 僵死确诊：当时无人被选中，记空快照")
+		return
+	}
+	m.stuckPickSN = m.userPicked
+	m.stuckPickValid = true
+	m.debugf("[选择] 僵死确诊：记住选择 %s", m.userPicked)
+}
+
+// invalidateStuckPick 用户手动改选 / 取消 / 重置 / 重新探测时调用：快照作废。
+//
+// 僵死期间用户自己动了选择，就以用户最新操作为准，恢复时**不许**再拿旧快照覆盖回去。
+func (m *Model) invalidateStuckPickLocked(why string) {
+	if !m.stuckPickValid && m.stuckPickSN == "" {
+		return
+	}
+	m.stuckPickValid = false
+	m.stuckPickSN = ""
+	m.stuckPickHoldUntil = time.Time{}
+	m.debugf("[选择] 僵死快照作废（%s）", why)
+}
+
+// pickHoldLocked 僵死期间 / 恢复宽限内 → 不判掉线（选择对账要跳过）。
+// **调用方必须已持有 m.mu。**
+func (m *Model) pickHoldLocked() bool {
+	if m.healing || m.serverStuckNotified {
+		return true
+	}
+	return !m.stuckPickHoldUntil.IsZero() && time.Now().Before(m.stuckPickHoldUntil)
+}
+
+// releaseStuckPick 服务恢复后调用：给一段宽限，宽限内不判掉线；宽限过后照旧。
+//
+// ⚠️ **不主动把选择写回去** —— 僵死期间选择根本没被清（对账被跳过了），
+// 快照只是「万一被清掉了，恢复时能还原」用的。设备回来就自然还是选中状态；
+// 设备真的没回来，宽限期过了照旧清掉，不留孤儿标记。
+func (m *Model) releaseStuckPick() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.stuckPickValid {
+		return
+	}
+	sn := m.stuckPickSN
+	// 僵死期间选择被清掉了（正常不会发生，兜底还原）
+	if sn != "" && m.userPicked == "" {
+		if st, ok := m.presence[sn]; ok && st != nil {
+			m.userPicked = sn
+			for k, s := range m.presence {
+				if s != nil {
+					s.IsPicked = (k == sn)
+				}
+			}
+			m.debugf("[选择] 服务恢复：还原僵死前的选择 %s", sn)
+		}
+	}
+	m.stuckPickValid = false
+	m.stuckPickSN = ""
+	m.stuckPickHoldUntil = time.Now().Add(stuckPickHoldDuration)
+	m.debugf("[选择] 服务恢复：%.0f 秒内不判掉线，等设备重连", stuckPickHoldDuration.Seconds())
+}
+
 // handleServerStuck 确诊僵死后的分流：
 //   - 僵死的是**别人的** server / 查不到 → 不动粗（那是越界），出长文案
 //   - 僵死的是**自己的** server：
@@ -106,6 +202,12 @@ func (m *Model) handleServerStuck() {
 	pid, path, ok := adb.PortServerOwner()
 	own := ok && samePath(path, m.adb.Bin)
 	m.debugf("[健康] 5037 占用者：%s（%s）", pathOrUnknown(path, ok), ownWord(own))
+
+	// ⚠️ **确诊僵死那一刻先拍选择快照**（2026-12-14 用户定「任何僵死都算」）：
+	// 僵死时设备「离线」是假的 —— 服务不回应，app 看不见它，不是设备真的走了。
+	// 不拍快照的话，恢复后用户得重新选一遍设备。
+	// 放在最前面：下面三条分支（投屏中 / 别人的 / 自愈）全都要覆盖。
+	m.snapshotPickForStuck()
 
 	m.mu.Lock()
 	running := m.running
@@ -253,6 +355,8 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev) {
 	m.logMuteUntil = time.Time{}
 	m.mu.Unlock()
 	m.logfForce("⚠️ adb server 成功重启，已恢复")
+	// 选择快照：给一段宽限不判掉线，等设备重连回来（2026-12-14 用户定）
+	m.releaseStuckPick()
 	// 立刻主动重连已知无线设备（复用自动重连逻辑，带 SN 核对），
 	// 不等下一轮轮询 —— 这样设备栏不会出现空窗。
 	m.retryOfflineWireless()
