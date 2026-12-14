@@ -1031,14 +1031,29 @@ func (m *Model) refreshDevices(first bool) {
 	}
 }
 
-// probingLocked 「探测流程正在进行中」—— 扫描 / 补满进度 / 识别 / 重新探测任一阶段。
+// 探测期守卫（2026-12-14）：**严格照 macOS 的基准逐条对应**。
 // **调用方必须已持有 m.mu。**
 //
-// 2026-12-14 用户定：两端必须用**同一套**判断条件。
-// 以前散落在三处各写各的（轮询跳过、掉线对账、行序分配），改一边就会漏另一边 ——
-// 这正是这几天反复返工的来源。现在统一从这里取。
-func (m *Model) probingLocked() bool {
-	return m.redetecting || m.scan.Running || m.progressFilling || m.scanStage != ""
+// macOS 那边本来就是**两组不同**的条件，win 也保持两组，不擅自"统一"：
+//
+//	① offlineRowBlockedLocked  ← mac `guard !redetecting, !identifying, !progressFilling`
+//	   设备栏补离线行 + 行序分配共用（macOS 是一处提前 return 覆盖两件事）
+//	② pickReconcileBlockedLocked ← mac `guard !scanRunning, !redetecting, !identifying, !progressFilling`
+//	   掉线对账用，比 ① 多判一个「扫描中」
+//
+// 字段对应：mac scanRunning ↔ win m.scan.Running；mac identifying ↔ win m.scanStage == "identifying"。
+// （win 的 scanStage == "scanning" / "finishing" 分别与 scan.Running / progressFilling 同时设置，
+//   所以不需要单独判，行为与 macOS 等价。）
+
+// offlineRowBlockedLocked 探测期间不补离线行、也不发行序号码。**调用方必须已持有 m.mu。**
+func (m *Model) offlineRowBlockedLocked() bool {
+	return m.redetecting || m.progressFilling || m.scanStage == "identifying"
+}
+
+// pickReconcileBlockedLocked 探测期间不做掉线对账（总参数正在重建，查不到不算掉线）。
+// **调用方必须已持有 m.mu。**
+func (m *Model) pickReconcileBlockedLocked() bool {
+	return m.scan.Running || m.redetecting || m.progressFilling || m.scanStage == "identifying"
 }
 
 // reconcileUserPickLocked 对账：用户手选的那台如果已经掉线 →
@@ -1051,7 +1066,8 @@ func (m *Model) reconcileUserPickLocked() {
 		return
 	}
 	// 扫描 / 识别 / 重新探测期间总参数正在重建，这时的"查不到"不算掉线
-	if m.probingLocked() {
+	// （条件与 macOS reconcileUserPick 逐条对应：比设备栏那处多判一个「扫描中」）
+	if m.pickReconcileBlockedLocked() {
 		return
 	}
 	key := m.userPicked
@@ -1700,8 +1716,8 @@ func (m *Model) snapshot() Snapshot {
 			onlineSNs[m.snOf(r.wifi.Serial)] = true
 		}
 	}
-	// 2026-12-14：与掉线对账、行序分配统一走 probingLocked（原来是另一套写法）
-	scanBusy := m.probingLocked()
+	// 2026-12-14：条件与 macOS 设备栏那处逐条对应（redetecting / identifying / progressFilling）
+	scanBusy := m.offlineRowBlockedLocked()
 	// 离线行之间也要按 SN 去重：同一台设备可能同时留下 "SN 作 key" 和 "ip:port 作 key"
 	// 两条离线记录，只跟在线行比会重复显示两行离线。
 	// 先遍历 key==SN 的（信息最全），再遍历其余，保证留下的是完整那条。
@@ -1803,7 +1819,7 @@ func (m *Model) snapshot() Snapshot {
 	//    压根不走行序分配；win 原来只有"补离线行"做了守卫，在线行照常走到底照常发号码。
 	//    后果：点「重新探测」时 win 会先刷一次设备列表，这个窗口里设备可能已经领到号码，
 	//    等扫描真正结束，顺序就可能与 macOS 不一致。
-	if !m.probingLocked() {
+	if !m.offlineRowBlockedLocked() {
 		for _, r := range rows {
 			id := rowIdentity(r.Key)
 			if _, ok := m.rowOrder[id]; !ok {
