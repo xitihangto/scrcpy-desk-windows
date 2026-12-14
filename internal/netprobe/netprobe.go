@@ -221,59 +221,6 @@ func ScanAll(prefixes []string, port int, progress func(done, total, hits int)) 
 	return hits
 }
 
-// ScanOnly 只做 TCP 探测、返回命中的 IP 列表，**不做任何识别**。
-// 给"僵尸网段判定"用：先拿到整段命中数，再决定要不要逐个 adb connect。
-func ScanOnly(prefix string, port int, progress func(done, total, hits int)) []string {
-	hosts := make([]string, 0, 254)
-	for i := 1; i <= 254; i++ {
-		hosts = append(hosts, prefix+"."+itoa(i))
-	}
-	var (
-		wg   sync.WaitGroup
-		mu   sync.Mutex
-		hits []string
-		done int
-	)
-	// 全部一起并发（不分批，与 macOS 一致）：信号量容量 = 地址总数，等于不限制。
-	sem := make(chan struct{}, len(hosts))
-	slowStep := demoSlowPerHost(len(hosts))
-	for _, h := range hosts {
-		// 【调试】串行 + 每地址固定延迟（由目标秒数算出），整体变慢但顺序与真实一致
-		demoSlow(slowStep)
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(ip string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			t0 := time.Now()
-			ok := portOpen(ip, port, 600*time.Millisecond)
-			cost := time.Since(t0)
-			if ok {
-				debugf("[扫描命中] %s:%d 耗时%.0fms（仅TCP可达，未验证）", ip, port, float64(cost.Milliseconds()))
-				if OnHitIP != nil {
-					OnHitIP(ip) // 【DEMO】实时回调
-				}
-			}
-			mu.Lock()
-			done++
-			d := done
-			if ok {
-				hits = append(hits, ip)
-			}
-			n := len(hits)
-			mu.Unlock()
-			if progress != nil && d%16 == 0 {
-				progress(d, len(hosts), n)
-			}
-		}(h)
-	}
-	wg.Wait()
-	if progress != nil {
-		progress(len(hosts), len(hosts), len(hits))
-	}
-	return hits
-}
-
 // ZombieThreshold 一个 /24 里命中超过这个数，判定为异常网段（VPN 隧道 / 防火墙全端口回 SYN-ACK）
 const ZombieThreshold = 200
 

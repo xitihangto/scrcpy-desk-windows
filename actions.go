@@ -16,50 +16,6 @@ import (
 
 // ---------- 无线连接 ----------
 
-func (m *Model) connectWireless() {
-	m.mu.Lock()
-	rec := m.record
-	busy, running := m.busy, m.running
-	m.mu.Unlock()
-	if running || busy || rec == nil {
-		return
-	}
-	m.setBusy(true)
-	defer m.setBusy(false)
-
-	addr := fmt.Sprintf("%s:%d", rec.IP, rec.Port)
-	m.logf("正在连接 %s …", displayAddr(addr))
-	// 启动 / 退出都已 kill-server（双保险），这里失败就失败，不再"遇错就重启 server"
-	// （那种做法会踢掉别的连接，反而是隐患；真遇到怪问题，用户重开 app 即可）。
-	if m.adb.Connect(addr) {
-		m.setHint("已连接 · "+displayAddr(addr), "ok")
-		m.logf("✅ 已连接 %s", displayAddr(addr))
-	} else {
-		m.setHint("连不上 "+displayAddr(addr)+"：确认手机解锁、和电脑在同一 Wi-Fi", "bad")
-		m.logf("❌ 连不上 %s", displayAddr(addr))
-	}
-	m.refreshDevices(false)
-	m.flush()
-}
-
-func (m *Model) disconnectWireless() {
-	m.mu.Lock()
-	busy, running := m.busy, m.running
-	rec := m.record
-	m.mu.Unlock()
-	if busy || running || rec == nil {
-		return
-	}
-	m.setBusy(true)
-	defer m.setBusy(false)
-	addr := fmt.Sprintf("%s:%d", rec.IP, rec.Port)
-	m.adb.Disconnect(addr)
-	m.logf("已断开 %s", displayAddr(addr))
-	m.setHint("已断开，点「连接」可重连", "warn")
-	m.refreshDevices(false)
-	m.flush()
-}
-
 // ---------- 插线自动探测 ----------
 
 // probeNewUSBFn 新插上的 USB 设备探测一次它的 Wi-Fi（读 IP → tcpip → connect）。
@@ -84,6 +40,91 @@ func (m *Model) nameForRaw(serial, fallback string) string {
 		return "有一台设备"
 	}
 	return fallback
+}
+
+// pinAlias 只固化「地址 → SN」映射，不动总参数。**任意线程可调** ——
+// 映射必须当场生效：下一轮轮询马上会看到这条无线地址，映射晚一步，
+// 就会用「地址」当身份新建一条空记录（名字退化成型号代号、设备栏多一行）。
+//
+// ⛔ 映射只在「连接设备并读到序列号」时写入，绝不由 IP 反查序列号。
+func (m *Model) pinAlias(sn, addr string) {
+	if sn == "" || addr == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.serialAlias == nil {
+		m.serialAlias = map[string]string{}
+	}
+	if m.serialAlias[addr] != sn {
+		m.serialAlias[addr] = sn
+		m.debugf("[身份] 固化地址→SN：%s → %s", addr, sn)
+	}
+}
+
+// markWifiOnline 无线链路连上后：把总参数里这台设备标成「有无线 + 在线」，
+// 并把同一地址的重复记录（地址 key）合并进序列号那条再删掉。
+//
+// ⚠️ 只按「地址 key 与这台设备的地址完全相同」精确匹配，⛔ 不做任何由 IP 反查 SN 的推断。
+func (m *Model) markWifiOnline(sn, addr string) {
+	if sn == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.presence == nil {
+		m.presence = map[string]*DevicePresence{}
+	}
+	if addr != "" {
+		if m.serialAlias == nil {
+			m.serialAlias = map[string]string{}
+		}
+		m.serialAlias[addr] = sn
+	}
+	st := m.presence[sn]
+	if st == nil {
+		st = &DevicePresence{}
+		m.presence[sn] = st
+	}
+	st.HasWifi = true
+	st.IsOnline = true
+	if st.Serial == "" {
+		st.Serial = sn
+	}
+	if addr != "" && st.LastIP == "" {
+		if ip := strings.SplitN(addr, ":", 2)[0]; ip != "" {
+			st.LastIP = ip
+		}
+	}
+	// 合并删除重复的地址记录（它的信息补进序列号那条）
+	if addr != "" && addr != sn {
+		if old, ok := m.presence[addr]; ok && old != nil {
+			if st.Brand == "" {
+				st.Brand = old.Brand
+			}
+			if st.Model == "" {
+				st.Model = old.Model
+			}
+			if st.Market == "" {
+				st.Market = old.Market
+			}
+			if st.Android == "" {
+				st.Android = old.Android
+			}
+			if st.Name == "" {
+				st.Name = old.Name
+			}
+			if st.LastIP == "" {
+				st.LastIP = old.LastIP
+			}
+			if old.IsTV {
+				st.IsTV = true
+			}
+			delete(m.presence, addr)
+			m.debugf("[总参数] %s 与 %s 是同一台设备，已合并删除", addr, sn)
+		}
+	}
+	m.debugf("[总参数] %s 无线已连上（%s），标记为在线", sn, addr)
 }
 
 // retryOfflineWireless 掉线无线设备自动重连（与 macOS 一致）：
@@ -135,6 +176,11 @@ func (m *Model) retryOfflineWireless() {
 				return
 			}
 			m.debugf("[自动重连] %s 成功，SN 核对通过", a)
+			// 2026-12-14 与 mac 对齐：连上并核对通过后**当场**固化映射 + 标回在线，
+			// 不能再干等下一轮轮询 —— 映射没固化时下一轮认的是地址，序列号那条永远离线，
+			// 结果就是每秒重连一次空转。
+			m.pinAlias(meta.SN, a)
+			m.markWifiOnline(meta.SN, a)
 		}(t.addr, t.sn)
 	}
 }
@@ -351,32 +397,6 @@ func (m *Model) probeNewUSBFn() {
 	go m.detectUSBFor(target)
 }
 
-// detectUSB 是按钮入口
-func (m *Model) detectUSB() {
-	m.mu.Lock()
-	var serial string
-	for _, d := range m.devices {
-		if d.IsUSB && d.Online() {
-			serial = d.Serial
-			break
-		}
-	}
-	m.mu.Unlock()
-	if serial == "" {
-		// 不再"遇错就重启 server"（启动/退出都已 kill-server 双保险；这里 kill 会踢掉别的连接）。
-		// 直接把系统侧设备状态写进日志，方便定位。
-		if pnp := adb.PnPStatus(); pnp != "" {
-			m.logf("系统侧设备状态：\n%s", pnp)
-		} else {
-			m.logf("系统侧没找到 Android/HUAWEI 相关设备（可能被其它驱动占用）")
-		}
-		m.setHint("adb 看不到手机：检查手机上「USB 调试」是否开启并已授权", "warn")
-		m.flush()
-		return
-	}
-	m.detectUSBFor(serial)
-}
-
 // detectUSBFor：从 USB 设备读 Wi-Fi IP → tcpip → connect → 写记录
 func (m *Model) detectUSBFor(serial string) {
 	m.mu.Lock()
@@ -418,6 +438,12 @@ func (m *Model) detectUSBFor(serial string) {
 		m.setHint("无线已连接，可以拔线了 · "+displayAddr(addr), "ok")
 		m.debugf("[连接] 已切到无线 %s", addr)
 		m.logf("✅ 已切到无线 %s", displayAddr(addr))
+		// 2026-12-14 与 mac 对齐：切无线成功后必须固化「地址 → SN」并标在线，
+		// 否则下一轮轮询会用地址当身份新建空记录 → 名字退化成型号代号、多出一行。
+		// SN 用的是这台 USB 设备自己的序列号（serial 参数），不是由 IP 反查。
+		sn := m.snOf(serial)
+		m.pinAlias(sn, addr)
+		m.markWifiOnline(sn, addr)
 	} else {
 		m.setHint("切无线失败，可继续用 USB 投屏", "warn")
 		m.logf("❌ connect %s 失败", displayAddr(addr))
@@ -562,10 +588,10 @@ func (m *Model) scanLAN(warmHits []string) {
 	// 行序记忆表一并清空：重新探测 = 一切重来，按新一轮上屏顺序重新排
 	m.rowOrder = map[string]int{}
 	m.rowOrderNext = 0
-	m.pendingUnreachable = nil                // 本轮「扫到端口但连不上」的地址重新收集
-	m.announcedKeys = map[string]bool{}       // 本轮已报集合一起清空
-	m.active = ""                             // 1 号卡也清空，扫描期间显示默认状态
-	m.userPicked = ""                          // 「最后选的那台」跟着清：标记已随总参数一起没了
+	m.pendingUnreachable = nil          // 本轮「扫到端口但连不上」的地址重新收集
+	m.announcedKeys = map[string]bool{} // 本轮已报集合一起清空
+	m.active = ""                       // 1 号卡也清空，扫描期间显示默认状态
+	m.userPicked = ""                   // 「最后选的那台」跟着清：标记已随总参数一起没了
 	m.merged = nil
 	m.rawScanned = 0
 	m.scanShown = 0
@@ -1360,7 +1386,6 @@ func (m *Model) startMirror() {
 	m.mu.Lock()
 	m.running = true
 	m.usbMir = isUSB
-	m.mirrorSerial = serial // 记住这次用的链路，供 Wi-Fi/USB 自动切换判断
 	m.stopReq = false
 	m.busy = false
 	m.hint = "投屏运行中，关闭投屏窗口即可结束"
@@ -1871,10 +1896,11 @@ func isCodecFailure(line string) bool {
 // （scrcpy 的日志绝大多数是程序员向的，不该出现在用户界面）
 //
 // ⛔ 2026-12-14 用户定：**连带 ERROR 的原文也不许上界面**（与 mac 同步）。
-//    以前这里有条兜底会把 `"adb push" returned with value 1`、`Server connection failed`
-//    这类原文加个 ❌ 搬上界面，用户看到的却是天书。
-//    投屏失败时用户只需要知道「投屏意外中断，请检查设备连接状况」（收尾时统一给），
-//    具体原因一律进 debug.log。
+//
+//	以前这里有条兜底会把 `"adb push" returned with value 1`、`Server connection failed`
+//	这类原文加个 ❌ 搬上界面，用户看到的却是天书。
+//	投屏失败时用户只需要知道「投屏意外中断，请检查设备连接状况」（收尾时统一给），
+//	具体原因一律进 debug.log。
 func friendlyScrcpyLine(raw, preferredName string) (string, bool) {
 	line := strings.TrimSpace(raw)
 	if line == "" {

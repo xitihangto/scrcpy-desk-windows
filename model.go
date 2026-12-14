@@ -37,19 +37,17 @@ type QualityState struct {
 }
 
 type StatusState struct {
-	Connected     bool   `json:"connected"`
-	Title         string `json:"title"` // 1号卡顶部状态："即将投屏的设备"/"多台设备在线"/"暂无设备"
-	Addr          string `json:"addr"`
-	Name          string `json:"name"` // 选中设备显示名
-	Model         string `json:"model"`
-	SN            string `json:"sn"`
-	Android       string `json:"android"`
-	IsUSB         bool   `json:"isUsb"`     // 选中设备是否走 USB
-	HasDevice     bool   `json:"hasDevice"` // 是否已选中一台设备
-	Undecided     bool   `json:"undecided"` // 多台在线但未选定
-	Dot           string `json:"dot"`       // ok/warn/none
-	CanConnect    bool   `json:"canConnect"`
-	CanDisconnect bool   `json:"canDisconnect"`
+	Connected bool   `json:"connected"`
+	Title     string `json:"title"` // 1号卡顶部状态："即将投屏的设备"/"多台设备在线"/"暂无设备"
+	Addr      string `json:"addr"`
+	Name      string `json:"name"` // 选中设备显示名
+	Model     string `json:"model"`
+	SN        string `json:"sn"`
+	Android   string `json:"android"`
+	IsUSB     bool   `json:"isUsb"`     // 选中设备是否走 USB
+	HasDevice bool   `json:"hasDevice"` // 是否已选中一台设备
+	Undecided bool   `json:"undecided"` // 多台在线但未选定
+	Dot       string `json:"dot"`       // ok/warn/none
 }
 
 type USBState struct {
@@ -419,17 +417,16 @@ type Model struct {
 	prefs  store.Settings
 	record *store.DeviceRecord
 
-	devices      []adb.Device
-	merged       []merged
-	log          []string
-	scan         ScanState
-	busy         bool
-	running      bool
-	usbMir       bool
-	mirrorSerial string                     // 投屏启动时用的 serial
-	userPicked   string                     // 用户最后手选的那台，**按 SN 记**；投屏目标只认它（2026-12-14 与 mac 对齐）
-	presence     map[string]*DevicePresence // 设备栏总状态（一切判断以它为准）
-	serialAlias  map[string]string          // 地址(ip:port) → SN 映射，只在连接设备读到 SN 时写入
+	devices     []adb.Device
+	merged      []merged
+	log         []string
+	scan        ScanState
+	busy        bool
+	running     bool
+	usbMir      bool
+	userPicked  string                     // 用户最后手选的那台，**按 SN 记**；投屏目标只认它（2026-12-14 与 mac 对齐）
+	presence    map[string]*DevicePresence // 设备栏总状态（一切判断以它为准）
+	serialAlias map[string]string          // 地址(ip:port) → SN 映射，只在连接设备读到 SN 时写入
 	// 地址（ip:port 或 USB 序列号）→ 上次识别到的「是不是电视/盒子」。
 	// 只在内存、**不落盘**；扫描清 presence / serialAlias 时不清它，
 	// 这样「上次认得出、这次连不上」的设备，提示文案还能说对话。重置 App 时清空。
@@ -453,13 +450,13 @@ type Model struct {
 	// **重新探测 / 重置 App 时清空**（一切重来）；不落盘，重启 App 自然按当次扫描顺序排。
 	rowOrder     map[string]int
 	rowOrderNext int
-	stopReq             bool            // 用户主动停止：用来区分「手动停」和「意外中断」
-	paused              bool            // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
-	hint                string
-	hintTone            string
-	notice              string
-	noticeAt            time.Time
-	scanFound           int // -1 = 还没扫过
+	stopReq      bool // 用户主动停止：用来区分「手动停」和「意外中断」
+	paused       bool // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
+	hint         string
+	hintTone     string
+	notice       string
+	noticeAt     time.Time
+	scanFound    int // -1 = 还没扫过
 	// 探测进度显示（UI 用）：真实进度写 rawScanned，显示值 scanShown 平滑追赶
 	rawScanned      int
 	scanShown       int
@@ -1065,17 +1062,6 @@ func (m *Model) reconcileUserPickLocked() {
 	m.pendingPickLog = "📴 " + m.nameFor(key, key) + " 已掉线，已自动取消选择"
 }
 
-func (m *Model) hasOnlineDevice() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, d := range m.devices {
-		if d.Online() {
-			return true
-		}
-	}
-	return false
-}
-
 func (m *Model) presenceByIP(ip string) (store.KnownDevice, bool) {
 	for _, st := range m.presence {
 		if st != nil && st.LastIP == ip && st.Serial != "" {
@@ -1244,17 +1230,6 @@ func (m *Model) Handle(raw string) string {
 			m.logf("⚠️ 前端错误：%s", msg)
 		}
 		return `{"ok":true}`
-	case "connect":
-		m.unpause()
-		go m.connectWireless()
-	case "disconnect":
-		go m.disconnectWireless()
-	case "detectUSB":
-		m.unpause()
-		go m.detectUSB()
-	case "scan":
-		m.unpause()
-		go m.scanLAN(nil)
 	case "redetect":
 		// 投屏期间禁止重新探测：会先清空设备与总参数，但 scanLAN 又被 running 拦下，
 		// 结果卡在"探测中却没有扫描"的死状态（界面 0% 不动、发现不了设备）。
@@ -1315,8 +1290,6 @@ func (m *Model) Handle(raw string) string {
 		m.resetAll()
 	case "openRepo":
 		openURL("https://github.com/xitihangto/scrcpy-desk-windows")
-	case "openLog":
-		m.openLog()
 	case "keyevent":
 		go m.sendKey(req.Key, req.Value)
 	case "rotate":
@@ -1447,12 +1420,12 @@ func (m *Model) resetAll() {
 	m.record = nil
 	m.prefs = store.DefaultSettings()
 	m.active = ""
-	m.userPicked = ""                     // 「最后选的那台」跟着清：标记已随总参数一起没了
+	m.userPicked = "" // 「最后选的那台」跟着清：标记已随总参数一起没了
 	m.devices = nil
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空，否则新设备会被当成"已存在"
-	m.rowOrder = map[string]int{}              // 行序记忆也归零（重置 = 从零开始）
+	m.rowOrder = map[string]int{}             // 行序记忆也归零（重置 = 从零开始）
 	m.rowOrderNext = 0
-	m.lastKnownIsTV = map[string]bool{}       // 设备类型记忆也归零（提示文案退回不预设类型）
+	m.lastKnownIsTV = map[string]bool{} // 设备类型记忆也归零（提示文案退回不预设类型）
 	m.pendingUnreachable = nil
 	m.merged = nil
 	m.scan = ScanState{}
@@ -1497,10 +1470,6 @@ func (m *Model) unpause() {
 		m.logf("▶️ 已恢复自动探测")
 	}
 	go m.refreshDevices(false)
-}
-
-func (m *Model) openLog() {
-	openFile(m.st.LogPath())
 }
 
 // ---------- 快照 ----------
@@ -1564,7 +1533,6 @@ func (m *Model) snapshot() Snapshot {
 		}
 		st.Title = "即将投屏的设备"
 		st.Dot = "ok"
-		st.CanDisconnect = !m.busy && !m.running
 	} else {
 		// 没有选中设备
 		if m.wifiCount() > 1 {
@@ -1575,7 +1543,6 @@ func (m *Model) snapshot() Snapshot {
 			st.Title = "暂无设备"
 			st.Dot = "none"
 		}
-		st.CanConnect = !m.busy && !m.running && !m.devicesOnline()
 	}
 
 	usb := USBState{Busy: m.busy, Present: false}
@@ -1895,16 +1862,6 @@ func (m *Model) wifiCount() int {
 	return n
 }
 
-// devicesOnline 是否有任何在线设备
-func (m *Model) devicesOnline() bool {
-	for _, d := range m.devices {
-		if d.Online() {
-			return true
-		}
-	}
-	return false
-}
-
 // pickableCount 可投屏的设备行数（在线的 USB 或 无线都算）
 func (m *Model) pickableCount() int {
 	n := 0
@@ -1914,16 +1871,6 @@ func (m *Model) pickableCount() int {
 		}
 	}
 	return n
-}
-
-func (m *Model) wifiRows() []merged {
-	var out []merged
-	for _, r := range m.merged {
-		if r.wifi != nil {
-			out = append(out, r)
-		}
-	}
-	return out
 }
 
 func qualitySummary(p store.Settings) string {

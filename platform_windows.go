@@ -11,8 +11,6 @@ import (
 
 func joinPath(parts ...string) string { return filepath.Join(parts...) }
 
-func openFile(path string) { _ = exec.Command("explorer", path).Start() }
-
 func openURL(url string) { _ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start() }
 
 // scaledWindowSize 把"逻辑尺寸"换算成当前系统 DPI 下的物理像素，
@@ -206,4 +204,3 @@ func minMaxInfoProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	}
 	return 0
 }
-

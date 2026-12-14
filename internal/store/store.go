@@ -86,41 +86,12 @@ func (s *Store) SetLogDir(dir, name string) {
 	s.mu.Unlock()
 }
 
-// UseDesktopLog 把日志文件改到桌面，方便测试时直接拖取
-func (s *Store) UseDesktopLog(name string) {
-	if dir := DesktopDir(); dir != "" {
-		s.mu.Lock()
-		s.logPath = filepath.Join(dir, name)
-		s.mu.Unlock()
-	}
-}
-
 // logTarget 返回当前日志文件路径
 func (s *Store) logTarget() string {
 	if s.logPath != "" {
 		return s.logPath
 	}
 	return s.path("last.log")
-}
-
-// DesktopDir 返回桌面目录；OneDrive 重定向的也能认
-func DesktopDir() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	candidates := []string{
-		filepath.Join(home, "Desktop"),
-		filepath.Join(home, "OneDrive", "Desktop"),
-		filepath.Join(home, "OneDrive", "桌面"),
-		filepath.Join(home, "桌面"),
-	}
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && st.IsDir() {
-			return c
-		}
-	}
-	return ""
 }
 
 // LoadSettings 读设置，缺失时返回默认值，并做一次取值收敛
@@ -216,14 +187,6 @@ func (s *Store) Log(line string) {
 	defer f.Close()
 	_, _ = f.WriteString("[" + time.Now().Format("15:04:05") + "] " + line + "\n")
 	trimLog(p)
-}
-
-// LogPath 给"打开日志"用
-func (s *Store) LogPath() string {
-	if s.logPath != "" {
-		return s.logPath
-	}
-	return s.path("last.log")
 }
 
 func trimLog(p string) {
