@@ -409,8 +409,11 @@ function renderRowsDOM(s) {
     ].join("");
     let pick = "";
     if (r.picked) {
-      // 「已选」胶囊可以点：点击 = 取消选择，回到无人被选中（悬停时外圈向外扩 1px）
-      pick = `<button class="picked-capsule" data-unpick="1" title="点击取消选择">已选</button>`;
+      // 「已选」胶囊可以点：点击 = 取消选择，回到无人被选中。
+      // 悬停时外圈向外扩 1px，且文字由「已选」变「取消」（2026-12-14 用户定）。
+      // 两个字都是两字宽，切换时胶囊宽度不变，不会跳动。
+      pick = `<button class="picked-capsule" data-unpick="1" title="点击取消选择">` +
+             `<span class="pc-normal">已选</span><span class="pc-hover">取消</span></button>`;
     } else if (r.canPick) {
       pick = `<button class="pill" data-pick="${esc(r.addr)}">选用</button>`;
     }
