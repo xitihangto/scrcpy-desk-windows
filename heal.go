@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -23,13 +24,36 @@ const serverStuckOwnGuide = "❗ adb 服务重启失败，请重启本 app 以�
 // serverStuckGuide 僵死的是**别人的** server（或查不到占用者）时的长文案。
 //
 // ⚠️ win 版是按 win 的实际情况重拟的（mac 那段是 pkill + ⌘+空格开终端，
-// 照搬会误导用户）。逻辑与 mac 完全一致：app 不越界动手，给一段通用命令让用户自己清。
-const serverStuckGuide = `❗ adb 服务卡死了，无法连接设备，需清理后台。
+// 照搬会误导用户）。逻辑与 mac 完全一致：app 不越界动手，给一段命令让用户自己清。
+//
+// ⚠️ **命令必须按实测到的进程号给**（2026-12-14 用户定 / 真机实测踩到）：
+// 原来给的是 `taskkill /F /IM adb.exe` —— 只杀进程名叫 adb.exe 的东西。
+// 占用者只要不是 adb（实测是用户自己用 PowerShell 起的假服务），
+// 用户照做完全无效、端口一直被占、app 每轮都判僵死并跳过 → 表现为「界面在、设备栏永远不更新」。
+// app 其实**已经查到了**进程号和完整路径，文案里却没带上，白白浪费。
+func serverStuckGuide(pid int, path string) string {
+	if pid > 0 {
+		who := path
+		if who == "" {
+			who = "未知程序"
+		}
+		return fmt.Sprintf(`❗ adb 服务卡死了，无法连接设备，需清理后台。
+5037 端口被「%s」占用（进程号 %d）。
+请用「命令提示符」执行如下代码：  taskkill /F /PID %d
+方法：按 Win + R，输入「cmd」，按回车打开命令提示符
+然后粘贴代码：按 Ctrl + V，再按回车执行。
+⚠️ 代价：所有连着的安卓设备都会断开，别的正在用 adb 的程序也会断线。
+执行完重开本 App 就能恢复。`, who, pid, pid)
+	}
+	// 查不到占用者（netstat 超时 / 没有 LISTENING 那一条）→ 没进程号可给，只能给通用命令
+	return `❗ adb 服务卡死了，无法连接设备，需清理后台。
+没查到是哪个程序占着 5037 端口。
 请用「命令提示符」执行如下代码：  taskkill /F /IM adb.exe
 方法：按 Win + R，输入「cmd」，按回车打开命令提示符
 然后粘贴代码：按 Ctrl + V，再按回车执行。
 ⚠️ 代价：所有连着的安卓设备都会断开，别的正在用 adb 的程序也会断线。
 执行完重开本 App 就能恢复。`
+}
 
 // healingOrGrace 自愈是否进行中 / 是否还在自愈成功后的宽限期内。
 // **在途轮询丢弃用**（SELF_HEAL.md 踩坑 5 第三条）：读完设备列表、写设备栏之前查一次。
@@ -39,25 +63,38 @@ func (m *Model) healingOrGrace() (healing bool, inGrace bool) {
 	return m.healing, time.Now().Before(m.healGraceUntil)
 }
 
+// healingNow 自愈是否进行中（调用方不持锁）。
+//
+// ⚠️ **确诊僵死那一刻起，app 内部所有会跑 adb 的后台动作都必须从这里让路**
+// （2026-12-14 用户定的 A 方案）。理由：自愈要强杀 server 再起新的，
+// 这中间 5037 是空的 / 半死的，任何一条漏网的 adb 命令都会：
+//
+//	① 读到空设备列表 → 设备栏全标离线（实测闪屏）；
+//	② adb 客户端发现没有 server 会**自己抢着起一个** → 和自愈的 start-server 撞车。
+//
+// 自愈排在这些动作后面的话，前面每一个都要白等满超时，界面就一直冻着（mac 实测 17 秒）。
+func (m *Model) healingNow() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.healing
+}
+
 // blockedByHealing 自愈期间的拦截：返回 true = 被拦下。
 //
 // ⚠️ **按钮外观不变、不禁用** —— 用户不操作的话界面完全无感地过去；
 // 万一点了，只在日志说一声，不会撞上正在重启的 server。
 // 投屏参数（画质 / 码率 / 帧率）不碰 adb，不走这里，照常可用。
 func (m *Model) blockedByHealing() bool {
-	m.mu.Lock()
-	h := m.healing
-	m.mu.Unlock()
-	if !h {
+	if !m.healingNow() {
 		return false
 	}
 	m.noteHealingBlocked()
 	return true
 }
 
-// noteHealingBlocked 任何一次"被拦下的点击"都走这里：统一文案，黄色倒三角开头。
+// noteHealingBlocked 任何一次"被拦下的点击"都走这里：统一文案（2026-12-14 用户定，不带三角）。
 func (m *Model) noteHealingBlocked() {
-	m.logfForce("⚠️ 正在恢复 adb 服务，请稍候")
+	m.logfForce("正在恢复 adb 服务，请稍后再尝试点击")
 }
 
 // handleServerStuck 确诊僵死后的分流：
@@ -77,12 +114,12 @@ func (m *Model) handleServerStuck() {
 
 	// 投屏中不自愈（自愈会掐断投屏，用户会以为是 app 抽风）
 	if running {
-		m.notifyStuck(own, "投屏中，不自愈")
+		m.notifyStuck(own, "投屏中，不自愈", pid, path)
 		return
 	}
-	// 别人的 server / 查不到 → 不碰，出长文案
+	// 别人的 server / 查不到 → 不碰，出长文案（文案带上实测到的进程号）
 	if !own {
-		m.notifyStuck(false, "别人的 server，不越界")
+		m.notifyStuck(false, "别人的 server，不越界", pid, path)
 		return
 	}
 	// 自愈上限 2 次（防止 server 起来又僵死时无限循环重启）
@@ -92,7 +129,7 @@ func (m *Model) handleServerStuck() {
 		m.serverStuckNotified = false
 		m.logMuteUntil = time.Time{}
 		m.mu.Unlock()
-		m.notifyStuck(true, "自愈已试满 2 次，放弃")
+		m.notifyStuck(true, "自愈已试满 2 次，放弃", pid, path)
 		return
 	}
 
@@ -100,10 +137,11 @@ func (m *Model) handleServerStuck() {
 	m.healAttempts++
 	attempt := m.healAttempts
 	m.healing = true
-	// 静默整个恢复过程（含随后的重连与下一轮轮询）的常规日志
+	// 静默整个恢复过程的常规日志（自愈自己的三句话走 logfForce，不受影响）。
+	// 40 秒是「万一流程卡住，静默也能自己到期」的兜底 —— 用时间戳不用开关就是为这个。
 	m.logMuteUntil = time.Now().Add(40 * time.Second)
 	m.mu.Unlock()
-	m.logfForce("检测到 adb server 异常，开始重启服务并尝试恢复…")
+	m.logfForce("⚠️ 检测到 adb server 异常，开始重启服务并尝试恢复…")
 	m.flush()
 
 	// 抓一份"已知无线设备"快照
@@ -145,8 +183,11 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev) {
 
 	// ⚠️ **必须等 5037 彻底释放**（macOS 上实测踩过）：
 	// 强杀之后立刻 start-server 会报连接被重置，端口上的残留连接还没散干净。
-	// 最多等 2 秒，每 0.2 秒查一次。
-	for i := 0; i < 10; i++ {
+	// ⚠️ **总预算 2 秒，看表算时间、不数次数**（2026-12-14 用户定）：
+	// 原来是「最多 10 次 × 每次 netstat + 0.2 秒」，netstat 一变慢，
+	// 单次 2 秒超时 × 10 次最坏就是 20 多秒，远超「等 2 秒」的本意。
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
 		if !adb.PortServerListening() {
 			break
 		}
@@ -158,19 +199,31 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev) {
 	// 期间按钮点击被 healing 拦截、设备栏冻结，用户看到的是「正在恢复 adb 服务」。
 	r := m.adb.StartServerTimeout(12 * time.Second)
 	if r != nil {
-		m.debugf("[自愈] start-server 失败：%v，放弃自愈", r)
-		m.mu.Lock()
-		m.healing = false
-		// ⚠️ 必须重置再提示：之前出过的提示是「正在恢复」，
-		// 现在情况变成「自愈失败」，不能因为发过一次就静默（用户会看不到任何说明）。
-		m.serverStuckNotified = false
-		m.logMuteUntil = time.Time{}
-		m.mu.Unlock()
-		// ⚠️ 自己的 server 一律短文案 —— 重启 app 时退出流程会把它清掉，
-		// 比让用户开命令行跑命令省事得多。
-		m.notifyStuck(true, "自愈失败")
-		m.flush()
-		return
+		// ⚠️ **报错不等于服务没起来**（2026-12-14 真机实测踩到，用户定必须做）：
+		// 强杀之后、端口还没散干净的那一小段时间里，任何一个 adb 客户端命令
+		// 都会「顺手」自己拉起一个新 server —— 自愈的 start-server 和它撞车，
+		// 自愈这边报 `failed to start daemon`，但服务其实已经被对方拉起来了。
+		// 实测表现：界面出「重启失败，请重启 app」，设备却随后正常重连、投屏也正常。
+		//
+		// 这一条兜的是 **app 外部**的干扰（用户开着 Android Studio、在终端敲了 adb）——
+		// app 内部的漏网动作已经被 healingNow 全面挡住了。
+		// 代价：只在报错时才多探测一次（1~2 秒），正常路径零开销。
+		if adb.ProbeServerHealth(2*time.Second) != adb.ServerAlive {
+			m.debugf("[自愈] start-server 失败：%v，复核确认服务确实没起，放弃自愈", r)
+			m.mu.Lock()
+			m.healing = false
+			// ⚠️ 必须重置再提示：之前出过的提示是「正在恢复」，
+			// 现在情况变成「自愈失败」，不能因为发过一次就静默（用户会看不到任何说明）。
+			m.serverStuckNotified = false
+			m.logMuteUntil = time.Time{}
+			m.mu.Unlock()
+			// ⚠️ 自己的 server 一律短文案 —— 重启 app 时退出流程会把它清掉，
+			// 比让用户开命令行跑命令省事得多。
+			m.notifyStuck(true, "自愈失败", pid, "")
+			m.flush()
+			return
+		}
+		m.debugf("[自愈] start-server 报错（%v），但复核探测显示服务已活，按成功继续", r)
 	}
 	m.debugf("[自愈] start-server 成功，等 USB 重新枚举")
 
@@ -194,13 +247,12 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev) {
 	m.healing = false
 	m.serverStuckNotified = false
 	m.healGraceUntil = time.Now().Add(2 * time.Second)
+	// ⚠️ **恢复提示一出，静默立刻清零**（2026-12-14 用户定）：
+	// 恢复后不再静默任何东西 —— 投屏日志、任何 log 都必须直接恢复显示。
+	// 恢复后那 2 秒宽限（轮询跳过、设备栏保持上一帧）负责兜住闪屏，不是靠静默。
+	m.logMuteUntil = time.Time{}
 	m.mu.Unlock()
-	m.logfForce("adb server 成功重启，已恢复")
-	// 静默再延 15 秒：盖住随后的重连与下一轮轮询（它们会重复报
-	// 「检测到 WiFi / 检测到 USB / 有线兜底」，用户看着像出问题了）
-	m.mu.Lock()
-	m.logMuteUntil = time.Now().Add(15 * time.Second)
-	m.mu.Unlock()
+	m.logfForce("⚠️ adb server 成功重启，已恢复")
 	// 立刻主动重连已知无线设备（复用自动重连逻辑，带 SN 核对），
 	// 不等下一轮轮询 —— 这样设备栏不会出现空窗。
 	m.retryOfflineWireless()
@@ -208,7 +260,7 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev) {
 }
 
 // notifyStuck 出僵死提示（每次僵死只出一次，服务恢复后重置）
-func (m *Model) notifyStuck(own bool, reason string) {
+func (m *Model) notifyStuck(own bool, reason string, ownerPID int, ownerPath string) {
 	m.mu.Lock()
 	if m.serverStuckNotified {
 		m.mu.Unlock()
@@ -220,7 +272,7 @@ func (m *Model) notifyStuck(own bool, reason string) {
 	if own {
 		m.logfForce("%s", serverStuckOwnGuide)
 	} else {
-		m.logfForce("%s", serverStuckGuide)
+		m.logfForce("%s", serverStuckGuide(ownerPID, ownerPath))
 	}
 	m.flush()
 }

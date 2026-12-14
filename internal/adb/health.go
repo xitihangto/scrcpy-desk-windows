@@ -1,6 +1,7 @@
 package adb
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os/exec"
@@ -8,6 +9,27 @@ import (
 	"strings"
 	"time"
 )
+
+// 自愈路径上那 4 个外部命令的超时（2026-12-14 用户定）。
+//
+// ⚠️ 这几个命令原来**没有超时**：一旦挂住，自愈就停在半路，界面一直冻在「正在恢复 adb 服务」。
+// 正常耗时实测：netstat / taskkill / tasklist 都在 100~200 毫秒；
+// powershell 光启动就要 1~2 秒，性能差的机器更慢，所以给到 5 秒。
+const (
+	timeoutNetstat    = 2 * time.Second
+	timeoutTaskkill   = 2 * time.Second
+	timeoutTasklist   = 2 * time.Second
+	timeoutPowerShell = 5 * time.Second
+)
+
+// runCmd 带超时的外部命令。超时后进程会被直接结束（CommandContext 的行为）。
+func runCmd(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	hideWindow(cmd)
+	return cmd.Output()
+}
 
 // ServerHealth adb server 的三种状态（2026-12-14 与 macOS 对齐）。
 //
@@ -129,9 +151,7 @@ func PortServerOwner() (pid int, path string, ok bool) {
 //
 // 只认 LISTENING 那一条（别的状态是已建立的连接，不是占用者）。
 func portOwnerPID() (int, bool) {
-	cmd := exec.Command("netstat", "-ano")
-	hideWindow(cmd)
-	out, err := cmd.Output()
+	out, err := runCmd(timeoutNetstat, "netstat", "-ano")
 	if err != nil {
 		return 0, false
 	}
@@ -169,9 +189,7 @@ func portOwnerPID() (int, bool) {
 // Android Studio 的 adb 进程名一模一样）。
 func processImagePath(pid int) string {
 	ps := fmt.Sprintf("(Get-Process -Id %d -ErrorAction SilentlyContinue).Path", pid)
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
-	hideWindow(cmd)
-	out, err := cmd.Output()
+	out, err := runCmd(timeoutPowerShell, "powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
 	if err != nil {
 		return ""
 	}
@@ -180,7 +198,6 @@ func processImagePath(pid int) string {
 
 // KillProcess 强杀一个进程（自愈用：按进程号杀，不依赖命令行文本）。
 func KillProcess(pid int) bool {
-	cmd := exec.Command("taskkill", "/F", "/PID", strconv.Itoa(pid))
-	hideWindow(cmd)
-	return cmd.Run() == nil
+	_, err := runCmd(timeoutTaskkill, "taskkill", "/F", "/PID", strconv.Itoa(pid))
+	return err == nil
 }

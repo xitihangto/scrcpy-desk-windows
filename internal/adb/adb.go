@@ -310,16 +310,12 @@ func (c Client) KillServerHard() {
 	}
 	// 只杀我们自己目录下的 adb.exe，避免波及 Android Studio 等其它工具
 	ps := `Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*ScrcpyDesk*' } | Stop-Process -Force`
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
-	hideWindow(cmd)
-	_ = cmd.Run()
+	_, _ = runCmd(timeoutPowerShell, "powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
 }
 
 // adbStillRunning 用 tasklist 快速判断（比 PowerShell 快一个数量级）
 func adbStillRunning() bool {
-	cmd := exec.Command("tasklist", "/FI", "IMAGENAME eq adb.exe", "/NH")
-	hideWindow(cmd)
-	out, err := cmd.Output()
+	out, err := runCmd(timeoutTasklist, "tasklist", "/FI", "IMAGENAME eq adb.exe", "/NH")
 	if err != nil {
 		return false
 	}

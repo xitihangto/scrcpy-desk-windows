@@ -184,6 +184,12 @@ func (m *Model) retryOfflineWireless() {
 		m.mu.Unlock()
 		return
 	}
+	// ⚠️ 自愈期间不重连（2026-12-14 用户定的 A 方案）：自愈自己会连，
+	// 这里再连一次就是和它抢 5037（adb 客户端还会顺手起 server）。
+	if m.healing {
+		m.mu.Unlock()
+		return
+	}
 	type target struct{ addr, sn string }
 	var addrs []target
 	for key, st := range m.presence {
@@ -246,6 +252,11 @@ func (m *Model) retryOfflineWireless() {
 // 必须在轮询里、C 规则过滤**之前**调用。
 func (m *Model) adoptWirelessBySN(list []adb.Device) {
 	m.mu.Lock()
+	// ⚠️ 自愈期间不认领（2026-12-14 用户定的 A 方案）：认领要读序列号 = 打 adb。
+	if m.healing {
+		m.mu.Unlock()
+		return
+	}
 	var candidates []string
 	for _, d := range list {
 		if d.IsUSB || !d.Online() || !strings.Contains(d.Serial, ":") {
@@ -328,6 +339,12 @@ func (m *Model) reviveOfflineByScan() {
 	}
 	// ⚠️ 服务僵死时别白等（mac 同）
 	if m.serverStuckNotified {
+		m.mu.Unlock()
+		return
+	}
+	// ⚠️ 自愈期间不扫（2026-12-14 用户定的 A 方案）：扫到地址就会去 connect，
+	// 等于和自愈抢 5037。
+	if m.healing {
 		m.mu.Unlock()
 		return
 	}
@@ -451,6 +468,13 @@ func (m *Model) adoptRevivedAddr(ip string, port int) {
 		m.mu.Unlock()
 		return
 	}
+	// ⚠️ 自愈期间不处理（2026-12-14 用户定的 A 方案）：
+	// 这个 worker 是常驻的，扫描交上来的地址可能在自愈开始前就排进队列了，
+	// 自愈期间照做就是 connect + getprop，和自愈抢 5037。
+	if m.healing {
+		m.mu.Unlock()
+		return
+	}
 	stillOrphan := false
 	for _, st := range m.presence {
 		if st != nil && !st.IsOnline && st.LastIP == "" {
@@ -520,6 +544,12 @@ func (m *Model) probeNewUSBFn() {
 	m.mu.Lock()
 	// 扫描 / 识别 / 重新探测期间不跑变化检测（那时设备状态还没确定）
 	if m.busy || m.running || m.redetecting || m.progressFilling || m.scan.Running || m.scanStage == "identifying" {
+		m.mu.Unlock()
+		return
+	}
+	// ⚠️ 自愈期间不跑（2026-12-14 用户定的 A 方案）：它会读 adb 列表，
+	// 半死的 server 会让所有设备被标离线。
+	if m.healing {
 		m.mu.Unlock()
 		return
 	}
@@ -732,6 +762,11 @@ func (m *Model) probeNewUSBFn() {
 func (m *Model) detectUSBFor(serial string) {
 	m.mu.Lock()
 	if m.busy || m.running {
+		m.mu.Unlock()
+		return
+	}
+	// ⚠️ 自愈期间不跑（2026-12-14 用户定的 A 方案）：tcpip + connect 都要打 adb。
+	if m.healing {
 		m.mu.Unlock()
 		return
 	}

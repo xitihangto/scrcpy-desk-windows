@@ -721,6 +721,13 @@ func (m *Model) Run() {
 			if skip {
 				continue
 			}
+			// ⚠️ **自愈期间整轮让路**（2026-12-14 用户定的 A 方案）：
+			// 确诊僵死那一刻起，app 内部所有会跑 adb 的动作一律停掉，只做自愈。
+			// 健康探测本身不是 adb 命令（直连 socket），但自愈期间跑它没意义，
+			// 而且后面每一句都是 adb —— 直接整轮跳过，设备栏保持上一帧。
+			if m.healingNow() {
+				continue
+			}
 			// adb server 健康探测**放在最前面**（SELF_HEAL.md 第二节，mac 同）：
 			// 服务僵死时下面的 adb devices 要白等满 5 秒超时，探测放后面就得多等 5 秒。
 			// 放最前面，僵死后 1~3 秒就能确诊并提示（轮询间隔 0~2 秒 + 探测 1 秒）。
@@ -905,6 +912,13 @@ func (m *Model) refreshDevices(first bool) {
 	m.mu.Unlock()
 	if paused {
 		return // 重置后暂停自动轮询，等用户手动扫描/连接
+	}
+	// ⚠️ 自愈期间绝不读 adb（2026-12-14 用户定的 A 方案）：
+	// server 正在被强杀 / 刚起，读到的会是空列表 → 设备栏全离线闪一下。
+	// 轮询已经整轮让路了，这里挡的是从别的入口漏进来的调用（投屏结束、恢复探测等）。
+	if m.healingNow() {
+		m.debugf("[设备] 自愈进行中，跳过本次刷新")
+		return
 	}
 	list, err := m.adb.Devices()
 	if err != nil {
