@@ -29,6 +29,11 @@ type Device struct {
 	Model   string // adb 报的机型（ABR_AL00）
 	Product string // ABR-AL00
 	Device  string // HWABR-Q
+	// Placeholder **握手占位记录**（2026-12-14 与 mac 对齐）：设备整条从 adb 列表消失、
+	// 但 USB 总线上还在（正在重新握手）时，为了让设备栏 / 1 号卡继续按在场渲染而补的一条假记录。
+	// ⚠️ 它**不是 adb 报的**，掉线判定必须跳过它 —— 否则真拔线时下一轮会被它骗过去，
+	// 永远判不出掉线（mac 那边判定读的是当轮原始列表，所以没这个问题）。
+	Placeholder bool
 }
 
 // Online 是否可用
