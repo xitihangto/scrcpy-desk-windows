@@ -616,10 +616,8 @@ body::before {
   pointer-events: none;
 }
 .picked-capsule:hover::after { opacity: 1; }
-/* 悬停时文字由「已选」变「取消」（2026-12-14 用户定）。两个字同宽，胶囊宽度不变。 */
-.picked-capsule .pc-hover { display: none; }
-.picked-capsule:hover .pc-normal { display: none; }
-.picked-capsule:hover .pc-hover { display: inline; }
+/* ⚠️ 文字恒为「已选」，**不要**再加悬停换字的规则（2026-12-14 用户定：体验不好）。
+   悬停提示只有两样：上面那圈外扩 1px + 浏览器原生的 title 冒泡。 */
 /* 2px 彩色流转边框：用伪元素 conic-gradient 旋转 */
 .picked-capsule::before {
   content: "";
