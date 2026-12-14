@@ -116,12 +116,14 @@ func (m *Model) noteHealingBlocked() {
 // 但那是设备本来就在线的情况；设备要重新握手时会慢一些。给 8 秒足够宽裕。
 const stuckPickHoldDuration = 8 * time.Second
 
-// snapshotPickForStuck 确诊僵死那一刻拍一张选择快照。
+// snapshotPickForStuck 真自愈开始那一刻拍一张选择快照。
 //
-// ⚠️ **自己的 / 别人的 / 投屏中，三种僵死全都算**（2026-12-14 用户明确「任何僵死」）。
-// 僵死时设备「离线」是假的 —— 服务不回应，app 看不见它，不是设备真的走了。
+// ⚠️ **只有真自愈才拍**（2026-12-14 用户定）：真自愈要尽量无打扰 ——
+// app 自己就能恢复，不该让用户重选设备。「别人的 server」和「投屏中」不在此列：
+// 前者本来就要用户自己开终端清理（用户干预型操作，做完再选一次没关系），
+// 后者投屏已经被掐断、用户必然要重新操作。
 //
-// 已有快照时不覆盖（僵死期间每 2 秒都会再确诊一次，不能把用户期间的手动改选冲掉）。
+// 已有快照时不覆盖（自愈期间每 2 秒都会再确诊一次，不能把用户期间的手动改选冲掉）。
 func (m *Model) snapshotPickForStuck() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -154,10 +156,15 @@ func (m *Model) invalidateStuckPickLocked(why string) {
 	m.debugf("[选择] 僵死快照作废（%s）", why)
 }
 
-// pickHoldLocked 僵死期间 / 恢复宽限内 → 不判掉线（选择对账要跳过）。
+// pickHoldLocked 自愈中 / 恢复宽限内 → 不判掉线（选择对账要跳过）。
 // **调用方必须已持有 m.mu。**
+//
+// ⚠️ **只保护真自愈**（2026-12-14 用户定）：
+// 「别人的 server」僵死**不在保护范围内** —— 那种情况本来就要用户自己开终端清理，
+// 属于用户干预型操作，做完让他再选一次设备也没关系。
+// 真自愈则要尽量无打扰：app 自己就能恢复，用户不该被要求重选。
 func (m *Model) pickHoldLocked() bool {
-	if m.healing || m.serverStuckNotified {
+	if m.healing {
 		return true
 	}
 	return !m.stuckPickHoldUntil.IsZero() && time.Now().Before(m.stuckPickHoldUntil)
@@ -203,12 +210,6 @@ func (m *Model) handleServerStuck() {
 	own := ok && samePath(path, m.adb.Bin)
 	m.debugf("[健康] 5037 占用者：%s（%s）", pathOrUnknown(path, ok), ownWord(own))
 
-	// ⚠️ **确诊僵死那一刻先拍选择快照**（2026-12-14 用户定「任何僵死都算」）：
-	// 僵死时设备「离线」是假的 —— 服务不回应，app 看不见它，不是设备真的走了。
-	// 不拍快照的话，恢复后用户得重新选一遍设备。
-	// 放在最前面：下面三条分支（投屏中 / 别人的 / 自愈）全都要覆盖。
-	m.snapshotPickForStuck()
-
 	m.mu.Lock()
 	running := m.running
 	attempts := m.healAttempts
@@ -234,6 +235,12 @@ func (m *Model) handleServerStuck() {
 		m.notifyStuck(true, "自愈已试满 2 次，放弃", pid, path)
 		return
 	}
+
+	// ⚠️ **只有真自愈才拍选择快照**（2026-12-14 用户定）：
+	// 真自愈要尽量无打扰 —— app 自己就能恢复，不该让用户重选设备。
+	// 「别人的 server」和「投屏中」不在此列：前者本来就要用户自己开终端清理
+	// （用户干预型操作，做完再选一次没关系），后者投屏已经被掐断、用户必然要重新操作。
+	m.snapshotPickForStuck()
 
 	m.mu.Lock()
 	m.healAttempts++
