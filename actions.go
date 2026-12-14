@@ -559,6 +559,9 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.prevAlias = m.serialAlias
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空（重新探测/扫描期间）
 	m.serialAlias = map[string]string{}       // 地址→SN 映射同步清空（重新探测 = 从零开始）
+	// 行序记忆表一并清空：重新探测 = 一切重来，按新一轮上屏顺序重新排
+	m.rowOrder = map[string]int{}
+	m.rowOrderNext = 0
 	m.pendingUnreachable = nil                // 本轮「扫到端口但连不上」的地址重新收集
 	m.announcedKeys = map[string]bool{}       // 本轮已报集合一起清空
 	m.active = ""                             // 1 号卡也清空，扫描期间显示默认状态

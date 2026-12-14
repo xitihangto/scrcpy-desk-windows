@@ -446,6 +446,13 @@ type Model struct {
 	lastErrorWasCodec   bool            // 最近一条错误是否来自编码器创建失败
 	pendingPresenceLogs []string        // seedPresence 暂存的日志，解锁后统一输出
 	pendingPickLog      string          // reconcileUserPickLocked 暂存的日志，解锁后统一输出
+	// 行序记忆表：身份（SN）→ 这台设备**第一次出现在设备栏**时拿到的序号。
+	// 2026-12-14 用户定：设备一旦上屏就固定位置 —— 掉线、恢复都不许换位，
+	// 界面上只是右侧状态变「离线」。原来掉线的设备会被补到末尾，恢复后也回不去原位。
+	// 记忆表里没有的（真正的新设备，如新插的纯 USB）→ 追加到最后。
+	// **重新探测 / 重置 App 时清空**（一切重来）；不落盘，重启 App 自然按当次扫描顺序排。
+	rowOrder     map[string]int
+	rowOrderNext int
 	stopReq             bool            // 用户主动停止：用来区分「手动停」和「意外中断」
 	paused              bool            // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
 	hint                string
@@ -1443,6 +1450,8 @@ func (m *Model) resetAll() {
 	m.userPicked = ""                     // 「最后选的那台」跟着清：标记已随总参数一起没了
 	m.devices = nil
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空，否则新设备会被当成"已存在"
+	m.rowOrder = map[string]int{}              // 行序记忆也归零（重置 = 从零开始）
+	m.rowOrderNext = 0
 	m.lastKnownIsTV = map[string]bool{}       // 设备类型记忆也归零（提示文案退回不预设类型）
 	m.pendingUnreachable = nil
 	m.merged = nil
@@ -1794,6 +1803,31 @@ func (m *Model) snapshot() Snapshot {
 			appendOffline(key, st)
 		}
 	}
+
+	// ---- 行序固定：设备一旦上屏就不许换位（2026-12-14 用户定）----
+	// 身份只认 SN；这里只是把总参数里这条记录自己记着的 Serial 读出来，
+	// 好让「先用地址当身份、后学到真 SN」的同一台设备共用同一个序号 ——
+	// ⛔ 不做任何「由地址反查 SN」的推断。
+	rowIdentity := func(key string) string {
+		if st, ok := m.presence[key]; ok && st != nil && st.Serial != "" {
+			return st.Serial
+		}
+		return key
+	}
+	for _, r := range rows {
+		id := rowIdentity(r.Key)
+		if _, ok := m.rowOrder[id]; !ok {
+			if m.rowOrder == nil {
+				m.rowOrder = map[string]int{}
+			}
+			m.rowOrder[id] = m.rowOrderNext
+			m.rowOrderNext++
+			m.debugf("[行序] %s 首次上屏，序号 %d", id, m.rowOrder[id])
+		}
+	}
+	sort.SliceStable(rows, func(a, b int) bool {
+		return m.rowOrder[rowIdentity(rows[a].Key)] < m.rowOrder[rowIdentity(rows[b].Key)]
+	})
 
 	// ---- 局域网分组：纯无线设备列表（在线优先） ----
 	var lanRows []LanRow
