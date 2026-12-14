@@ -147,50 +147,6 @@ type DevicePresence struct {
 
 // seedPresence 用当前设备列表把总参数建起来（链路状态 + 已知参数），
 // 让界面一显示设备就能立刻响应「选用」，不必等下一次轮询。调用方需已持锁。
-// withHandshakingPlaceholders 给「总参数说在线、但 adb 列表里整条没有」的 USB 设备
-// 补一条握手占位记录，让设备栏 / 1 号卡 / 选用按钮继续按在场渲染。
-//
-// ⚠️ **判定和渲染必须一致**（2026-12-14 本轮最大教训，mac 上先踩过）：
-// 设备整条从 adb 列表消失的那几秒，总参数靠 USB 总线探测判「握手中，不判掉线」，
-// 但界面读的是 adb 列表 —— 只改判定、不补占位，界面照样补一条红色「设备离线」行，
-// 1 号卡也闪「暂无设备」。
-// ⛔ 投屏目标仍然只认真在线的设备（握手那几秒点投屏会失败，是客观事实）。
-// 调用方必须持有 m.mu。
-func (m *Model) withHandshakingPlaceholders(list []adb.Device) []adb.Device {
-	out := make([]adb.Device, 0, len(list))
-	out = append(out, list...)
-	for key, st := range m.presence {
-		if st == nil || !st.IsOnline || !st.HasUSB {
-			continue
-		}
-		if m.pendingIdentify[key] { // 待识别的先不补占位
-			continue
-		}
-		sn := st.Serial
-		if sn == "" {
-			sn = key
-		}
-		if sn == "" || strings.Contains(sn, ":") { // 无线设备不套这套
-			continue
-		}
-		found := false
-		for _, d := range list {
-			if d.Serial == sn || m.snOf(d.Serial) == key {
-				found = true
-				break
-			}
-		}
-		if found {
-			continue
-		}
-		// state 用 authorizing：adb.Handshaking() 认这个状态，下游一律按「在场」渲染。
-		// Placeholder 标记必须打上 —— 掉线判定要跳过它，否则真拔线永远判不出来。
-		out = append(out, adb.Device{Serial: sn, State: "authorizing", Model: st.Model, IsUSB: true, Placeholder: true})
-		m.debugf("[握手占位] %s 总参数在线但 adb 列表里没有 → 补占位记录", sn)
-	}
-	return out
-}
-
 // keepRowOrder 让新列表沿用当前设备栏的行序（已存在的按原位置，新设备追加到末尾）。
 // 设备栏行序完全由 m.devices 的顺序决定，而来源不同顺序不同：
 //
@@ -1234,8 +1190,8 @@ func (m *Model) refreshDevices(first bool) {
 		}
 		shown = append(shown, d)
 	}
-	m.devices = m.keepRowOrder(m.withHandshakingPlaceholders(shown))
-	m.merged = m.buildMerged(m.withHandshakingPlaceholders(shown))
+	m.devices = m.keepRowOrder(shown)
+	m.merged = m.buildMerged(shown)
 	m.logRowSnapshotLocked()
 	// 目标选择：**无线优先，USB 兜底**
 	// 只要有任何一台无线在线，就把 active 指向它；

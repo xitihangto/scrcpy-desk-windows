@@ -600,11 +600,6 @@ func (m *Model) probeNewUSBFn() {
 	wifiKeys := map[string]bool{}
 	wifiIPs := map[string]string{}
 	for _, d := range m.devices {
-		// ⚠️ 握手占位记录**不是 adb 报的**，只是为了让界面继续按在场渲染。
-		// 掉线判定必须跳过它 —— 否则真拔线时下一轮会被它骗过去，永远判不出掉线。
-		if d.Placeholder {
-			continue
-		}
 		// 握手中的 USB 设备也算「在场」（2026-12-14 与 mac 对齐）：持续握手就持续在线
 		if !d.Online() && !d.Handshaking() {
 			continue
@@ -708,26 +703,6 @@ func (m *Model) probeNewUSBFn() {
 					continue
 				}
 			}
-		}
-		// USB 设备整条从 adb 里不见了：问系统总线。
-		// 总线上还在 → 手机只是在重新握手，**不判掉线**（用户定：持续握手就持续在线）；
-		// 总线上没了 → 真的拔线了，照常判掉线。
-		// ⚠️ 重新枚举的那一瞬间设备会短暂从总线也消失，跟真拔线在探测上一模一样，
-		//    所以判掉线前当场复核几次（见 adb.USBOnBusWithRecheck）—— 这是「当场复核」，
-		//    不是握手时间窗口：真拔线时三次都不在，照常判掉线。
-		// ⛔ 无线设备不套这套：无线掉线有端口探测兜底。
-		sn := st.Serial
-		if sn == "" {
-			sn = key
-		}
-		if (st.HasUSB || !strings.Contains(key, ":")) && !strings.Contains(sn, ":") {
-			if adb.USBOnBusWithRecheck(sn) {
-				st.IsOnline = true
-				st.HasUSB = true
-				m.debugf("[总参数] %s adb 里不见了，但 USB 总线上还在 → 握手中，不判掉线", key)
-				continue
-			}
-			m.debugf("[总参数] %s 总线复核 3 次都不在 → 按真拔线处理", sn)
 		}
 		if st.IsOnline || st.HasUSB || st.HasWifi {
 			st.IsOnline = false
