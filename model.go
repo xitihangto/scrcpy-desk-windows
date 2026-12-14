@@ -461,14 +461,6 @@ type Model struct {
 	// 放行那一刻行与「列表加入」日志同一帧出。
 	pendingIdentify map[string]bool
 
-	// ——— USB 物理插拔提示（2026-12-14 与 mac 的 trackUSBOnBus 对齐）———
-	// 只用来在界面日志里说一句「物理接入 / 物理移除」，**不参与任何判定**。
-	// ⚠️ 查询要起 powershell（1~2 秒），所以必须异步跑、绝不能卡轮询；
-	//    掉线判定仍然只看 adb 列表（快），与这个查询无关。
-	lastUSBProbedSN  string // 上一次盯的那台 USB 设备（换设备就重建基线）
-	lastUSBOnBus     *bool  // 上一次查到的总线状态；nil = 基线还没建立，不报变化
-	busQueryInFlight bool   // 上一轮查询还没回来就别再起一轮
-
 	// 设备栏信息快照（调试用）：行内容变了才打一行，避免每 2 秒刷屏。
 	lastRowSignature string
 	// 行序记忆表：身份（SN）→ 这台设备**第一次出现在设备栏**时拿到的序号。
@@ -1207,9 +1199,6 @@ func (m *Model) refreshDevices(first bool) {
 	if m.running && len(clean) == 0 {
 		m.logf("⚠️ 投屏中 adb 设备列表变空（USB 也掉了）—— 此时不是 app 主动断开")
 	}
-	// USB 物理插拔提示（与 mac 的 trackUSBOnBus 对齐）：只出提示，不参与判定；
-	// 内部异步跑 powershell，不卡轮询。
-	m.trackUSBOnBus()
 	// 目标选择：**无线优先，USB 兜底**
 	// 只要有任何一台无线在线，就把 active 指向它；
 	// 只有完全没有无线时，才用 USB 的序列号。
@@ -1454,68 +1443,6 @@ func (m *Model) displayName(d adb.Device) string {
 		return strings.ReplaceAll(d.Model, "_", "-")
 	}
 	return d.Serial
-}
-
-// trackUSBOnBus 盯住系统 USB 总线，变化时在界面日志里说一句「物理接入 / 物理移除」
-// （2026-12-14 与 mac 的 trackUSBOnBus 对齐）。
-//
-// ⚠️ **只出提示，不参与任何判定**：掉线判定仍然只看 adb 列表（快）。
-//
-//	查询要起 powershell（1~2 秒），所以**异步跑**，绝不卡 2 秒轮询。
-//
-// ⛔ 查不到（命令失败 / 超时）就当这次不可信、直接跳过 —— 「查不到」不等于「不在总线上」。
-// 调用方必须已持有 m.mu（只取状态，不在这里跑命令）。
-func (m *Model) trackUSBOnBus() {
-	if m.busQueryInFlight {
-		return // 上一轮还没回来，别叠
-	}
-	// 只认「当前真的通过 USB 连着」的设备（与 mac 一致：不用字典兜底，避免把电视 SN 当手机）
-	usbSN := ""
-	for _, d := range m.devices {
-		if d.IsUSB && d.Online() {
-			usbSN = d.Serial
-			break
-		}
-	}
-	if usbSN == "" {
-		return
-	}
-	// SN 变了（换设备）就重建基线，避免拿旧基线比对造成假变化
-	if usbSN != m.lastUSBProbedSN {
-		m.lastUSBProbedSN = usbSN
-		m.lastUSBOnBus = nil
-	}
-	sn := usbSN
-	last := m.lastUSBOnBus
-	m.busQueryInFlight = true
-
-	go func() {
-		onBus, ok := adb.USBSerialOnBus(sn)
-		m.mu.Lock()
-		m.busQueryInFlight = false
-		if !ok {
-			m.mu.Unlock()
-			return // 查不到就不动基线，等下次
-		}
-		// 期间换设备了 → 这轮结果作废
-		if m.lastUSBProbedSN != sn {
-			m.mu.Unlock()
-			return
-		}
-		m.lastUSBOnBus = &onBus
-		changed := last != nil && *last != onBus
-		m.mu.Unlock()
-		if !changed {
-			return
-		}
-		if onBus {
-			m.logf("🔌 USB 物理接入（系统总线已枚举出 %s）", sn)
-			m.debugf("[USB总线] %s 接入", sn)
-		} else {
-			m.logf("🔌 USB 物理移除（系统总线上已没有 %s，线材/接口侧）", sn)
-			m.debugf("[USB总线] %s 移除", sn)
-		}
-	}()
 }
 
 // logRowSnapshotLocked 设备栏信息快照（调试用，2026-12-14 用户要求加，与 mac 对齐）：
@@ -2391,46 +2318,4 @@ func sortStrings(in []string) []string {
 	out := append([]string{}, in...)
 	sort.Strings(out)
 	return out
-}
-
-// recoverIfUSBPresentButADBLost 投屏意外中断后的诊断（2026-12-14 与 mac 对齐）：
-// 线还在总线上、只是 adb 侧丢了传输 → 只提示，不重启 server。
-// （启动 / 退出都已 kill-server，双保险；这里再 kill 反而会踢掉别的连接，是隐患。）
-//
-// ⚠️ 查询要起 powershell（1~2 秒），所以本函数**自己异步跑**，调用方直接 go 即可。
-func (m *Model) recoverIfUSBPresentButADBLost() {
-	// 自愈期间全员让路（用户定的 A 方案）：确诊僵死后只做自愈。
-	m.mu.Lock()
-	healing := m.healing
-	m.mu.Unlock()
-	if healing {
-		return
-	}
-	list, err := m.adb.Devices()
-	if err != nil {
-		return
-	}
-	// 先找一个 USB 序列号（不论在线与否），再问总线
-	usbSN := ""
-	hasOnlineUSB := false
-	for _, d := range list {
-		if !d.IsUSB {
-			continue
-		}
-		if usbSN == "" {
-			usbSN = d.Serial
-		}
-		if d.Online() {
-			hasOnlineUSB = true
-		}
-	}
-	if usbSN == "" || hasOnlineUSB {
-		return // 没有 USB 设备，或者 adb 里还看得到它 → 没什么可诊断的
-	}
-	onBus, ok := adb.USBSerialOnBus(usbSN)
-	if !ok || !onBus {
-		return // 查不到 / 线真掉了 → 不提示
-	}
-	m.logf("🔁 线还在，但 adb 里看不到这台 USB 设备 —— 可在手机上重新允许 USB 调试，或重开 App")
-	m.refreshDevices(false)
 }
