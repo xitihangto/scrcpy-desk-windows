@@ -355,11 +355,21 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev) {
 	m.logMuteUntil = time.Time{}
 	m.mu.Unlock()
 	m.logfForce("⚠️ adb server 成功重启，已恢复")
+	// ⚠️ **解除 healing 之后必须立刻推一次快照**（2026-12-14 真机实测踩到）：
+	// 前端那层透明遮罩是靠快照里的 `healing` 字段撤掉的。
+	// 原来这里没有立刻 flush，要等下面的 retryOfflineWireless() 跑完才推 ——
+	// 而重连每台设备最多等 1.5 秒，于是出现「提示已恢复、但点击仍被遮罩吞掉」的窗口。
+	// 实测界面日志同一秒两行：
+	//   [20:56:23] ⚠️ adb server 成功重启，已恢复
+	//   [20:56:23] 正在恢复 adb 服务，请稍后再尝试点击   ← 用户点了，被遮罩吞了
+	// 现在提示与撤遮罩是同一帧：用户看到「已恢复」就能点。
+	m.flush()
 	// 选择快照：给一段宽限不判掉线，等设备重连回来（2026-12-14 用户定）
 	m.releaseStuckPick()
 	// 立刻主动重连已知无线设备（复用自动重连逻辑，带 SN 核对），
 	// 不等下一轮轮询 —— 这样设备栏不会出现空窗。
 	m.retryOfflineWireless()
+	// 重连有结果了再推一次，设备栏补上最新状态
 	m.flush()
 }
 

@@ -1475,8 +1475,16 @@ func (m *Model) Handle(raw string) string {
 		}
 		return `{"ok":true}`
 	case "healingBlocked":
-		// 遮罩吞掉了一次点击：只在日志回一句黄三角（2026-12-14 与 mac 对齐）
-		m.noteHealingBlocked()
+		// 遮罩吞掉了一次点击：只在日志回一句提示（2026-12-14 与 mac 对齐）。
+		//
+		// ⚠️ **后端已经不在自愈了就别再喊「正在恢复」** —— 那是一句假话。
+		// 自愈收尾已改成「解除 healing 立刻推快照」，正常不会走到这里；
+		// 这一道兜住极小概率的竞态（比如点击正好落在撤遮罩那一帧）。
+		if m.healingNow() {
+			m.noteHealingBlocked()
+		} else {
+			m.debugf("[健康] 收到遮罩点击，但已不在自愈中（忽略，不出提示）")
+		}
 		m.flush()
 		return `{"ok":true}`
 	case "redetect":
