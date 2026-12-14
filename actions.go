@@ -42,23 +42,69 @@ func (m *Model) nameForRaw(serial, fallback string) string {
 	return fallback
 }
 
-// pinAlias 只固化「地址 → SN」映射，不动总参数。**任意线程可调** ——
-// 映射必须当场生效：下一轮轮询马上会看到这条无线地址，映射晚一步，
-// 就会用「地址」当身份新建一条空记录（名字退化成型号代号、设备栏多一行）。
+// pinAliasLocked 只固化「地址 → SN」映射，不动总参数。**调用方必须已持有 m.mu。**
+// 返回是否真的写入了新映射（已有相同映射时返回 false，不重复打日志）。
 //
 // ⛔ 映射只在「连接设备并读到序列号」时写入，绝不由 IP 反查序列号。
+// ⛔ addr == sn 时不写：自己映射自己等于没映射，反而让 snOf 以为学到了 SN。
+func (m *Model) pinAliasLocked(sn, addr string) bool {
+	if sn == "" || addr == "" || addr == sn {
+		return false
+	}
+	if m.serialAlias == nil {
+		m.serialAlias = map[string]string{}
+	}
+	if m.serialAlias[addr] == sn {
+		return false
+	}
+	m.serialAlias[addr] = sn
+	return true
+}
+
+// pinAlias 只固化映射，**任意线程可调** —— 映射必须当场生效：
+// 下一轮轮询马上会看到这条无线地址，映射晚一步，就会用「地址」当身份
+// 新建一条空记录（名字退化成型号代号、设备栏多一行）。
 func (m *Model) pinAlias(sn, addr string) {
 	if sn == "" || addr == "" {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.serialAlias == nil {
-		m.serialAlias = map[string]string{}
-	}
-	if m.serialAlias[addr] != sn {
-		m.serialAlias[addr] = sn
+	changed := m.pinAliasLocked(sn, addr)
+	m.mu.Unlock()
+	if changed {
 		m.debugf("[身份] 固化地址→SN：%s → %s", addr, sn)
+	}
+}
+
+// rememberAlias 与 rememberAliasLocked 等价，但**自己加锁**（给不持锁的调用点用）。
+func (m *Model) rememberAlias(sn, serial, ip string) {
+	if sn == "" {
+		return
+	}
+	m.mu.Lock()
+	m.rememberAliasLocked(sn, serial, ip)
+	m.mu.Unlock()
+}
+
+// rememberAliasLocked 识别结果写入的**公共兜底**（与 macOS rememberMeta 对齐，2026-12-14）：
+// 除了按调用方给的 serial 固化，还必须**按 IP 再固化一次**。
+//
+// 原因（mac 上踩过两轮）：很多调用点传进来的 serial 已经是 SN 了，
+// 只写 serialAlias[serial] 等于「SN 映射自己」，无线地址永远查不到 ——
+// 同一台设备就会裂成两条记录（序列号那条被判离线、地址那条是空记录），
+// 界面上名字退化成型号代号（ABR-AL00）、设备栏还多出一行。
+//
+// ⛔ 仍然只在「连接设备并读到序列号」时调用，绝不由 IP 反查序列号。
+func (m *Model) rememberAliasLocked(sn, serial, ip string) {
+	if sn == "" {
+		return
+	}
+	changed := m.pinAliasLocked(sn, serial)
+	if ip != "" && m.pinAliasLocked(sn, ip+":5555") {
+		changed = true
+	}
+	if changed {
+		m.debugf("[身份] 固化地址→SN：serial=%s ip=%s → %s", serial, ip, sn)
 	}
 }
 
@@ -75,12 +121,7 @@ func (m *Model) markWifiOnline(sn, addr string) {
 	if m.presence == nil {
 		m.presence = map[string]*DevicePresence{}
 	}
-	if addr != "" {
-		if m.serialAlias == nil {
-			m.serialAlias = map[string]string{}
-		}
-		m.serialAlias[addr] = sn
-	}
+	m.pinAliasLocked(sn, addr)
 	st := m.presence[sn]
 	if st == nil {
 		st = &DevicePresence{}
@@ -780,10 +821,9 @@ func (m *Model) scanLAN(warmHits []string) {
 			// ⚠️ **必须固化「地址 → SN」映射**（2026-12-13 与 macOS 对齐补上）：
 			// 少了这句，这条无线地址之后 snOf() 查不到 SN，会退化成 ip:port 作 key，
 			// 同一台机器在设备栏里出现两行（在线 ip:port 行 + 离线 SN 行）。
-			if m.serialAlias == nil {
-				m.serialAlias = map[string]string{}
-			}
-			m.serialAlias[addr] = sn
+			// 2026-12-14：改走公共兜底 rememberAliasLocked —— 地址与 IP 两个形式都固化，
+			// 免得将来某个调用点传进来的 serial 已经是 SN（等于自己映射自己）。
+			m.rememberAliasLocked(sn, addr, ip)
 			m.mu.Unlock()
 			m.debugf("[N] %s 的 SN %s 已在 USB 集合里，不计入 N；但已加入上屏列表并固化地址映射", addr, sn)
 			if i, ok := usbBySN[sn]; ok {
@@ -897,12 +937,11 @@ func (m *Model) scanLAN(warmHits []string) {
 		if d.meta.LastIP != "" {
 			st.LastIP = d.meta.LastIP
 		}
-		// 固化「地址 → SN」映射：这是唯一允许的"从地址得到 SN"的途径（连接设备读到的）
-		if kd.Serial != "" && !d.isUSB && strings.Contains(d.serial, ":") {
-			if m.serialAlias == nil {
-				m.serialAlias = map[string]string{}
-			}
-			m.serialAlias[d.serial] = kd.Serial
+		// 固化「地址 → SN」映射：这是唯一允许的"从地址得到 SN"的途径（连接设备读到的）。
+		// 2026-12-14：改走公共兜底 rememberAliasLocked —— 除了 serial 本身，
+		// 还按 LastIP 再固化一次（mac 上就是漏了这一层，害我补了两轮）。
+		if kd.Serial != "" && !d.isUSB {
+			m.rememberAliasLocked(kd.Serial, d.serial, d.meta.LastIP)
 		}
 		// 只用 SN 作为 key（设备身份一律认 SN），不再额外写一份 ip:port key ——
 		// 否则同一台设备会有两条记录，界面上重复显示。
@@ -1201,13 +1240,8 @@ func (m *Model) restoreUnreachablePresence(unreachable []string) {
 		m.presence[key] = &cp
 		// 地址→SN 映射一并恢复：否则下一轮轮询 snOf(addr) 退化成地址本身，
 		// 会给同一台设备再造一条 ip:port 的 presence 记录 → 设备栏出现两行。
-		// ⚠️ key 本身就是地址时**不能写**（自己映射自己等于没映射，反而让 snOf 以为学到了 SN）。
-		if m.serialAlias == nil {
-			m.serialAlias = map[string]string{}
-		}
-		if key != addr {
-			m.serialAlias[addr] = key
-		}
+		// ⚠️ key 本身就是地址时**不能写**（自己映射自己等于没映射）—— pinAliasLocked 内部已挡。
+		m.rememberAliasLocked(key, addr, st.LastIP)
 		m.debugf("[总参数] %s 本轮读不到 SN，保留上一轮的离线行", key)
 	}
 	m.prevPresence = nil

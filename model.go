@@ -865,11 +865,16 @@ func (m *Model) refreshDevices(first bool) {
 		// 读到了真 SN（不是地址兜底）就固化「地址 → SN」映射 —— 连接设备读到 SN，
 		// 是唯一合法的「从地址得到 SN」途径（与 scanLAN、macOS rememberMeta 一致）。
 		// 固化之后 snOf 归一到 SN，总参数只用 SN 一个 key。
-		if meta.SN != d.Serial && strings.Contains(d.Serial, ":") {
-			if m.serialAlias == nil {
-				m.serialAlias = map[string]string{}
+		//
+		// ⚠️ 这一段**不持锁**（锁在上面的 C 规则之后已释放），所以必须用自己加锁的
+		//    pinAlias，不能用 pinAliasLocked / rememberAliasLocked。
+		// 2026-12-14：地址与 IP 两种形式都固化（走公共兜底，mac 上漏过这一层）。
+		if meta.SNReal {
+			ip := ""
+			if strings.Contains(d.Serial, ":") {
+				ip = strings.SplitN(d.Serial, ":", 2)[0]
 			}
-			m.serialAlias[d.Serial] = meta.SN
+			m.rememberAlias(meta.SN, d.Serial, ip)
 		}
 		// key 一律走 snOf：无线归一到刚固化的 SN；USB 的 serial 本身就是 SN。
 		key := m.snOf(d.Serial)
@@ -1026,6 +1031,16 @@ func (m *Model) refreshDevices(first bool) {
 	}
 }
 
+// probingLocked 「探测流程正在进行中」—— 扫描 / 补满进度 / 识别 / 重新探测任一阶段。
+// **调用方必须已持有 m.mu。**
+//
+// 2026-12-14 用户定：两端必须用**同一套**判断条件。
+// 以前散落在三处各写各的（轮询跳过、掉线对账、行序分配），改一边就会漏另一边 ——
+// 这正是这几天反复返工的来源。现在统一从这里取。
+func (m *Model) probingLocked() bool {
+	return m.redetecting || m.scan.Running || m.progressFilling || m.scanStage != ""
+}
+
 // reconcileUserPickLocked 对账：用户手选的那台如果已经掉线 →
 // 清掉全部「已选」标记与「最后选的那台」，整体回到无人被选中的状态。
 // **绝不允许标记或投屏目标落到别的设备上。**
@@ -1036,7 +1051,7 @@ func (m *Model) reconcileUserPickLocked() {
 		return
 	}
 	// 扫描 / 识别 / 重新探测期间总参数正在重建，这时的"查不到"不算掉线
-	if m.redetecting || m.scan.Running || m.progressFilling || m.scanStage != "" {
+	if m.probingLocked() {
 		return
 	}
 	key := m.userPicked
@@ -1685,7 +1700,8 @@ func (m *Model) snapshot() Snapshot {
 			onlineSNs[m.snOf(r.wifi.Serial)] = true
 		}
 	}
-	scanBusy := m.redetecting || m.progressFilling || m.scan.Running || m.scanStage == "identifying"
+	// 2026-12-14：与掉线对账、行序分配统一走 probingLocked（原来是另一套写法）
+	scanBusy := m.probingLocked()
 	// 离线行之间也要按 SN 去重：同一台设备可能同时留下 "SN 作 key" 和 "ip:port 作 key"
 	// 两条离线记录，只跟在线行比会重复显示两行离线。
 	// 先遍历 key==SN 的（信息最全），再遍历其余，保证留下的是完整那条。
@@ -1781,20 +1797,28 @@ func (m *Model) snapshot() Snapshot {
 		}
 		return key
 	}
-	for _, r := range rows {
-		id := rowIdentity(r.Key)
-		if _, ok := m.rowOrder[id]; !ok {
-			if m.rowOrder == nil {
-				m.rowOrder = map[string]int{}
+	//
+	// ⛔ **探测期间（扫描 / 补满进度 / 识别 / 重新探测）一律不发号码、也不排序**
+	//    （2026-12-14 与 macOS 对齐）：macOS 的 mergedDevices 在这几个阶段会提前返回，
+	//    压根不走行序分配；win 原来只有"补离线行"做了守卫，在线行照常走到底照常发号码。
+	//    后果：点「重新探测」时 win 会先刷一次设备列表，这个窗口里设备可能已经领到号码，
+	//    等扫描真正结束，顺序就可能与 macOS 不一致。
+	if !m.probingLocked() {
+		for _, r := range rows {
+			id := rowIdentity(r.Key)
+			if _, ok := m.rowOrder[id]; !ok {
+				if m.rowOrder == nil {
+					m.rowOrder = map[string]int{}
+				}
+				m.rowOrder[id] = m.rowOrderNext
+				m.rowOrderNext++
+				m.debugf("[行序] %s 首次上屏，序号 %d", id, m.rowOrder[id])
 			}
-			m.rowOrder[id] = m.rowOrderNext
-			m.rowOrderNext++
-			m.debugf("[行序] %s 首次上屏，序号 %d", id, m.rowOrder[id])
 		}
+		sort.SliceStable(rows, func(a, b int) bool {
+			return m.rowOrder[rowIdentity(rows[a].Key)] < m.rowOrder[rowIdentity(rows[b].Key)]
+		})
 	}
-	sort.SliceStable(rows, func(a, b int) bool {
-		return m.rowOrder[rowIdentity(rows[a].Key)] < m.rowOrder[rowIdentity(rows[b].Key)]
-	})
 
 	// ---- 局域网分组：纯无线设备列表（在线优先） ----
 	var lanRows []LanRow
