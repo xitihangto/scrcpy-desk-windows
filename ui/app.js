@@ -409,7 +409,8 @@ function renderRowsDOM(s) {
     ].join("");
     let pick = "";
     if (r.picked) {
-      pick = `<span class="picked-capsule">已选</span>`;
+      // 「已选」胶囊可以点：点击 = 取消选择，回到无人被选中（悬停时外圈向外扩 1px）
+      pick = `<button class="picked-capsule" data-unpick="1" title="点击取消选择">已选</button>`;
     } else if (r.canPick) {
       pick = `<button class="pill" data-pick="${esc(r.addr)}">选用</button>`;
     }
@@ -432,6 +433,10 @@ function renderRowsDOM(s) {
       const row = s.rows.find((x) => x.addr === addr);
       if (row) send({ cmd: "choose", serial: addr });
     };
+  });
+  // 「已选」胶囊：点击 = 取消选择
+  document.querySelectorAll("[data-unpick]").forEach((btn) => {
+    btn.onclick = () => send({ cmd: "unchoose" });
   });
   return s.rows.length;   // 真实设备行数：几行就按几行排
 }

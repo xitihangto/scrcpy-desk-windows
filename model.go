@@ -396,9 +396,9 @@ func (st *DevicePresence) mergeFrom(other *DevicePresence) {
 	if other.IsTV {
 		st.IsTV = true
 	}
-	if other.IsPicked {
-		st.IsPicked = true
-	}
+	// ⛔ **不继承 IsPicked**（2026-12-14）：「已选」标记只属于用户手点，
+	// 且与 userPicked 成对出现。旧记录合并过来时带上标记，会在用户没选的情况下
+	// 复活一个「已选」胶囊 —— 而投屏目标只认 userPicked，就会变成「有胶囊却投不了」。
 	if other.Probed {
 		st.Probed = true
 	}
@@ -426,9 +426,8 @@ type Model struct {
 	busy         bool
 	running      bool
 	usbMir       bool
-	mirrorSerial string                     // 投屏启动时用的 serial（用于 Wi-Fi/USB 自动切换判断）
-	switching    bool                       // 正在做链路自动切换，防重复触发
-	userPicked   string                     // 用户手动选的 serial（优先级最高，轮询不覆盖）
+	mirrorSerial string                     // 投屏启动时用的 serial
+	userPicked   string                     // 用户最后手选的那台，**按 SN 记**；投屏目标只认它（2026-12-14 与 mac 对齐）
 	presence     map[string]*DevicePresence // 设备栏总状态（一切判断以它为准）
 	serialAlias  map[string]string          // 地址(ip:port) → SN 映射，只在连接设备读到 SN 时写入
 	// 地址（ip:port 或 USB 序列号）→ 上次识别到的「是不是电视/盒子」。
@@ -446,6 +445,7 @@ type Model struct {
 	codecFallbackTried  bool            // 本次投屏是否已因编码不支持自动降级过
 	lastErrorWasCodec   bool            // 最近一条错误是否来自编码器创建失败
 	pendingPresenceLogs []string        // seedPresence 暂存的日志，解锁后统一输出
+	pendingPickLog      string          // reconcileUserPickLocked 暂存的日志，解锁后统一输出
 	stopReq             bool            // 用户主动停止：用来区分「手动停」和「意外中断」
 	paused              bool            // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
 	hint                string
@@ -930,10 +930,12 @@ func (m *Model) refreshDevices(first bool) {
 			usbSerial = d.Serial
 		}
 	}
-	// 选中规则（两端统一，一切以总参数 presence 为准）：
-	//   ① presence 里标了 IsPicked 且仍在线 → 用它
-	//   ② 只有一台在线 → 自动选它
-	//   ③ 多台且没人被标记 → 清空（界面显示「请选择」）
+	// 选中规则（2026-12-14 与 mac 对齐）：
+	//   ① 只认「用户最后选的那台」（userPicked，按 SN 记）+ 标记 + 在线 → 就是它，**绝不换人**
+	//   ② 没有手选、且只有一台在线 → 自动选它（不写标记，只顺手清残留）
+	//   ③ 其余一律清空（界面显示「请选择」，启动投屏被拒）
+	//
+	// ⛔ 没有任何「找不到就退回第一台带标记的 / 退回 USB」的兜底 —— 选 A 投 B 就是这么来的。
 	// 先按 presence 刷新在线状态（原始 adb 记录）
 	for _, d := range m.devices {
 		key := m.snOf(d.Serial)
@@ -963,8 +965,12 @@ func (m *Model) refreshDevices(first bool) {
 		onlineCount++
 		// 双在线优先取无线那条（与 1 号卡的 primary 一致）
 		onlySerial = d.Serial
-		if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil && st.IsPicked {
-			pickedSerial = d.Serial
+		// ① 只认用户最后选的那台：身份（SN）与标记必须同时成立
+		key := m.snOf(d.Serial)
+		if m.userPicked != "" && key == m.userPicked {
+			if st, ok := m.presence[key]; ok && st != nil && st.IsPicked {
+				pickedSerial = d.Serial
+			}
 		}
 	}
 	switch {
@@ -972,40 +978,33 @@ func (m *Model) refreshDevices(first bool) {
 		m.active = pickedSerial
 	case onlineCount == 1:
 		// 只有一台在线 → 自动选它。
-		//   - 设备栏 2 行及以上：这是"多设备里挑一台"，属于真正的选择 → 显示彩色圈
-		//   - 只有 1 行：根本没有可选对象，内部选中即可，不显示选择圈
-		m.active = onlySerial
-		if len(m.merged) > 1 {
-			if st, ok := m.presence[m.snOf(onlySerial)]; ok && st != nil {
-				st.IsPicked = true
+		// ⚠️ **不写「已选」标记**（标记只属于用户手点）：只剩一台时界面上本来就不出现选择控件；
+		// 万一之后第二台上线，自动选中留下的标记会变成「有胶囊却投不了」的孤儿标记。
+		// 顺手清掉其他设备残留的标记（掉线那台的标记不会自己消失）。
+		for k, st := range m.presence {
+			if st != nil && st.IsPicked {
+				st.IsPicked = false
+				m.debugf("[选择] 只剩 %s 在线，清掉 %s 残留的已选标记", onlySerial, k)
 			}
 		}
+		m.active = onlySerial
 	default:
 		m.active = ""
 	}
+	// 手选那台掉线了就在这里取消选择（判定只交给轮询，不主动问 adb）
+	m.reconcileUserPickLocked()
 	running := m.running
-	prevActive := m.active
+	// logf 自己会加锁，持锁期间不能调 —— 把要发的日志取出来，解锁后再发
+	pickLog := m.pendingPickLog
+	m.pendingPickLog = ""
 	m.mu.Unlock()
-	_ = prevActive
-
-	// 握手状态
-	if running {
-		// 投屏中：Wi-Fi 掉线由 USB 兜底、Wi-Fi 回来再切回去。
-		// active 已在上面的 switch 里按"无线优先、USB 兜底"更新过，
-		// 这里只判断它是否跟投屏启动时用的设备不一致 —— 不一致就自动重启投屏。
-		m.mu.Lock()
-		cur := m.active
-		used := m.mirrorSerial
-		m.mu.Unlock()
-		if cur != "" && used != "" && cur != used {
-			via := "USB"
-			if strings.Contains(cur, ":") {
-				via = "Wi-Fi"
-			}
-			m.logf("🔀 链路变化，自动切到 %s（%s）", via, displayAddr(cur))
-			go m.restartMirror()
-		}
+	if pickLog != "" {
+		m.logf("%s", pickLog)
 	}
+	_ = running
+
+	// ⛔ 2026-12-14 用户定：**投屏中链路变化不再自动重启投屏**（原为旧 agent 残留）。
+	//    WiFi 掉线就如实提示「投屏意外中断」，由用户自己重点。
 	if !running {
 		if up := m.onlineWireless(); up != "" {
 			if m.record == nil || m.record.IP != strings.SplitN(up, ":", 2)[0] {
@@ -1021,6 +1020,42 @@ func (m *Model) refreshDevices(first bool) {
 	if first {
 		m.setHint("已就绪 · 可投屏", "ok")
 	}
+}
+
+// reconcileUserPickLocked 对账：用户手选的那台如果已经掉线 →
+// 清掉全部「已选」标记与「最后选的那台」，整体回到无人被选中的状态。
+// **绝不允许标记或投屏目标落到别的设备上。**
+//
+// 调用方必须已持有 m.mu。掉线判定一律交给轮询，这里不主动问 adb。
+func (m *Model) reconcileUserPickLocked() {
+	if m.userPicked == "" {
+		return
+	}
+	// 扫描 / 识别 / 重新探测期间总参数正在重建，这时的"查不到"不算掉线
+	if m.redetecting || m.scan.Running || m.progressFilling || m.scanStage != "" {
+		return
+	}
+	key := m.userPicked
+	// 记录还在且仍在线 → 没事（presence 是唯一真相源）
+	if st, ok := m.presence[key]; ok && st != nil && st.IsOnline {
+		return
+	}
+	// 总参数里查不到 / 已标离线：再确认一次设备栏里确实没有它在线，
+	// 防止总参数正在重建时误判成掉线、白白取消用户的选择
+	for _, d := range m.devices {
+		if d.Online() && m.snOf(d.Serial) == key {
+			return
+		}
+	}
+	for _, st := range m.presence {
+		if st != nil {
+			st.IsPicked = false
+		}
+	}
+	m.userPicked = ""
+	m.active = ""
+	m.debugf("[选择] 手选设备 %s 已掉线 → 清空已选标记与「最后选的那台」", key)
+	m.pendingPickLog = "📴 " + m.nameFor(key, key) + " 已掉线，已自动取消选择"
 }
 
 func (m *Model) hasOnlineDevice() bool {
@@ -1235,7 +1270,8 @@ func (m *Model) Handle(raw string) string {
 		go m.stopMirror()
 	case "choose":
 		// 人工选定：写进总参数 presence 的 IsPicked（单一真相源），
-		// active 由 refreshDevices 从 presence 推导，不再各自维护。
+		// 「最后选的那台」记身份（SN）—— 投屏目标只认它。
+		// ⛔ 不在这里触发刷新：轮询本来就在跑，触发刷新只会让设备栏闪一下。
 		m.mu.Lock()
 		key := m.snOf(req.Serial)
 		for k, st := range m.presence {
@@ -1243,11 +1279,27 @@ func (m *Model) Handle(raw string) string {
 				st.IsPicked = (k == key)
 			}
 		}
-		m.userPicked = req.Serial
+		m.userPicked = key
 		m.active = req.Serial
 		m.mu.Unlock()
 		// 日志里用设备名（market 优先，代号兜底），别让用户看到 IP / 序列号
 		m.logf("👆 手动选用 %s", m.nameFor(key, ""))
+		m.flush()
+	case "unchoose":
+		// 用户主动取消选择（点「已选」胶囊）→ 回到**无人被选中**的状态。
+		// 标记与「最后选的那台」一起清掉，1 号卡 / 启动投屏按钮随之回到「请选择」。
+		m.mu.Lock()
+		key := m.userPicked
+		for _, st := range m.presence {
+			if st != nil {
+				st.IsPicked = false
+			}
+		}
+		m.userPicked = ""
+		m.active = ""
+		m.mu.Unlock()
+		m.debugf("[操作] 点「已选」取消选择 → %s", key)
+		m.logf("↩️ 已取消选择，请重新选用一台设备")
 		m.flush()
 	case "setPref":
 		m.setPref(req.Key, req.Value)
@@ -1388,6 +1440,7 @@ func (m *Model) resetAll() {
 	m.record = nil
 	m.prefs = store.DefaultSettings()
 	m.active = ""
+	m.userPicked = ""                     // 「最后选的那台」跟着清：标记已随总参数一起没了
 	m.devices = nil
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空，否则新设备会被当成"已存在"
 	m.lastKnownIsTV = map[string]bool{}       // 设备类型记忆也归零（提示文案退回不预设类型）

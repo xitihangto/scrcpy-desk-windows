@@ -601,7 +601,21 @@ body::before {
   border-radius: var(--radius-btn);      /* 8px，与 .pill 一致 */
   background: rgba(255,255,255,.94);
   box-shadow: 0 1px 2px rgba(0,0,0,.12); /* 与 .pill 一致 */
+  border: 0;                             /* 改成 button 了，去掉浏览器默认边框 */
+  cursor: pointer;                       /* 可以点：点击 = 取消选择 */
 }
+/* 悬停时在彩色边框**外面**再套一圈 1px —— 唯一的「可以点」提示，
+   其余外观（文字、底色、彩边）一律不动（2026-12-14 用户定，与 mac 一致） */
+.picked-capsule::after {
+  content: "";
+  position: absolute; inset: -1px;
+  border-radius: calc(var(--radius-btn) + 1px);
+  box-shadow: 0 0 0 1px rgba(0,0,0,.30);
+  opacity: 0;
+  transition: opacity .12s ease;
+  pointer-events: none;
+}
+.picked-capsule:hover::after { opacity: 1; }
 /* 2px 彩色流转边框：用伪元素 conic-gradient 旋转 */
 .picked-capsule::before {
   content: "";

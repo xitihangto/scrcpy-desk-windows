@@ -139,7 +139,12 @@ hasUSB:  true→false 且 hasWifi 仍 true → 🔌 xxx 的 USB 已断开，已�
 
 **如果某个界面元素的变化能从设备栏读出来，就不要再从其他来源（record、userSelected、局部状态）另取一份。**
 
-- 选中的设备 → 从总参数的 `isPicked` 读，不要另存 `userSelectedSerial` 去判断
+- 选中的设备（界面显示）→ 从总参数的 `isPicked` 读
+- ⚠️ **投屏目标**是唯一的例外（2026-12-14 用户定，两端一致）：
+  必须认「用户最后手选的那台」（mac `userSelectedSerial` / win `m.userPicked`，**按 SN 记**），
+  且要与 `isPicked` **同时成立**。找不到就是找不到，⛔ 不许有任何「退回第一台带标记的 / 退回 USB」的兜底。
+  原因：只读 `isPicked` 会取到「第一个带标记的设备」，两个标记并存时就是「选 A 投 B」。
+  「已选」标记**只属于用户手点** —— 自动选中（只剩一台在线）不写标记，只顺手清残留。
 - 掉的线、切的链路 → 从 `hasUSB` / `hasWifi` 读
 - 台数 → 从总参数条目数读
 

@@ -562,6 +562,7 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.pendingUnreachable = nil                // 本轮「扫到端口但连不上」的地址重新收集
 	m.announcedKeys = map[string]bool{}       // 本轮已报集合一起清空
 	m.active = ""                             // 1 号卡也清空，扫描期间显示默认状态
+	m.userPicked = ""                          // 「最后选的那台」跟着清：标记已随总参数一起没了
 	m.merged = nil
 	m.rawScanned = 0
 	m.scanShown = 0
@@ -964,7 +965,8 @@ func (m *Model) scanLAN(warmHits []string) {
 		m.seedPresence(preDevs)
 		// scanFound 先不设：它一变成正数，界面就会认为"设备已就绪"把探测行收掉，
 		// 而假识别还在跑，会露出空白。留到收尾时再设。
-		// active 的选择也在这里一并做掉（规则与 refreshDevices 一致）
+		// active 的选择也在这里一并做掉（规则与 refreshDevices 一致，2026-12-14 与 mac 对齐）：
+		//   ① 只认「用户最后选的那台」+ 标记；② 没有手选且只有一台在线 → 自动选它；③ 其余清空
 		onlineCount := 0
 		onlySerial := ""
 		pickedSerial := ""
@@ -974,8 +976,11 @@ func (m *Model) scanLAN(warmHits []string) {
 			}
 			onlineCount++
 			onlySerial = d.Serial
-			if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil && st.IsPicked {
-				pickedSerial = d.Serial
+			key := m.snOf(d.Serial)
+			if m.userPicked != "" && key == m.userPicked {
+				if st, ok := m.presence[key]; ok && st != nil && st.IsPicked {
+					pickedSerial = d.Serial
+				}
 			}
 		}
 		switch {
@@ -1161,6 +1166,9 @@ func (m *Model) restoreUnreachablePresence(unreachable []string) {
 		cp.HasUSB = false
 		cp.HasWifi = false
 		cp.Probed = false
+		// ⛔ 「已选」标记不跟着恢复（2026-12-14）：标记只属于用户手点、且与 userPicked 成对。
+		//    恢复离线行时带上旧标记，会在用户没选的情况下冒出一个「已选」胶囊。
+		cp.IsPicked = false
 		m.presence[key] = &cp
 		// 地址→SN 映射一并恢复：否则下一轮轮询 snOf(addr) 退化成地址本身，
 		// 会给同一台设备再造一条 ip:port 的 presence 记录 → 设备栏出现两行。
@@ -1278,47 +1286,29 @@ func (m *Model) startMirror() {
 		m.setHint("多台设备，请点击「选用」选定一台", "warn")
 		return
 	}
-	// 选目标设备（语义与 macOS 版 targetDevice 一致）：
-	//   ① active 且当前仍在线 → 用它
-	//   ② 否则：第一台在线的无线
-	//   ③ 再否则：第一台在线的 USB（兜底）
-	//   ④ 都没有：退回上次记录的 IP
-	// 关键点：**每次启动都重新校验 active 是否还活着**，
-	// 避免"双在线时断开 WiFi，active 还停在旧无线地址"导致投不出画面。
+	// ⛔ 投屏目标只有一种来源：用户最后选的那台（m.active，由 refreshDevices 按 userPicked 推导）。
+	//    2026-12-14 用户定：原来那三层兜底（第一台无线 → 第一台 USB → 上次记录的 IP）全部删掉 ——
+	//    「选 A 投 B」正是这么来的。没有就直说，绝不临时换一台投。
 	serial := ""
-	activeAlive := false
 	for _, d := range m.devices {
 		if d.Online() && d.Serial == m.active {
-			activeAlive = true
+			serial = m.active
 			break
 		}
 	}
-	if activeAlive {
-		serial = m.active
-	}
-	if serial == "" {
-		for _, d := range m.devices {
-			if d.Online() && !d.IsUSB {
-				serial = d.Serial
-				break
-			}
-		}
-	}
-	if serial == "" {
-		for _, d := range m.devices {
-			if d.Online() && d.IsUSB {
-				serial = d.Serial
-				break
-			}
-		}
-	}
-	if serial == "" && m.record != nil {
-		serial = fmt.Sprintf("%s:%d", m.record.IP, m.record.Port)
-	}
 	prefs := m.prefs
+	noPick := m.userPicked == ""
+	activeSerial := m.active
 	m.mu.Unlock()
 	if serial == "" {
-		m.setHint("没有可用设备：请插线或先探测", "bad")
+		if noPick {
+			m.setHint("还没有选定设备，请先点「选用」", "warn")
+			m.logf("⚠️ 还没选定设备，请先在设备栏点「选用」")
+		} else {
+			m.setHint("选定的设备当前不可用，无法投屏", "warn")
+			m.logf("⚠️ 选定的设备当前不可用，无法投屏（不会改投其他设备）")
+		}
+		m.debugf("[投屏] 启动被拒：m.active=%q 不在线（userPicked 为空=%v）", activeSerial, noPick)
 		m.flush()
 		return
 	}
@@ -1433,6 +1423,8 @@ func (m *Model) startMirror() {
 				m.lastErrorWasCodec = true
 				m.mu.Unlock()
 			}
+			// scrcpy 原文一律只进技术日志，绝不上界面（2026-12-14 用户定）
+			m.debugf("[scrcpy] %s", line)
 			if friendly, ok := friendlyScrcpyLine(line, pn); ok {
 				m.logf("%s", friendly)
 			}
@@ -1467,39 +1459,9 @@ func (m *Model) stopMirror() {
 	r.Stop()
 }
 
-// restartMirror 链路变化（Wi-Fi 掉线 / 回来）时自动重启投屏，切到另一条链路。
-func (m *Model) restartMirror() {
-	m.mu.Lock()
-	if !m.running {
-		m.mu.Unlock()
-		return
-	}
-	if m.switching {
-		m.mu.Unlock()
-		return
-	}
-	m.switching = true
-	m.mu.Unlock()
-
-	defer func() {
-		m.mu.Lock()
-		m.switching = false
-		m.mu.Unlock()
-	}()
-
-	m.stopMirror()
-	for i := 0; i < 50; i++ {
-		m.mu.Lock()
-		still := m.running
-		m.mu.Unlock()
-		if !still {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	time.Sleep(300 * time.Millisecond)
-	m.startMirror()
-}
+// ⛔ restartMirror 已删除（2026-12-14 用户定）：
+// 投屏中链路变化（Wi-Fi 掉线 / 回来）不再自动重启投屏 —— 那是旧 agent 的残留行为。
+// 投屏中掉线就如实提示「投屏意外中断」，由用户自己重点。
 
 func (m *Model) onMirrorExit(code int) {
 	m.debugf("[投屏] 进程退出 code=%d", code)
@@ -1534,8 +1496,9 @@ func (m *Model) onMirrorExit(code int) {
 	} else if code == 0 {
 		m.logf("⏹ 投屏已结束")
 	} else {
-		m.logf("⚠️ 投屏意外中断：设备或链路掉线")
-		m.setHint("投屏中断（设备或链路掉线）", "warn")
+		// 2026-12-14 用户定：原因不写死（adb push 失败这类情况未必是掉线）
+		m.logf("⚠️ 投屏意外中断，请检查设备连接状况")
+		m.setHint("投屏意外中断，请检查设备连接状况", "warn")
 	}
 	m.flush()
 	go m.refreshDevices(false)
@@ -1901,14 +1864,20 @@ func isCodecFailure(line string) bool {
 		strings.Contains(line, "Failed to initialize video/")
 }
 
-// friendlyScrcpyLine 从 scrcpy 输出里只提取两条对用户有用的信息，其余一律丢弃。
+// friendlyScrcpyLine 从 scrcpy 输出里只提取对用户有用的一条信息，其余一律丢弃。
 // （scrcpy 的日志绝大多数是程序员向的，不该出现在用户界面）
+//
+// ⛔ 2026-12-14 用户定：**连带 ERROR 的原文也不许上界面**（与 mac 同步）。
+//    以前这里有条兜底会把 `"adb push" returned with value 1`、`Server connection failed`
+//    这类原文加个 ❌ 搬上界面，用户看到的却是天书。
+//    投屏失败时用户只需要知道「投屏意外中断，请检查设备连接状况」（收尾时统一给），
+//    具体原因一律进 debug.log。
 func friendlyScrcpyLine(raw, preferredName string) (string, bool) {
 	line := strings.TrimSpace(raw)
 	if line == "" {
 		return "", false
 	}
-	// 投屏服务已起来 → 设备名 + Android 版本
+	// 投屏服务已起来 → 设备名 + Android 版本（唯一一条会上界面的信息）
 	if i := strings.Index(line, "[server] INFO: Device: "); i >= 0 {
 		if preferredName != "" {
 			// scrcpy 给的是型号代号（ABR-AL00），已知市场名就用市场名，只留 Android 版本
@@ -1926,23 +1895,8 @@ func friendlyScrcpyLine(raw, preferredName string) (string, bool) {
 		}
 		return "✅ 投屏已启动：" + line[i+len("[server] INFO: Device: "):], true
 	}
-	// 画面尺寸：scrcpy 的 stdout 不是终端时是块缓冲，这条日志会憋到进程退出才出来，
-	// 显示出来就是"投屏结束才有尺寸"，纯属误导。直接丢弃。
-	// 设备不支持当前编码器：这里不输出，统一由 startCodecFallbackCountdown 说明
-	if isCodecFailure(line) {
-		return "", false
-	}
-	// 编码失败引发的连带错误：对用户没有意义，全部丢弃（真正的提示在收尾时统一给）
-	noise := []string{"Demuxer 'video': stream disabled due to connection error",
-		"Exception on thread Thread[video", "Demuxer error"}
-	for _, n := range noise {
-		if strings.Contains(line, n) {
-			return "", false
-		}
-	}
-	// 致命错误才提示
-	if strings.Contains(line, "ERROR:") {
-		return "❌ " + strings.ReplaceAll(line, "ERROR: ", ""), true
-	}
+	// 其余一律不显示：
+	// - 编码器不支持 → 统一由 startCodecFallbackCountdown 说明
+	// - 画面尺寸 / 解码器连带报错 / 任何 ERROR → 对用户没有意义，全部丢弃
 	return "", false
 }
