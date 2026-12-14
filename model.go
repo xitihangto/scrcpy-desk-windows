@@ -485,6 +485,10 @@ type Model struct {
 	// 用户不操作的话界面完全无感地过去；万一点了，日志说一声即可。
 	// 投屏参数（画质 / 码率 / 帧率）不碰 adb，照常可用。
 	healing bool
+	// 自愈开始的时刻。**只用来兜底**：万一自愈流程卡住（某个 adb 调用挂死），
+	// 超过 healMaxDuration 之后所有「自愈让路」判定一律失效，轮询照常恢复 ——
+	// 否则界面会永久冻结在「正在恢复」。与 logMuteUntil 同一个思路：用时间戳不用布尔。
+	healStartedAt time.Time
 	// 自愈已尝试次数。上限 2 次：第 3 次还僵死就放弃、改出短文案，
 	// 免得 server 起来又僵死时无限循环重启。
 	healAttempts int
@@ -709,6 +713,17 @@ func (m *Model) Run() {
 		case <-m.stopCh:
 			return
 		case <-t.C:
+			// ⚠️ **自愈期间整轮让路，必须放在最前面**（2026-12-14 真机实测踩到）：
+			// 自愈要强杀 server 再起新的，这中间有一小段时间 5037 是空的 / 半死的。
+			// 这时任何一条 adb 命令都干两件坏事：
+			//   ① 读到空设备列表 → 两台全标离线 → 设备栏闪一下（实测第一次自愈就闪了）；
+			//   ② adb 客户端发现没有 server 会**自己抢着起一个** → 和自愈的
+			//      start-server 撞车 → 自愈那边报 failed to start daemon，
+			//      但服务其实已被轮询拉起来（实测第二次自愈的「恢复失败」误报就是这么来的）。
+			// 所以让路要挡在**所有 adb 调用之前**，包括下面那条「读一次设备列表」。
+			if m.healingActive() {
+				continue
+			}
 			// 初始化阶段（含首次扫描、识别、出列表）绝对禁止轮询：
 			// 轮询会往里塞 adb 的实时状态，把扫描结果覆盖掉（幽灵设备 / 少设备 / 重复识别）。
 			// 等设备列表加载完（booted 且不在探测中）才恢复。
@@ -739,24 +754,14 @@ func (m *Model) Run() {
 					m.serverStuckNotified = false
 					m.healAttempts = 0
 				}
-				healing := m.healing
 				m.mu.Unlock()
 				if needReset {
 					m.debugf("[健康] adb server 已恢复响应")
 				}
-				if healing {
-					continue // 自愈进行中：设备栏保持上一帧，别去读半死的列表
-				}
 			case adb.ServerUnresponsive:
 				m.debugf("[健康] adb server 僵死（5037 连得上但不回应 host:version）")
-				m.mu.Lock()
-				healing := m.healing
-				m.mu.Unlock()
-				// 自愈进行中别重复触发；本轮也绝不再跑 adb devices（服务都不回应了，
-				// 白等 5 秒还会把队列堵住）—— 设备栏保持上一轮的样子。
-				if healing {
-					continue
-				}
+				// 本轮绝不再跑 adb devices（服务都不回应了，白等 5 秒还会把队列堵住）
+				// —— 设备栏保持上一轮的样子。
 				m.handleServerStuck()
 				continue
 			case adb.ServerNotRunning:
@@ -908,6 +913,14 @@ func (m *Model) refreshDevices(first bool) {
 	m.mu.Unlock()
 	if paused {
 		return // 重置后暂停自动轮询，等用户手动扫描/连接
+	}
+	// ⚠️ 自愈期间绝不读 adb（2026-12-14 真机实测踩到）：
+	// server 正在被强杀 / 刚起，读到的会是空列表 → 设备栏两台全离线闪一下。
+	// 轮询已经整轮让路了，这里是第二道 —— 防住从别的入口漏进来的调用
+	//（投屏结束、恢复探测、切无线成功后的那几次异步刷新）。
+	if m.healingActive() {
+		m.debugf("[设备] 自愈进行中，跳过本次刷新")
+		return
 	}
 	list, err := m.adb.Devices()
 	if err != nil {
