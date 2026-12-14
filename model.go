@@ -444,6 +444,25 @@ type Model struct {
 	lastErrorWasCodec   bool            // 最近一条错误是否来自编码器创建失败
 	pendingPresenceLogs []string        // seedPresence 暂存的日志，解锁后统一输出
 	pendingPickLog      string          // reconcileUserPickLocked 暂存的日志，解锁后统一输出
+
+	// ——— 补识别的重试封顶（2026-12-14 与 mac 对齐）———
+	// 判「有没有识别过」只认品牌 / 市场名（⛔ 不能认 Name：seedPresence 会先塞一个退化的型号代号，
+	// 认它等于拿 bug 当判据）。收紧判据后补识别会每轮重试，所以必须封顶：
+	//   · 品牌 / 内部机型 / 市场名任一项**连续 2 次**读不到 → 定案，不再补识别；
+	//   · 整条读取全空（连 SN 都读不到）**连续 2 次** → 同样定案。
+	// 某一项读到了就把那一项清零（必须是「连续」）。重新探测 / 重置 App / 新一轮扫描都清空。
+	metaMissStreak map[string][3]int // key → {品牌, 内部机型, 市场名} 连续读不到的次数
+	snMissStreak   map[string]int    // key → 连 SN 都读不到的连续次数
+	metaSettled    map[string]bool   // 已定案：之后不再补识别
+
+	// 本轮新出现、**还没识别完**的设备（按总参数 key 记）。
+	// 新设备必须等机型信息拿全了再一起上屏 —— 先上屏一个退化的型号代号、识别完再变成真名字，
+	// 界面上就是一次「信息闪」（mac 2026-12-14 用户复测抓到）。识别完（或识别失败）就放行，
+	// 放行那一刻行与「列表加入」日志同一帧出。
+	pendingIdentify map[string]bool
+
+	// 设备栏信息快照（调试用）：行内容变了才打一行，避免每 2 秒刷屏。
+	lastRowSignature string
 	// 行序记忆表：身份（SN）→ 这台设备**第一次出现在设备栏**时拿到的序号。
 	// 2026-12-14 用户定：设备一旦上屏就固定位置 —— 掉线、恢复都不许换位，
 	// 界面上只是右侧状态变「离线」。原来掉线的设备会被补到末尾，恢复后也回不去原位。
@@ -602,6 +621,10 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 
 		lastKnownIsTV:      map[string]bool{},
 		snVerifiedAddrs:    map[string]bool{},
+		metaMissStreak:     map[string][3]int{},
+		snMissStreak:       map[string]int{},
+		metaSettled:        map[string]bool{},
+		pendingIdentify:    map[string]bool{},
 		reviveScanInterval: 2 * time.Second,
 		reviveQueue:        make(chan reviveTask, 64),
 	}
@@ -1025,10 +1048,61 @@ func (m *Model) refreshDevices(first bool) {
 		if !d.Online() {
 			continue
 		}
-		if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil && st.Model != "" {
-			continue // 总参数里已经有参数了，不用再读
+		key := m.snOf(d.Serial)
+		// ⚠️ 判「有没有识别过」**只认品牌 / 市场名**（2026-12-14 与 mac 对齐）：
+		// ⛔ 不能认 Name / Model —— seedPresence 会先塞一个退化成型号代号（ABR-AL00）的名字，
+		//    认它等于「拿 bug 当判据」，永远判定为已识别，再也不去读真机型。
+		if st, ok := m.presence[key]; ok && st != nil && (st.Brand != "" || st.Market != "") {
+			continue
+		}
+		// 已定案：某一项连续 2 次读不到，不再白跑 getprop
+		if m.metaSettled[key] || m.metaSettled[d.Serial] {
+			continue
 		}
 		meta := m.adb.FetchMeta(d.Serial)
+		// 整条读取全空（连 SN 都读不到）→ 计数，连续 2 次定案（用户定：SN 也加 2 次上限）
+		if meta.Brand == "" && meta.Model == "" && meta.Market == "" && !meta.SNReal {
+			m.snMissStreak[d.Serial]++
+			if m.snMissStreak[d.Serial] >= 2 {
+				m.metaSettled[d.Serial] = true
+				m.metaSettled[key] = true
+				m.debugf("[识别] %s 连续 2 次什么都读不到（连 SN 都没有），不再补识别", d.Serial)
+			} else {
+				m.debugf("[识别] %s 型号读取失败，下一轮再试（连续 %d/2）", d.Serial, m.snMissStreak[d.Serial])
+			}
+			continue
+		}
+		// 读到东西了：SN 那一路的连续失败计数清零（必须是「连续」才算）
+		m.snMissStreak[d.Serial] = 0
+		// 数一数哪一项连续读不到（上限 2 次）；读到了就把那一项清零。
+		// 有真 SN 就按 SN 记；SN 读不到时没有身份可用，按这台设备当前的 serial 记。
+		streakKey := d.Serial
+		if meta.SNReal {
+			streakKey = meta.SN
+		}
+		s := m.metaMissStreak[streakKey]
+		if meta.Brand == "" {
+			s[0]++
+		} else {
+			s[0] = 0
+		}
+		if meta.Model == "" {
+			s[1]++
+		} else {
+			s[1] = 0
+		}
+		if meta.Market == "" {
+			s[2]++
+		} else {
+			s[2] = 0
+		}
+		m.metaMissStreak[streakKey] = s
+		if s[0] >= 2 || s[1] >= 2 || s[2] >= 2 {
+			m.metaSettled[streakKey] = true
+			m.metaSettled[d.Serial] = true
+			m.debugf("[识别] %s 连续 2 次读不到（品牌 %d / 内部机型 %d / 市场名 %d），不再补识别",
+				streakKey, s[0], s[1], s[2])
+		}
 		// ⚠️ `meta.SN == ""` 永远不会成立 —— FetchMeta 读失败时会把 SN 兜底成 serial 本身
 		// （adb.Meta{SN: serial}）。「有没有真读到 SN」要看 meta.SNReal。
 		//
@@ -1059,7 +1133,7 @@ func (m *Model) refreshDevices(first bool) {
 			m.rememberAlias(meta.SN, d.Serial, ip)
 		}
 		// key 一律走 snOf：无线归一到刚固化的 SN；USB 的 serial 本身就是 SN。
-		key := m.snOf(d.Serial)
+		key = m.snOf(d.Serial)
 		if m.presence == nil {
 			m.presence = map[string]*DevicePresence{}
 		}
@@ -1082,10 +1156,12 @@ func (m *Model) refreshDevices(first bool) {
 		st.apply(kd, dn)
 		st.IsOnline = true
 		changed = true
+		// ⚠️ 识别结果**只进隐式日志**（2026-12-14 与 mac 对齐）：
+		// 判据收紧后补识别会重试，写进界面日志区就是刷屏；信息本身由「列表加入已识别设备」那一行体现。
 		if meta.Model != "" || meta.Market != "" {
-			m.logf("🏷 已识别 %s（%s） · Android %s", m.displayName(d), meta.Model, meta.Android)
+			m.debugf("[识别] %s → %s %s / %s / Android %s", key, meta.Brand, meta.Model, meta.Market, meta.Android)
 		} else {
-			m.logf("🏷 已识别 %s（读不到机型属性）", d.Serial)
+			m.debugf("[识别] %s 读不到机型属性", d.Serial)
 		}
 	}
 	if changed {
@@ -1104,8 +1180,19 @@ func (m *Model) refreshDevices(first bool) {
 		}
 		m.debugf("[设备] 列表更新：%s", strings.Join(b, ", "))
 	}
-	m.devices = m.keepRowOrder(clean)
-	m.merged = m.buildMerged(clean)
+	// ⚠️ **新设备先识别、拿全信息再一起上屏**（2026-12-14 与 mac 对齐）：
+	// 识别完成前不放进设备列表，否则会先闪一个退化的型号代号、识别完再变成真名字。
+	m.releasePendingIdentifyLocked(clean)
+	shown := make([]adb.Device, 0, len(clean))
+	for _, d := range clean {
+		if m.pendingIdentify[m.snOf(d.Serial)] {
+			continue
+		}
+		shown = append(shown, d)
+	}
+	m.devices = m.keepRowOrder(shown)
+	m.merged = m.buildMerged(shown)
+	m.logRowSnapshotLocked()
 	// 目标选择：**无线优先，USB 兜底**
 	// 只要有任何一台无线在线，就把 active 指向它；
 	// 只有完全没有无线时，才用 USB 的序列号。
@@ -1128,10 +1215,12 @@ func (m *Model) refreshDevices(first bool) {
 	//
 	// ⛔ 没有任何「找不到就退回第一台带标记的 / 退回 USB」的兜底 —— 选 A 投 B 就是这么来的。
 	// 先按 presence 刷新在线状态（原始 adb 记录）
+	// ⚠️ **握手中的 USB 设备也算在场**（2026-12-14 与 mac 对齐）：持续握手就持续在线，
+	//    不然插线那几秒会被判掉线、选择还会被取消。
 	for _, d := range m.devices {
 		key := m.snOf(d.Serial)
 		if st := m.presence[key]; st != nil {
-			st.IsOnline = d.Online()
+			st.IsOnline = d.Online() || d.Handshaking()
 		}
 	}
 	// 关键：按**合并后的设备行**统计在线数，而不是原始 adb 记录。
@@ -1201,6 +1290,8 @@ func (m *Model) refreshDevices(first bool) {
 	if pickLog != "" {
 		m.logf("%s", pickLog)
 	}
+	// 放行上屏时暂存的「列表加入」日志（与设备行同一帧出）
+	m.flushPresenceLogs()
 	_ = running
 
 	// ⛔ 2026-12-14 用户定：**投屏中链路变化不再自动重启投屏**（原为旧 agent 残留）。
@@ -1348,6 +1439,42 @@ func (m *Model) displayName(d adb.Device) string {
 	return d.Serial
 }
 
+// logRowSnapshotLocked 设备栏信息快照（调试用，2026-12-14 用户要求加，与 mac 对齐）：
+// 行内容变了才打一行，每行写清「身份 | 显示名 | adb 状态 | 名字来源」，
+// 用来确认「上屏那一刻信息就是全的」，没有先出半成品再变。调用方必须已持有 m.mu。
+func (m *Model) logRowSnapshotLocked() {
+	var parts []string
+	for _, r := range m.merged {
+		var d *adb.Device
+		switch {
+		case r.wifi != nil:
+			d = r.wifi
+		case r.usb != nil:
+			d = r.usb
+		default:
+			d = r.other
+		}
+		if d == nil {
+			continue
+		}
+		src := "退化名字"
+		if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil && (st.Brand != "" || st.Market != "") {
+			src = "已识别"
+		}
+		parts = append(parts, fmt.Sprintf("%s|%s|%s|%s", r.key, m.displayName(*d), d.State, src))
+	}
+	sig := strings.Join(parts, " ;; ")
+	if sig == m.lastRowSignature {
+		return
+	}
+	m.lastRowSignature = sig
+	if sig == "" {
+		m.debugf("[设备栏] 0 行")
+		return
+	}
+	m.debugf("[设备栏] %d 行：%s", len(parts), sig)
+}
+
 func (m *Model) buildMerged(list []adb.Device) []merged {
 	var rows []merged
 	idx := map[string]int{}
@@ -1367,7 +1494,8 @@ func (m *Model) buildMerged(list []adb.Device) []merged {
 		}
 		dd := d
 		switch {
-		case d.IsUSB && d.Online():
+		// 握手中的 USB 设备按「USB 在线」归位，不让它掉进 other 变成离线行（与 mac 对齐）
+		case d.IsUSB && (d.Online() || d.Handshaking()):
 			rows[i].usb = &dd
 		case !d.IsUSB && d.Online():
 			rows[i].wifi = &dd
@@ -1689,6 +1817,11 @@ func (m *Model) resetAll() {
 	m.rowOrder = map[string]int{}             // 行序记忆也归零（重置 = 从零开始）
 	m.rowOrderNext = 0
 	m.snVerifiedAddrs = map[string]bool{} // 复活扫描的已核对地址也归零（重置 = 从零开始）
+	// 补识别的重试计数与定案也归零（重置 = 从零开始）
+	m.metaMissStreak = map[string][3]int{}
+	m.snMissStreak = map[string]int{}
+	m.metaSettled = map[string]bool{}
+	m.pendingIdentify = map[string]bool{}
 	m.lastReviveScanAt = time.Time{}
 	m.lastReviveOrphanKey = ""
 	m.lastKnownIsTV = map[string]bool{} // 设备类型记忆也归零（提示文案退回不预设类型）
@@ -1777,10 +1910,12 @@ func (m *Model) snapshot() Snapshot {
 	// 探测期间（scanning/finishing/identifying）1 号卡保持默认态，等列表一起出现
 	scanningNow := m.scanStage == "scanning" || m.scanStage == "finishing" || m.scanStage == "identifying"
 	// 找 active 对应的在线设备（USB 或 无线）
+	// ⚠️ 1 号卡是「显示用」：握手中的设备也照常显示，别闪「暂无设备」（与 mac 的 selectedDevice 对齐）。
+	// ⛔ 投屏目标本身仍然只认真在线的设备 —— 握手那几秒点投屏会失败，这是客观事实。
 	var selDev *adb.Device
 	if !scanningNow && m.active != "" {
 		for i := range m.devices {
-			if m.devices[i].Serial == m.active && m.devices[i].Online() {
+			if m.devices[i].Serial == m.active && (m.devices[i].Online() || m.devices[i].Handshaking()) {
 				selDev = &m.devices[i]
 				break
 			}
@@ -1817,7 +1952,8 @@ func (m *Model) snapshot() Snapshot {
 	settled := m.scanFound != -1 && !m.redetecting && !m.scan.Running && !m.progressFilling
 	if settled {
 		for _, d := range m.devices {
-			if d.IsUSB && d.Online() {
+			// 握手中的 USB 设备也算「已插入」，胶囊不闪（与 mac 的 usbPresent 对齐）
+			if d.IsUSB && (d.Online() || d.Handshaking()) {
 				usb.Present = true
 				usb.Serial = d.Serial
 				usb.Label = m.displayName(d)
@@ -1880,7 +2016,8 @@ func (m *Model) snapshot() Snapshot {
 		row.Title = m.displayName(*d)
 		row.USB = r.usb != nil
 		row.WiFi = r.wifi != nil
-		row.Online = d.Online()
+		// 握手中的设备按在线显示，不闪红色「设备离线」（与 mac 对齐）
+		row.Online = d.Online() || d.Handshaking()
 		row.State = d.State
 		// Addr 是这一行"代表哪个 serial"，前端「选用」按钮就是拿它去 choose。
 		// 之前只填了 wifi，纯 USB 设备的 Addr 是空的 → 点了按钮发空 serial，选不中。
@@ -1915,7 +2052,7 @@ func (m *Model) snapshot() Snapshot {
 		// 不要用 m.active 判断 —— 那是"投屏目标"，可能被"只有一台就自动选"改掉，
 		// 会把自动选择显示成"用户选中了"。
 		pickedHit := func(d *adb.Device) bool {
-			if d == nil || !d.Online() {
+			if d == nil || !(d.Online() || d.Handshaking()) {
 				return false
 			}
 			if st, ok := m.presence[m.snOf(d.Serial)]; ok && st != nil {
@@ -1926,7 +2063,8 @@ func (m *Model) snapshot() Snapshot {
 		row.Picked = pickedHit(r.usb) || pickedHit(r.wifi)
 		// 与 mac 一致：只有"在线设备 ≥2 台"才出现「选用」按钮。
 		// 1 台在线（哪怕设备栏有 2 行、另一行离线）时，内部自动选中即可，不显示选择控件。
-		rowOnline := (r.usb != nil && r.usb.Online()) || (r.wifi != nil && r.wifi.Online())
+		rowOnline := (r.usb != nil && (r.usb.Online() || r.usb.Handshaking())) ||
+			(r.wifi != nil && r.wifi.Online())
 		row.CanPick = m.pickableCount() > 1 && rowOnline && !row.Picked
 		// 电视判定：只认总参数。设备掉线后 key 可能对不上，
 		// 再按 serial / IP 兜一次，保证掉线后图标仍是掉线前的类型（不会变回手机）。
@@ -1976,6 +2114,10 @@ func (m *Model) snapshot() Snapshot {
 	}
 	appendOffline := func(key string, st *DevicePresence) {
 		if scanBusy || st == nil || onlineSNs[key] {
+			return
+		}
+		// 待识别的新设备先不上屏：等机型信息拿全了再一起出现（否则会闪半成品名字）
+		if m.pendingIdentify[key] {
 			return
 		}
 		if st.Serial != "" && seenSN[st.Serial] {

@@ -24,6 +24,44 @@ import (
 // 避免"识别 market 之前就把 ABR-AL00 固化下来"。
 // nameFor 按 SN 实时取显示名：优先总参数 presence 里的 market，其次 brand+model。
 // 结果会剔除方括号——前端用 [[TV]] / [[PHONE]] 做图标占位，名字里带方括号会被误判。
+// releasePendingIdentifyLocked 放行「待识别」的新设备：识别完（或识别失败）就和设备行
+// **同一帧**一起上屏，并把「列表加入已识别设备」日志排进同一帧（2026-12-14 与 mac 对齐）。
+// 这一轮不在线（还在握手）的先不放，等它真正在线、被识别过再说。
+//
+// 调用方必须已持有 m.mu；日志暂存进 pendingPresenceLogs，解锁后由 flushPresenceLogs 输出。
+func (m *Model) releasePendingIdentifyLocked(list []adb.Device) {
+	if len(m.pendingIdentify) == 0 {
+		return
+	}
+	online := map[string]bool{}
+	for _, d := range list {
+		if d.Online() {
+			online[m.snOf(d.Serial)] = true
+		}
+	}
+	for key := range m.pendingIdentify {
+		if !online[key] {
+			continue
+		}
+		delete(m.pendingIdentify, key)
+		st := m.presence[key]
+		icon := "[[PHONE]]"
+		kind := "手机/平板"
+		fallback := key
+		if st != nil {
+			if st.IsTV {
+				icon = "[[TV]]"
+				kind = "电视/盒子"
+			}
+			fallback = st.Name
+		}
+		name := m.nameFor(key, fallback)
+		m.pendingPresenceLogs = append(m.pendingPresenceLogs,
+			icon+" 列表加入已识别设备（"+kind+"）："+name)
+		m.debugf("[上屏] %s 识别完成，放行上屏：%s", key, name)
+	}
+}
+
 func (m *Model) nameFor(serial, fallback string) string {
 	raw := m.nameForRaw(serial, fallback)
 	// 剔除方括号，避免和设备类别的占位符冲突
@@ -562,7 +600,8 @@ func (m *Model) probeNewUSBFn() {
 	wifiKeys := map[string]bool{}
 	wifiIPs := map[string]string{}
 	for _, d := range m.devices {
-		if !d.Online() {
+		// 握手中的 USB 设备也算「在场」（2026-12-14 与 mac 对齐）：持续握手就持续在线
+		if !d.Online() && !d.Handshaking() {
 			continue
 		}
 		key := m.snOf(d.Serial)
@@ -592,6 +631,12 @@ func (m *Model) probeNewUSBFn() {
 		if st == nil {
 			st = &DevicePresence{}
 			m.presence[key] = st
+		}
+		// 新出现**且还没识别过**的设备：先记成「待识别」，识别完再一起上屏
+		// （否则会先闪一个半成品名字）。已经识别过的（brand/market 有值）不挂起，
+		// 否则会给本来就正常的设备白加一轮等待。
+		if _, existed := oldPresence[key]; !existed && st.Brand == "" && st.Market == "" {
+			m.pendingIdentify[key] = true
 		}
 		hadWifi := st.HasWifi
 		st.HasUSB = usbKeys[key]
@@ -664,6 +709,7 @@ func (m *Model) probeNewUSBFn() {
 			st.HasUSB = false
 			st.HasWifi = false
 			st.Probed = false
+			delete(m.pendingIdentify, key) // 真掉线了就别再等识别，让离线行正常显示
 			m.debugf("[总参数] %s 离线 serial=%q lastIP=%q name=%q（保留行）", key, st.Serial, st.LastIP, st.Name)
 		}
 	}
@@ -699,6 +745,10 @@ func (m *Model) probeNewUSBFn() {
 	}
 	for key, now := range m.presence {
 		if _, ok := oldPresence[key]; !ok {
+			// 待识别的设备先不报「列表加入」—— 等识别完、名字拿全了再和设备行一起出
+			if m.pendingIdentify[key] {
+				continue
+			}
 			// 用占位符让前端换成黑色 SVG 图标（emoji 在 Windows 上造型不可控）
 			icon := "[[PHONE]]"
 			isTV := false
@@ -956,6 +1006,11 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.rowOrderNext = 0
 	// 复活扫描的「已核对地址」与节流一并清空：重新探测 = 一切重来
 	m.snVerifiedAddrs = map[string]bool{}
+	// 补识别的重试计数与定案一并清空：重新探测 = 给设备一次重新来过的机会
+	m.metaMissStreak = map[string][3]int{}
+	m.snMissStreak = map[string]int{}
+	m.metaSettled = map[string]bool{}
+	m.pendingIdentify = map[string]bool{} // 待识别的新设备也归零：重新探测 = 一切重来
 	m.lastReviveScanAt = time.Time{}
 	m.lastReviveOrphanKey = ""
 	m.pendingUnreachable = nil          // 本轮「扫到端口但连不上」的地址重新收集

@@ -34,6 +34,20 @@ type Device struct {
 // Online 是否可用
 func (d Device) Online() bool { return d.State == "device" }
 
+// Handshaking **握手状态**：设备还在 adb 列表里，只是调试服务正在重新握手 / 重新要授权。
+//
+// 手机插上数据线的一瞬间必然走一遍（2026-12-14 真机实测，app 全程关闭也一样）：
+// `offline → authorizing → offline → device`，4~8 秒后自己恢复。
+// 这期间**不当掉线处理** —— 用户定：持续握手就持续在线，不做任何掉线判定。
+// ⛔ 只对 USB 生效：无线设备掉线有端口探测兜底，不能套这条。
+//
+// ⚠️ 与 macOS 的差别（2026-12-14 用户拍板）：mac 判「真拔线」靠问系统 USB 总线，
+// Windows 这一轮**先只做 adb 状态握手**，不做总线探测 —— 重新枚举那一瞬间
+// 设备整条从 adb 里消失时，win 仍会按现状判掉线。
+func (d Device) Handshaking() bool {
+	return d.IsUSB && (d.State == "offline" || d.State == "authorizing" || d.State == "unauthorized")
+}
+
 // TCP 是否是 IP:端口 形式
 func (d Device) TCP() bool { return strings.Contains(d.Serial, ":") }
 
