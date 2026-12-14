@@ -57,6 +57,18 @@ type USBState struct {
 	Busy    bool   `json:"busy"`
 }
 
+// LinkState 2 号卡「投屏方式」（2026-12-15 与 mac 对齐，替代原 USBState 的展示用途）
+type LinkState struct {
+	Mode    string `json:"mode"`    // "usb" / "wifi" —— 开关当前在哪一档
+	Support string `json:"support"` // none / usbOnly / wifiOnly / both
+	HasDev  bool   `json:"hasDev"`  // 有没有选中设备
+	Name    string `json:"name"`    // 设备显示名
+	Addr    string `json:"addr"`    // 第二行右侧那串：有线 = 序列号，无线 = IP（已去端口）
+	IsUSB   bool   `json:"isUsb"`   // 当前开关那条链路是不是有线
+	Tip     string `json:"tip"`     // 「无法切换」提示，1 秒后自动清空
+	TipSeq  int    `json:"tipSeq"`  // 每次冒提示 +1，前端据此判断是不是新提示
+}
+
 type RowState struct {
 	Key     string `json:"key"`
 	Title   string `json:"title"`
@@ -87,6 +99,7 @@ type Snapshot struct {
 	Version  string       `json:"version"`
 	Status   StatusState  `json:"status"`
 	USB      USBState     `json:"usb"`
+	Link     LinkState    `json:"link"`
 	Quality  QualityState `json:"quality"`
 	Rows     []RowState   `json:"rows"`
 	Scan     ScanState    `json:"scan"`
@@ -577,6 +590,14 @@ type Model struct {
 	fakeUSBCount int
 	active       string // 当前选中的 serial
 
+	// ---- 2 号卡「投屏方式」开关（2026-12-15 与 mac 对齐）----
+	// linkMode 决定投屏走哪条链路。**默认无线、不落盘**：每次开 app 都从无线起步
+	// （本 app 以无线投屏为初衷）。用户明确要求的，不要加持久化。
+	linkMode string // "usb" / "wifi"
+	// 开关「无法切换」时的提示，1 秒后自动消失（与 mac 的 linkTip 同规格）
+	linkTip    string
+	linkTipSeq int // 每次冒提示 +1，前端据此判断是不是新提示（避免重复播放动效）
+
 	hwnd unsafe.Pointer // 主窗口句柄（锁最小尺寸用；窗口不再按行数自适应）
 
 	emit     func(string)
@@ -627,6 +648,9 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 		pendingIdentify:    map[string]bool{},
 		reviveScanInterval: 2 * time.Second,
 		reviveQueue:        make(chan reviveTask, 64),
+
+		// 2 号卡开关：默认无线、**不落盘**（2026-12-15 用户定，与 mac 对齐）
+		linkMode: "wifi",
 	}
 	exe, err := os.Executable()
 	if err == nil {
@@ -1235,7 +1259,8 @@ func (m *Model) refreshDevices(first bool) {
 	onlineCount := 0
 	onlySerial := ""
 	pickedSerial := ""
-	for _, r := range m.merged {
+	for i := range m.merged {
+		r := &m.merged[i]
 		var d *adb.Device
 		switch {
 		case r.wifi != nil && r.wifi.Online():
@@ -1249,13 +1274,19 @@ func (m *Model) refreshDevices(first bool) {
 			continue
 		}
 		onlineCount++
-		// 双在线优先取无线那条（与 1 号卡的 primary 一致）
-		onlySerial = d.Serial
+		// 双在线时**按 2 号卡开关挑链路**（2026-12-15 用户定，与 mac 对齐）：
+		// 开关拨在无线就返回无线那条、拨在 USB 就返回 USB 那条；该链路不在才退到另一条。
+		// 原来这里写死「双在线优先取无线」，用户没得选。
+		if s := m.linkSerialFor(r); s != "" {
+			onlySerial = s
+		}
 		// ① 只认用户最后选的那台：身份（SN）与标记必须同时成立
 		key := m.snOf(d.Serial)
 		if m.userPicked != "" && key == m.userPicked {
 			if st, ok := m.presence[key]; ok && st != nil && st.IsPicked {
-				pickedSerial = d.Serial
+				if s := m.linkSerialFor(r); s != "" {
+					pickedSerial = s
+				}
 			}
 		}
 	}
@@ -1288,6 +1319,9 @@ func (m *Model) refreshDevices(first bool) {
 	}
 	// 手选那台掉线了就在这里取消选择（判定只交给轮询，不主动问 adb）
 	m.reconcileUserPickLocked()
+	// 2 号卡开关自动拨档（2026-12-15 与 mac 对齐）：设备只支持一种方式时拨到那一档。
+	// 放在轮询里，与 mac 的 syncLinkMode 同一位置。
+	m.syncLinkModeLocked()
 	running := m.running
 	// logf 自己会加锁，持锁期间不能调 —— 把要发的日志取出来，解锁后再发
 	pickLog := m.pendingPickLog
@@ -1639,6 +1673,9 @@ func (m *Model) Handle(raw string) string {
 		go m.doRedetect()
 	case "start":
 		go m.startMirror()
+	case "toggleLink":
+		// 用户点 2 号卡开关（2026-12-15 与 mac 对齐）
+		m.toggleLinkMode()
 	case "stop":
 		go m.stopMirror()
 	case "choose":
@@ -1654,6 +1691,9 @@ func (m *Model) Handle(raw string) string {
 		}
 		m.userPicked = key
 		m.active = req.Serial
+		// 选中的设备只支持一种方式时，立刻把开关拨过去（不等下一轮轮询，避免闪一下）
+		// —— 与 mac 的 choose() 里调 syncLinkMode() 同一位置
+		m.syncLinkModeLocked()
 		// 僵死期间用户自己改选了 → 僵死快照作废，恢复时**不许**拿旧的覆盖回去
 		m.invalidateStuckPickLocked("用户手动改选")
 		m.mu.Unlock()
@@ -1973,6 +2013,37 @@ func (m *Model) snapshot() Snapshot {
 		rec = fmt.Sprintf("上次记录 %s:%d", m.record.IP, m.record.Port)
 	}
 
+	// ---- 2 号卡「投屏方式」（2026-12-15 与 mac 对齐）----
+	// 第二行取**当前开关那条链路**的设备：拨在 USB 就显示 USB 序列号、拨在无线就显示 IP。
+	link := LinkState{Mode: m.linkMode, Support: m.linkSupportLocked(), Tip: m.linkTip, TipSeq: m.linkTipSeq}
+	if r := m.selectedRowLocked(); r != nil {
+		link.HasDev = true
+		// 开关那条链路不在（握手 / 掉线）时退到另一条，与 linkSerialFor 同一口径
+		var d *adb.Device
+		if m.linkMode == "usb" {
+			if r.usb != nil {
+				d = r.usb
+			} else if r.wifi != nil {
+				d = r.wifi
+			} else {
+				d = r.other
+			}
+		} else {
+			if r.wifi != nil {
+				d = r.wifi
+			} else if r.usb != nil {
+				d = r.usb
+			} else {
+				d = r.other
+			}
+		}
+		if d != nil {
+			link.Name = m.displayName(*d)
+			link.IsUSB = d.IsUSB
+			link.Addr = d.Serial // 前端自己调 displayAddr 去掉端口（与 1 号卡同一套）
+		}
+	}
+
 	hint, tone := m.deriveHint()
 
 	// 探测区文案（与 macOS 一致）：扫描中显示过程文案，补间阶段"正在结束扫描…"
@@ -2255,6 +2326,7 @@ func (m *Model) snapshot() Snapshot {
 		Status:  st,
 		LanRows: lanRows,
 		USB:     usb,
+		Link:    link,
 		Quality: QualityState{
 			MaxSize: m.prefs.MaxSize, Bitrate: m.prefs.Bitrate, Codec: m.prefs.Codec,
 			FPS: m.prefs.FPS, NoAudio: m.prefs.NoAudio, Full: m.prefs.Fullscreen,
@@ -2318,4 +2390,163 @@ func sortStrings(in []string) []string {
 	out := append([]string{}, in...)
 	sort.Strings(out)
 	return out
+}
+
+// ---------- 2 号卡「投屏方式」开关（2026-12-15 与 mac 对齐）----------
+
+// linkSerialFor 按开关挑一条链路返回 serial；开关那条不在才退到另一条。
+// 调用方必须已持有 m.mu。
+func (m *Model) linkSerialFor(r *merged) string {
+	usable := func(d *adb.Device) string {
+		if d == nil || !(d.Online() || d.Handshaking()) {
+			return ""
+		}
+		return d.Serial
+	}
+	usb := usable(r.usb)
+	wifi := usable(r.wifi)
+	if m.linkMode == "usb" {
+		if usb != "" {
+			return usb
+		}
+		if wifi != "" {
+			return wifi
+		}
+	} else {
+		if wifi != "" {
+			return wifi
+		}
+		if usb != "" {
+			return usb
+		}
+	}
+	// 两条链路都不在场（握手中 / 掉线）→ 退回这一行的代表设备
+	if r.wifi != nil {
+		return r.wifi.Serial
+	}
+	if r.usb != nil {
+		return r.usb.Serial
+	}
+	if r.other != nil {
+		return r.other.Serial
+	}
+	return ""
+}
+
+// selectedRowLocked 当前生效的那一行（用户手选的那台，或唯一在线的那台）。
+// 与 mac 的 selectedRow 同一套规则。调用方必须已持有 m.mu。
+func (m *Model) selectedRowLocked() *merged {
+	var picked *merged
+	online := 0
+	var only *merged
+	for i := range m.merged {
+		r := &m.merged[i]
+		var d *adb.Device
+		if r.wifi != nil {
+			d = r.wifi
+		} else if r.usb != nil {
+			d = r.usb
+		} else {
+			d = r.other
+		}
+		if d == nil || !(d.Online() || d.Handshaking()) {
+			continue
+		}
+		key := m.snOf(d.Serial)
+		if st, ok := m.presence[key]; ok && st != nil && !st.IsOnline {
+			continue
+		}
+		online++
+		only = r
+		if picked == nil && m.userPicked != "" && key == m.userPicked {
+			if st, ok := m.presence[key]; ok && st != nil && st.IsPicked {
+				picked = r
+			}
+		}
+	}
+	if picked != nil {
+		return picked
+	}
+	if online == 1 {
+		return only
+	}
+	return nil
+}
+
+// linkSupportLocked 当前选中设备支持哪几种投屏方式：none / usbOnly / wifiOnly / both。
+// 调用方必须已持有 m.mu。
+func (m *Model) linkSupportLocked() string {
+	r := m.selectedRowLocked()
+	if r == nil {
+		return "none"
+	}
+	usb := r.usb != nil && (r.usb.Online() || r.usb.Handshaking())
+	wifi := r.wifi != nil && (r.wifi.Online() || r.wifi.Handshaking())
+	switch {
+	case usb && wifi:
+		return "both"
+	case usb:
+		return "usbOnly"
+	case wifi:
+		return "wifiOnly"
+	}
+	return "none"
+}
+
+// syncLinkModeLocked 设备只支持一种方式时，把开关自动拨到那一档。
+// 双在线 / 没选设备时不动 —— 开关听用户的。调用方必须已持有 m.mu。
+func (m *Model) syncLinkModeLocked() {
+	switch m.linkSupportLocked() {
+	case "usbOnly":
+		if m.linkMode != "usb" {
+			m.linkMode = "usb"
+			m.debugf("[投屏方式] 当前设备仅支持 USB → 开关自动拨到 USB")
+		}
+	case "wifiOnly":
+		if m.linkMode != "wifi" {
+			m.linkMode = "wifi"
+			m.debugf("[投屏方式] 当前设备仅支持 WiFi → 开关自动拨到无线")
+		}
+	}
+}
+
+// toggleLinkMode 用户点 2 号卡开关。
+// 设备只支持一种方式 → 不动开关，冒一条提示；否则正常切换。
+func (m *Model) toggleLinkMode() {
+	m.mu.Lock()
+	switch m.linkSupportLocked() {
+	case "usbOnly":
+		m.linkMode = "usb"
+		m.showLinkTipLocked("该设备仅支持 USB 投屏")
+	case "wifiOnly":
+		m.linkMode = "wifi"
+		m.showLinkTipLocked("该设备仅支持 WiFi 投屏")
+	default:
+		if m.linkMode == "wifi" {
+			m.linkMode = "usb"
+		} else {
+			m.linkMode = "wifi"
+		}
+		m.debugf("[投屏方式] 用户拨到 %s", m.linkMode)
+	}
+	m.mu.Unlock()
+	// 开关决定投屏走哪条链路 → 立刻重算 active 并推给界面
+	m.refreshDevices(false)
+}
+
+// showLinkTipLocked 冒提示，1 秒后自动消失（用户定：先 1 秒）。
+// 调用方必须已持有 m.mu。
+func (m *Model) showLinkTipLocked(text string) {
+	m.linkTip = text
+	m.linkTipSeq++
+	seq := m.linkTipSeq
+	go func() {
+		time.Sleep(1 * time.Second)
+		m.mu.Lock()
+		if m.linkTipSeq == seq {
+			m.linkTip = ""
+		}
+		m.mu.Unlock()
+		m.flush()
+	}()
 }

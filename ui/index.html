@@ -16,6 +16,7 @@
     </header>
     <section id="cardStatus" class="card card-teal"></section>
     <section id="cardUSB" class="card card-purple"></section>
+    <!-- 提示条容器已挪到 .toolbar 里（#linkTip） -->
     <section id="cardQuality" class="card card-green"></section>
     <section id="cardAbout" class="card card-pink"></section>
     <div class="left-actions">
@@ -29,6 +30,8 @@
     <header class="toolbar">
       <h1>控制台</h1>
       <span id="mirrorChip" class="chip chip-hidden"></span>
+      <!-- 2 号卡开关「无法切换」的提示条：贴在吸顶栏左侧、上下居中（2026-12-15 用户定） -->
+      <div id="linkTip" class="link-tip link-tip-hidden"></div>
     </header>
 
     <section class="group">

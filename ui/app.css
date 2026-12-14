@@ -282,6 +282,7 @@ body::before {
   display: flex; align-items: center; justify-content: center;
   gap: 8px;
   border-bottom: 1px solid var(--line);
+  position: relative;   /* 2 号卡的提示条（.link-tip）以它为定位参照 */
 }
 /* ---------- 工具栏吸顶（2026-12-13 用户要求） ----------
    只在 ≥4 台的「极客玩法」档生效：右栏内部滚动时工具栏钉在视口顶部，
@@ -726,4 +727,100 @@ body::before {
 }
 .heal-mask-hidden {
   display: none;
+}
+
+/* ---------- 2 号卡「投屏方式」（2026-12-15 与 mac 对齐）----------
+   几何照抄 mac 的 LinkModeSwitch，**别自己发明**：
+   · 胶囊宽 = 两个圆的直径 + 6px（trackW = knob * 2 + 6）；
+   · 圆停在最边上时距胶囊左右边缘各留 1px（inset = 1）；
+   · 图标与圆心**用同一个偏移量 travel** → 图标正好在圆内居中。
+   ⚠️ 图标必须各自绝对定位在圆心，**不能**用 flex 均分两半 —— 那样图标会偏出圆心。 */
+.link-row {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 10.5px; color: rgba(255,255,255,.88);
+  white-space: nowrap; overflow: hidden;
+}
+.link-row .spacer { flex: 1 1 auto; min-width: 0; }
+/* 第二行：有线 = 名字优先 + 序列号先截断；无线 = 见 .link-row-right */
+.link-row2 { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.link-name {
+  font-size: 10.5px; font-weight: 500; color: #fff;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  min-width: 0;
+}
+/* 有线：名字优先，序列号先让位截断；名字自己都放不下才截名字 */
+.link-row2.wired .link-name { flex: 0 1 auto; }
+.link-row2.wired .link-addr { flex: 0 1 auto; min-width: 0; }
+/* 无线（默认）：都左对齐，名字 + IP 紧挨着 */
+.link-row2.wireless .link-name { flex: 0 1 auto; }
+.link-row2.wireless .link-addr { flex: 0 0 auto; }
+/* 无线（放不下时）：IP 右对齐优先，名字吃掉剩余空间并截断 */
+.link-row2.wireless.overflow .link-name { flex: 1 1 auto; }
+.link-row2.wireless.overflow .link-addr { flex: 0 0 auto; margin-left: auto; }
+.link-addr {
+  font-size: 9.5px; color: rgba(255,255,255,.60);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.link-line3 {
+  font-size: 10.5px; color: rgba(255,255,255,.88);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.link-line3.faint { color: rgba(255,255,255,.82); }
+.link-empty { font-size: 10.5px; font-weight: 500; color: rgba(255,255,255,.82); }
+
+/* 开关：圆角最大化的胶囊 + 会左右滑动的圆形滑块。
+   圆在**图标下方图层**（z-index 更低），不遮挡图标；圆停在哪侧就代表哪种方式。
+   光源左上 → 内阴影暗部落右下、圆点投影落右下。 */
+.link-switch {
+  position: relative; flex: 0 0 auto; cursor: pointer;
+  width: 46px; height: 24px; border-radius: 12px;
+  background: rgba(0,0,0,.28);
+}
+/* 内阴影：光源左上 → 暗部落在右下内沿 */
+.link-switch::after {
+  content: ""; position: absolute; inset: 0; border-radius: 12px;
+  border: 2.5px solid transparent;
+  background: linear-gradient(135deg, rgba(0,0,0,.10), rgba(0,0,0,.42)) border-box;
+  -webkit-mask: linear-gradient(#000 0 0) padding-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor; mask-composite: exclude;
+  filter: blur(1.6px);
+  pointer-events: none;
+}
+.link-knob {
+  position: absolute; top: 2px; left: 50%;
+  width: 20px; height: 20px; margin-left: -10px; border-radius: 50%;
+  background: linear-gradient(135deg, rgba(255,255,255,.96), rgba(255,255,255,.80));
+  box-shadow: 1.5px 1.5px 2.5px rgba(0,0,0,.35);
+  transition: transform .26s cubic-bezier(.3,1.3,.5,1);
+  z-index: 1;               /* 圆在图标下方 */
+}
+.link-switch.usb  .link-knob { transform: translateX(-12px); }   /* travel = 46/2 - 20/2 - 1 = 12 */
+.link-switch.wifi .link-knob { transform: translateX(12px); }
+/* 两侧图标：在上层，位置与圆心同一个偏移量 → 图标正好在圆内居中 */
+.link-ico {
+  position: absolute; top: 50%; margin-top: -6px;
+  width: 12px; height: 12px; z-index: 2; pointer-events: none;
+}
+.link-ico.usb  { left: 50%; margin-left: -18px; }   /* 圆心 -12 再减半个图标 6 */
+.link-ico.wifi { left: 50%; margin-left: 6px; }     /* 圆心 +12 再减半个图标 6 */
+
+/* 「无法切换」提示条：贴在**右侧吸顶栏的左侧**、上下居中、左边距 12px
+   （2026-12-15 用户定）。⛔ 别放到整个 app 顶部 —— 那样会压住标题栏。 */
+.link-tip {
+  position: absolute; left: 12px; top: 50%; transform: translateY(-50%);
+  display: flex; align-items: center; gap: 6px;
+  font-size: 11.5px; font-weight: 600; color: #fff; white-space: nowrap;
+  padding: 6px 12px; border-radius: 999px;
+  background: rgba(0,0,0,.82);
+  border: .8px solid rgba(255,255,255,.18);
+  box-shadow: 2px 3px 6px rgba(0,0,0,.28);
+  pointer-events: none; z-index: 6;
+  animation: linkTipIn .24s cubic-bezier(.2,1.2,.4,1);
+}
+.link-tip svg { flex: 0 0 auto; }
+.link-tip-hidden { display: none; }
+@keyframes linkTipIn {
+  from { opacity: 0; transform: translateY(-50%) translateY(-10px); }
+  to   { opacity: 1; transform: translateY(-50%); }
 }

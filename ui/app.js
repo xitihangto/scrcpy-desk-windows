@@ -43,6 +43,8 @@ const LOG_ICON_TV = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none"
 const LOG_ICON_PHONE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#3A3A3C" stroke-width="1.8" stroke-linejoin="round" style="vertical-align:-1px;margin-right:4px"><rect x="7" y="2.2" width="10" height="19.6" rx="2.2"/><rect x="8.5" y="4.4" width="7" height="14.2" fill="#3A3A3C" stroke="none"/><path d="M11 20.6h2" stroke-linecap="round"/></svg>`;
 const ICON_REFRESH = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#1f2328" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:3px"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`;
 const ICON_NONE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#DE5257" stroke-width="2.2" stroke-linecap="round"><rect x="7" y="2" width="10" height="20" rx="2.4"/><path d="M4 4l16 16"/></svg>`;
+// 提示条用的圆圈 i（与 mac 的 info.circle.fill 对齐）
+const ICON_INFO = `<svg width="12" height="12" viewBox="0 0 24 24" fill="#FFFFFF"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 4.6a1.3 1.3 0 1 1 0 2.6 1.3 1.3 0 0 1 0-2.6zM13.4 17h-2.8v-6.4h2.8V17z"/></svg>`;
 
 function toneClass(tone) {
   return tone === "warn" ? "dot-warn" : tone === "accent" ? "dot-accent" : tone === "bad" ? "dot-bad" : "";
@@ -81,15 +83,85 @@ function renderStatus(s) {
   $("btnRedetect").onclick = () => send({ cmd: "redetect" });
 }
 
-function renderUSB(s) {
-  const u = s.usb;
-  $("cardUSB").innerHTML = `
-    <div class="card-head">${ICON_USB_LIGHT}<span>USB 插线探测</span>
-      <span class="spacer"></span>${u.present ? '<span class="card-badge badge-in">已插入</span>' : ''}</div>
-    <div class="card-desc" style="margin-top:6px">插上数据线会自动探测并切无线。</div>
-    ${u.present
-      ? `<div class="card-note"><strong>${esc(u.label)}</strong> <span style="opacity:.7">${esc(u.serial)}</span></div>`
-      : `<div class="card-note">当前没有 USB 设备</div>`}`;
+// ---------- 2 号卡「投屏方式」（2026-12-15 与 mac 对齐，替代原「USB 插线探测」卡）----------
+// ⚠️ 恒定三行、无标题行（用户定）：① 当前投屏方式 + 开关 ② 设备信息 / 兜底 ③ 支持方式 / 未选择。
+//    第三行必须恒定显示 —— 否则卡片高度会随选没选设备跳变。
+function renderLink(s) {
+  const L = s.link || {};
+  const mode = L.mode === "usb" ? "usb" : "wifi";
+  const support = L.support || "none";
+  const SUPPORT = { usbOnly: "USB", wifiOnly: "WIFI", both: "USB/WIFI" };
+
+  // 第一行：当前投屏方式 + 开关（靠右）
+  const row1 = `<div class="link-row"><span>当前投屏方式：${mode === "usb" ? "USB" : "无线"}</span>
+    <span class="spacer"></span>
+    <div class="link-switch ${mode}" id="linkSwitch">
+      <div class="link-knob"></div>
+      <span class="link-ico usb">${ICON_USB}</span>
+      <span class="link-ico wifi">${ICON_WIFI}</span>
+    </div></div>`;
+
+  // 第二行：有线 = 名字优先 + 序列号先截断；无线 = 都左对齐，放不下才 IP 右对齐（见 measureLinkRow2）
+  let row2;
+  if (L.hasDev) {
+    const addr = L.isUsb ? L.addr : displayAddr(L.addr);   // 无线去掉冒号端口号
+    row2 = `<div class="link-row2 ${L.isUsb ? "wired" : "wireless"}" id="linkRow2">
+      <span class="link-name">${esc(L.name)}</span>
+      <span class="link-addr">${esc(addr)}</span></div>`;
+  } else {
+    row2 = `<div class="link-empty">请在右侧设备栏选择投屏设备</div>`;
+  }
+
+  // 第三行：恒定显示
+  const row3 = support === "none"
+    ? `<div class="link-line3 faint">当前未选择设备</div>`
+    : `<div class="link-line3">当前设备支持投屏方式：${SUPPORT[support] || ""}</div>`;
+
+  const html = row1 + row2 + row3;
+  // 内容没变就不重建 DOM：否则每 2 秒重建会把 hover / 点击状态清掉（与 1 号卡同一做法）
+  const el = $("cardUSB");
+  if (el.dataset.html === html) return;
+  el.dataset.html = html;
+  el.innerHTML = html;
+  const sw = $("linkSwitch");
+  if (sw) sw.onclick = () => send({ cmd: "toggleLink" });
+  measureLinkRow2();
+}
+
+// 无线第二行的自动测量（对应 mac 的 ViewThatFits）：
+// 默认都左对齐；只有一行放不下、要截断了，才加 .overflow 变成「IP 右对齐 + 名字截断」。
+// ⚠️ 量的是**文字元素本身**（scrollWidth vs clientWidth），量外层容器会读到 overflow:hidden 之后的值。
+function measureLinkRow2() {
+  const row = $("linkRow2");
+  if (!row || !row.classList.contains("wireless")) return;
+  const name = row.querySelector(".link-name");
+  const addr = row.querySelector(".link-addr");
+  if (!name || !addr) return;
+  // 先摘掉 overflow 态量一次「自然宽度」：名字不截断 + IP 完整
+  row.classList.remove("overflow");
+  const need = name.scrollWidth + addr.scrollWidth + 4;   // 4 = gap
+  const have = row.clientWidth;
+  if (need > have + 0.5) row.classList.add("overflow");
+}
+
+// 「无法切换」提示条：贴在右侧吸顶栏左侧，1 秒后自动消失（后端清空 tip 后这里自动隐藏）
+let lastTipSeq = -1;
+function renderLinkTip(s) {
+  const L = s.link || {};
+  const el = $("linkTip");
+  if (!el) return;
+  if (!L.tip) {
+    el.classList.add("link-tip-hidden");
+    return;
+  }
+  // 只有新提示才重播动效：同一句提示在多次快照里出现时不要反复抖
+  if (L.tipSeq !== lastTipSeq) {
+    lastTipSeq = L.tipSeq;
+    el.innerHTML = `${ICON_INFO}<span>${esc(L.tip)}</span>`;
+    el.classList.remove("link-tip-hidden");
+    // 重新触发入场动画
+    el.style.animation = "none"; void el.offsetWidth; el.style.animation = "";
+  }
 }
 
 function renderQuality(s) {
@@ -206,6 +278,7 @@ window.addEventListener("resize", () => {
   applyRightLayout(layoutRows);
   syncRightScrollbar();
   syncLogScrollbar();
+  measureLinkRow2();     // 2 号卡第二行的自动测量也要跟着重算
 });
 
 // ---------- 自绘滚动条（右栏一条、日志框一条） ----------
@@ -583,7 +656,8 @@ function render(s) {
   last = s;
   renderHealMask(s);
   renderStatus(s);
-  renderUSB(s);
+  renderLink(s);
+  renderLinkTip(s);
   renderQuality(s);
   renderAbout(s);
   renderRows(s);
