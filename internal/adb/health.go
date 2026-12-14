@@ -10,16 +10,28 @@ import (
 	"time"
 )
 
-// 自愈路径上那 4 个外部命令的超时（2026-12-14 用户定）。
+// 自愈路径上那 3 个外部命令的超时（2026-12-14 用户定）。
 //
 // ⚠️ 这几个命令原来**没有超时**：一旦挂住，自愈就停在半路，界面一直冻在「正在恢复 adb 服务」。
-// 正常耗时实测：netstat / taskkill / tasklist 都在 100~200 毫秒；
+// 正常耗时实测：netstat / taskkill 都在 100~200 毫秒；
 // powershell 光启动就要 1~2 秒，性能差的机器更慢，所以给到 5 秒。
+//
+// ⚠️ **这组只管自愈路径**（要快）。启动 / 退出清理那条路用下面那组宽松的 ——
+// 启动时机器正忙，卡一下很正常，**绝不能因为超时就把清理跳过**（2026-12-14 踩过，见下）。
+// `tasklist` 不在自愈路径上，只在启动 / 退出清理里用，所以归下面那组。
 const (
 	timeoutNetstat    = 2 * time.Second
 	timeoutTaskkill   = 2 * time.Second
-	timeoutTasklist   = 2 * time.Second
 	timeoutPowerShell = 5 * time.Second
+)
+
+// 启动 / 退出清理用的超时：比自愈路径宽松得多。
+//
+// ⚠️ 这两个命令**不在自愈路径上**（自愈要快），启动时机器正忙、PowerShell 冷启动慢，
+// 给紧了就会「查不到 / 杀不掉」，反而把上次残留的僵死 server 留下来。
+const (
+	timeoutTasklistCleanup   = 10 * time.Second
+	timeoutPowerShellCleanup = 20 * time.Second
 )
 
 // runCmd 带超时的外部命令。超时后进程会被直接结束（CommandContext 的行为）。

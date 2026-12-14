@@ -298,11 +298,19 @@ func (c Client) KillServer() {
 	c.run(8*time.Second, "start-server")
 }
 
-// KillServerHard 关掉 adb server。
+// KillServerHard 关掉 adb server（**启动初始化**与**退出清理**都会调）。
 //
 // 顺序上"能快就快"：kill-server 通常几百毫秒就干净了，
 // 只有确认还有残留时才拉起 PowerShell（它启动就要 1~2 秒，
 // 之前每次退出都无脑调用，导致关窗口后要等 5 秒 adb 才消失）。
+//
+// ⚠️ **超时方向必须保守**（2026-12-14 真机踩到，代价是一整轮排查）：
+// 这里的两个命令今天被加过「自愈路径」那组紧超时（2 秒 / 5 秒），结果 ——
+// 机器一卡，`adbStillRunning()` 超时返回 false → **整个强杀被跳过** →
+// 上次残留的僵死 server 活下来 → 启动后每条 adb 命令都对着它白等满 5 秒超时
+// → 初始化极其漫长、connect 全失败 → **扫描发现 0 设备**；
+// 点「重新探测」也要先跑两次 `adb devices`（各白等 5 秒）才开始扫描。
+// 所以：① 清理路径用宽松超时；② **查不到一律当成「还在跑」**，宁可多杀一次也不能跳过。
 func (c Client) KillServerHard() {
 	c.KillServer()
 	if !adbStillRunning() {
@@ -310,14 +318,17 @@ func (c Client) KillServerHard() {
 	}
 	// 只杀我们自己目录下的 adb.exe，避免波及 Android Studio 等其它工具
 	ps := `Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*ScrcpyDesk*' } | Stop-Process -Force`
-	_, _ = runCmd(timeoutPowerShell, "powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
+	_, _ = runCmd(timeoutPowerShellCleanup, "powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
 }
 
-// adbStillRunning 用 tasklist 快速判断（比 PowerShell 快一个数量级）
+// adbStillRunning 用 tasklist 快速判断（比 PowerShell 快一个数量级）。
+//
+// ⚠️ **超时 / 出错一律按「还在跑」处理**（返回 true）—— 查不到 ≠ 已经没了。
+// 返回 false 就等于让 KillServerHard 跳过强杀，残留的僵死 server 会拖垮整个启动流程。
 func adbStillRunning() bool {
-	out, err := runCmd(timeoutTasklist, "tasklist", "/FI", "IMAGENAME eq adb.exe", "/NH")
+	out, err := runCmd(timeoutTasklistCleanup, "tasklist", "/FI", "IMAGENAME eq adb.exe", "/NH")
 	if err != nil {
-		return false
+		return true // 保守：查不到就当它还在，继续走强杀
 	}
 	return strings.Contains(strings.ToLower(string(out)), "adb.exe")
 }
