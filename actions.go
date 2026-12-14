@@ -1630,7 +1630,10 @@ func (m *Model) Shutdown() {
 	}
 	m.logf("开始退出清理：停投屏、关 adb server")
 	if _, err := os.Stat(m.adb.Bin); err == nil {
-		m.adb.KillServerHard()
+		// 退出只关不起（与启动的 ResetServer 区别就在最后那步 start-server）
+		for _, line := range m.adb.ShutdownServer() {
+			m.debugf("[清理] %s", line)
+		}
 	}
 	m.logf("已退出：投屏进程与 adb server 均已关闭")
 }

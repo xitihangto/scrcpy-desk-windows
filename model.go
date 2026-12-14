@@ -675,9 +675,13 @@ func (m *Model) Run() {
 		// 预热阶段（固定 3.5 秒）：kill + start server + TCP 扫网段排僵尸。
 		// 全程只动后台，界面就是死的"正在预热，请稍后"（橙色渐变条占位），不参与总参数。
 		warmT0 := time.Now()
-		// 启动时用"硬清理"：kill-server 偶尔杀不掉僵死的 server，会一直占着 5037
+		// 启动时用"重置"：kill-server 偶尔杀不掉僵死的 server，会一直占着 5037
 		// 导致之后所有 connect 都失败（真机上表现为"扫得到却连不上"）。
-		m.adb.KillServerHard()
+		// ⚠️ **顺序必须是「杀 → 查残留 → 强杀 → 最后起服务」**（见 ResetServer 注释）：
+		// 上一版是先起服务再强杀，等于自己把刚起的服务干掉，启动结束时一个服务都没有。
+		for _, line := range m.adb.ResetServer() {
+			m.debugf("[清理] %s", line)
+		}
 		ifaces := netprobe.LocalIPv4s()
 		prefixes := make([]string, 0, len(ifaces))
 		for _, ifc := range ifaces {

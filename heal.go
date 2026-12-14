@@ -15,7 +15,7 @@ import (
 type knownDev struct{ addr, sn string }
 
 // serverStuckOwnGuide 僵死的是**我们自己**的 adb server 时给用户看的一句话。
-// 这种情况下用户重启 app 就能恢复（退出时 KillServerHard 会把它清掉）。
+// 这种情况下用户重启 app 就能恢复（退出时 ShutdownServer 会把它清掉）。
 //
 // ⚠️ **自己的 server 绝不出长文案**：长文案是给「别人的 server」准备的，
 // 那种情况 app 无权动手、才需要用户开命令行。

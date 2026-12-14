@@ -292,45 +292,117 @@ func (c Client) StartServerTimeout(timeout time.Duration) error {
 	return nil
 }
 
-// KillServer 重启 adb server（会断掉所有传输，投屏中禁止调用）
-func (c Client) KillServer() {
-	c.run(8*time.Second, "kill-server")
-	c.run(8*time.Second, "start-server")
-}
+// ResetServer **启动初始化专用**：把 adb server 彻底重置成一个干净的新服务。
+//
+// ⚠️ **顺序是铁律**（2026-12-14 真机踩到，代价是一整轮排查）：
+//
+//	① kill-server            正常几百毫秒就干净
+//	② 查残留（tasklist）      只可能查到**上次残留**的，因为这时还没起新的
+//	③ 强杀残留（PowerShell）  只杀我们自己目录下的 adb.exe，不越界
+//	④ 等 5037 释放           总预算 2 秒
+//	⑤ **最后才 start-server** ← 必须收尾，否则启动结束时机器上一个服务都没有
+//
+// **上一版的顺序是错的**：先 kill+start，再查残留、再强杀 ——
+// 第 ② 步查到的正是第 ① 步**刚起的那个**，第 ③ 步把它杀了，之后没有任何人再起服务。
+// 后果：扫描开场那句读设备列表对着「没有服务」白等满 5 秒、两台设备 connect 全部失败
+// → 首扫 0 设备、上屏 0 设备；等用户点「重新探测」时，下一条 adb 命令自己把服务拉起来
+// 才恢复正常。日志特征：`[预热] 用时 8.5s`（正常 2~3 秒）+ `[N] 扫描开场 N=0` 卡 5 秒。
+//
+// 返回每一步的实测记录，调用方写进 debug.log —— 这条路以前**一行日志都没有**，
+// 出问题只能靠时间反推。
+func (c Client) ResetServer() []string {
+	var logs []string
 
-// KillServerHard 关掉 adb server（**启动初始化**与**退出清理**都会调）。
-//
-// 顺序上"能快就快"：kill-server 通常几百毫秒就干净了，
-// 只有确认还有残留时才拉起 PowerShell（它启动就要 1~2 秒，
-// 之前每次退出都无脑调用，导致关窗口后要等 5 秒 adb 才消失）。
-//
-// ⚠️ **超时方向必须保守**（2026-12-14 真机踩到，代价是一整轮排查）：
-// 这里的两个命令今天被加过「自愈路径」那组紧超时（2 秒 / 5 秒），结果 ——
-// 机器一卡，`adbStillRunning()` 超时返回 false → **整个强杀被跳过** →
-// 上次残留的僵死 server 活下来 → 启动后每条 adb 命令都对着它白等满 5 秒超时
-// → 初始化极其漫长、connect 全失败 → **扫描发现 0 设备**；
-// 点「重新探测」也要先跑两次 `adb devices`（各白等 5 秒）才开始扫描。
-// 所以：① 清理路径用宽松超时；② **查不到一律当成「还在跑」**，宁可多杀一次也不能跳过。
-func (c Client) KillServerHard() {
-	c.KillServer()
-	if !adbStillRunning() {
-		return
+	t0 := time.Now()
+	r := c.run(8*time.Second, "kill-server")
+	logs = append(logs, fmt.Sprintf("kill-server 用时 %.2fs（err=%v）", time.Since(t0).Seconds(), r.Err))
+
+	t1 := time.Now()
+	running, how := adbStillRunning()
+	logs = append(logs, fmt.Sprintf("查残留 %.2fs → %s", time.Since(t1).Seconds(), how))
+	if running {
+		t2 := time.Now()
+		killed := forceKillOwnAdb()
+		logs = append(logs, fmt.Sprintf("强杀残留 %.2fs → %s", time.Since(t2).Seconds(), killed))
 	}
-	// 只杀我们自己目录下的 adb.exe，避免波及 Android Studio 等其它工具
-	ps := `Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*ScrcpyDesk*' } | Stop-Process -Force`
-	_, _ = runCmd(timeoutPowerShellCleanup, "powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
+
+	t3 := time.Now()
+	released := waitPortReleased(2 * time.Second)
+	logs = append(logs, fmt.Sprintf("等 5037 释放 %.2fs → %s", time.Since(t3).Seconds(), released))
+
+	// ⚠️ 必须以起服务收尾 —— 少了这一步，前面清理得再干净，启动后也没有服务可用。
+	t4 := time.Now()
+	sr := c.run(8*time.Second, "start-server")
+	logs = append(logs, fmt.Sprintf("start-server 用时 %.2fs（err=%v）", time.Since(t4).Seconds(), sr.Err))
+
+	return logs
 }
 
-// adbStillRunning 用 tasklist 快速判断（比 PowerShell 快一个数量级）。
+// ShutdownServer **退出清理专用**：把 adb server 关掉，**不起新的**。
 //
-// ⚠️ **超时 / 出错一律按「还在跑」处理**（返回 true）—— 查不到 ≠ 已经没了。
-// 返回 false 就等于让 KillServerHard 跳过强杀，残留的僵死 server 会拖垮整个启动流程。
-func adbStillRunning() bool {
+// 顺序与 ResetServer 前四步相同，只是没有最后的 start-server ——
+// 退出就是要让它消失。
+func (c Client) ShutdownServer() []string {
+	var logs []string
+
+	t0 := time.Now()
+	r := c.run(8*time.Second, "kill-server")
+	logs = append(logs, fmt.Sprintf("kill-server 用时 %.2fs（err=%v）", time.Since(t0).Seconds(), r.Err))
+
+	t1 := time.Now()
+	running, how := adbStillRunning()
+	logs = append(logs, fmt.Sprintf("查残留 %.2fs → %s", time.Since(t1).Seconds(), how))
+	if running {
+		t2 := time.Now()
+		killed := forceKillOwnAdb()
+		logs = append(logs, fmt.Sprintf("强杀残留 %.2fs → %s", time.Since(t2).Seconds(), killed))
+	}
+
+	return logs
+}
+
+// forceKillOwnAdb 用 PowerShell 强杀**我们自己目录下**的 adb.exe。
+// 只按路径匹配，不按进程名 —— 避免波及 Android Studio 等其它工具。
+func forceKillOwnAdb() string {
+	ps := `Get-Process adb -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*ScrcpyDesk*' } | Stop-Process -Force`
+	if _, err := runCmd(timeoutPowerShellCleanup, "powershell", "-NoProfile", "-NonInteractive", "-Command", ps); err != nil {
+		return fmt.Sprintf("执行出错（%v）", err)
+	}
+	return "已执行"
+}
+
+// waitPortReleased 等 5037 释放，**总预算**看表算，不数次数。
+//
+// ⚠️ 数次数的话，单次 netstat 的 2 秒超时叠 10 次就是 20 多秒，远超「等 2 秒」的本意。
+func waitPortReleased(budget time.Duration) string {
+	deadline := time.Now().Add(budget)
+	for time.Now().Before(deadline) {
+		if !PortServerListening() {
+			return "已释放"
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if PortServerListening() {
+		return "超时仍在占用（可能不是我们的进程，不越界）"
+	}
+	return "已释放"
+}
+
+// adbStillRunning 用 tasklist 判断还有没有 adb.exe 活着。
+//
+// ⚠️ **超时 / 出错一律按「还在跑」处理** —— 查不到 ≠ 已经没了。
+// 返回 false 就等于让强杀被跳过，上次残留的僵死 server 会拖垮整个启动流程。
+//
+// 第二个返回值是给日志看的说明。
+func adbStillRunning() (bool, string) {
 	out, err := runCmd(timeoutTasklistCleanup, "tasklist", "/FI", "IMAGENAME eq adb.exe", "/NH")
 	if err != nil {
-		return true // 保守：查不到就当它还在，继续走强杀
+		return true, fmt.Sprintf("查不到（%v），保守当作还在跑", err) // 保守：继续走强杀
 	}
-	return strings.Contains(strings.ToLower(string(out)), "adb.exe")
+	if strings.Contains(strings.ToLower(string(out)), "adb.exe") {
+		return true, "有残留"
+	}
+	return false, "无残留"
 }
 
 // PortOpen 探活一个 TCP 端口（仅用于扫描/诊断，投屏期间不要调用）
