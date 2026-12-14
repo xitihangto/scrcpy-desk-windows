@@ -260,8 +260,9 @@ hasUSB:  true→false 且 hasWifi 仍 true → 🔌 xxx 的 USB 已断开，已�
 
 - **IP 的唯一用途：投屏连接（`adb connect <ip>:5555`）。**
 - **禁止**：`lastIP == ip`、`presence[ip]` 这类"用 IP 核对设备身份"的写法。
-- **允许**：把 `ip:port` 归一化成 SN 的那一步（`snOf` / `deviceKey` 内部按 IP 反查 SN）——
-  那是"从地址找设备"，不是"核对身份"。
+- **允许**：把 `ip:port` 归一化成 SN 的那一步（`snOf` / `deviceKey`）——
+  但它**只查 `serialAlias` 映射**，查不到就暂时用地址本身，
+  **⛔ 绝不按 IP 反查**。那是"从地址找设备"，不是"核对身份"。
 
 **踩过的坑**：同一台设备同时存在 `SN` 和 `旧 ip:port` 两个 key，按 IP 兜底会导致
 同一台机器显示两行（一在线一离线）、误报掉线、图标类型错乱。

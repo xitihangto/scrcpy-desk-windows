@@ -43,7 +43,7 @@ Scrcpy Desk 的 Windows 版：给 [scrcpy](https://github.com/Genymobile/scrcpy)
 - 投屏：调用官方 `scrcpy.exe`，画面仍是 scrcpy 自己的原生窗口
 - 设计基准：**1:1 复刻 macOS 版**（配色/圆角/间距/字号，见 §五）
 
-macOS 版在 `../ScrcpyDesk/`（SwiftUI），已发布到 v0.10.4，所有产品规则都从那边继承。
+macOS 版在 `../ScrcpyDesk/`（SwiftUI），已发布到 v1.0.9，所有产品规则都从那边继承。
 
 ---
 
@@ -104,7 +104,7 @@ ScrcpyDesk-Windows/
 
 ```bash
 scripts/fetch-scrcpy.sh        # 首次：拉官方 scrcpy win64 到 vendor-bin/
-scripts/build.sh 0.1.0         # 产出 dist/ScrcpyDesk-Windows-{amd64,arm64}.zip
+scripts/build.sh 0.2.8         # 产出 dist/ScrcpyDesk-Windows-{amd64,arm64}.zip
 ```
 
 需要 `go-winres`（改了 `winres/` 里的图标或清单后要重新生成 syso）：
@@ -208,18 +208,15 @@ go build -trimpath -ldflags "-s -w -H=windowsgui" -o dist\ScrcpyDesk.exe .
 
 ---
 
-## 六·五、当前策略：只修不增（2026-12-05 定）
+## 六·五、当前策略（2026-12-14 更新）
 
-Windows 版每加一个功能，就要多赌一次"中间层的行为"，而中间层（宿主 / 虚拟机 / USB 直通 / 虚拟声卡）
-并不在我们的控制范围内。结果是**修得越多、验证面越大、越难判断真假问题**。
+**「只修不增」的冻结已解除** —— 用户已在真实 Windows 机器上接手并持续验证，
+功能与 macOS 版逐条对齐（健康探测与自愈、固定行序、身份固化、纯 USB 掉线后 WiFi 复活等）。
 
-所以现在：**冻结功能，先把真机基线跑通**。
+仍然成立的两条：
 
-- 不再新增功能（托盘、多设备优化、自动更新等都先放下）
-- 只修真机上复现的问题
-- 任何"只在虚拟机里出现"的现象，先记为环境问题，不写代码去适配
-
-macOS 版不受此限，它没有中间层，出问题就是真问题。
+- **只在真实 Windows 上验证**；虚拟机里的现象先记为环境问题，不写代码去适配。
+- **macOS 是基准**：发现 mac 有疑点只报告、不擅自动；win 跟着 mac 的结论走。
 
 ## 七、接手后建议的下一步
 
@@ -227,7 +224,7 @@ macOS 版不受此限，它没有中间层，出问题就是真问题。
 2. 声音问题已知结论：先看**手机媒体音量**（见 §二），不要一上来怀疑 SDL/声卡
 3. 补齐功能：多设备场景、扫描在「已连接」状态下的行为、托盘/最小化（未做）
 4. 排版与仓库：本地 git 尚无远端，**按用户要求先不建 GitHub 仓库**，等确认可用后再建
-5. 版本号仍是 `0.1.0`，界面里的「关于」卡片也是这个值
+5. 版本号现在是 `0.2.8`（macOS 版是 `1.0.9`），界面里的「关于」卡片也是这个值
 
 ---
 

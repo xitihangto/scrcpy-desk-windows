@@ -61,7 +61,7 @@ dist\ScrcpyDesk.exe
 
 ```bash
 scripts/fetch-scrcpy.sh          # 下载官方 scrcpy win64 到 vendor-bin/
-scripts/build.sh 0.1.0           # 产出 dist/ScrcpyDesk-Windows-{amd64,arm64}.zip
+scripts/build.sh 0.2.8           # 产出 dist/ScrcpyDesk-Windows-{amd64,arm64}.zip
 ```
 
 产物目录结构（解压即用）：

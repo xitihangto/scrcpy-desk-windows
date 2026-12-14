@@ -209,7 +209,7 @@ Apache-2.0。内嵌的 scrcpy / adb 遵循各自上游许可。
 
 ### 发版步骤
 
-1. 把 `model.go` 里的 `appVersion` 改成新版本号（如 `0.1.2`）
+1. 把 `model.go` 里的 `appVersion` 改成新版本号（当前 `0.2.8`）
 2. 通读 README，按上面的清单核对一遍
 3. 更新 `docs/ui-preview.png`（界面有变化时用真实截图）
 4. 提交并打 tag：

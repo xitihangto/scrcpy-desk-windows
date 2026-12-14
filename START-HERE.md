@@ -16,7 +16,7 @@
 
 ---
 
-## 二、现在的状态（2026-12-06）
+## 二、现在的状态（2026-12-14）
 
 ### 已验证可用
 
@@ -84,8 +84,8 @@ dist\run\ScrcpyDesk.exe
 **只有 CI 构建，任何情况下都不要本地打包上传。**
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.8
+git push origin v0.2.8
 ```
 
 CI（`.github/workflows/build.yml`）会自动：
@@ -114,8 +114,9 @@ CI（`.github/workflows/build.yml`）会自动：
 
 - [ ] 长期稳定性测试（长时间投屏是否会掉）
 - [ ] 小米 / OPPO / vivo 等非华为机型实测
-- [ ] 多设备场景
 - [ ] 评估"程序内置 ADB 驱动 + 一键安装"的可行性
+- [ ] adb 自愈五项（全员让路 / 命令超时 / 报错复核 / 静默收敛 / 长文案带进程号）真机复测
+- [ ] 补齐 CHANGELOG（12-14 那一批改动尚未记录）
 
 ---
 
