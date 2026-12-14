@@ -450,13 +450,39 @@ type Model struct {
 	// **重新探测 / 重置 App 时清空**（一切重来）；不落盘，重启 App 自然按当次扫描顺序排。
 	rowOrder     map[string]int
 	rowOrderNext int
-	stopReq      bool // 用户主动停止：用来区分「手动停」和「意外中断」
-	paused       bool // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
-	hint         string
-	hintTone     string
-	notice       string
-	noticeAt     time.Time
-	scanFound    int // -1 = 还没扫过
+
+	// ——— 掉线设备用 WiFi 复活（2026-12-14 与 mac 对齐）———
+	// 轮询里已经核对过序列号的无线地址：拿到**明确结论**才记（认领 / 是别的设备 / 那台已在线）。
+	// ⚠️ 连接失败 / 读不到序列号**不记** —— 那多半是设备刚开 WiFi 调试、adb 还没准备好，
+	// 记了就等于整个会话永久放弃这个地址。扫描 / 重新探测 / 重置 App 时清空。
+	snVerifiedAddrs map[string]bool
+	// 复活扫描上次开始的时刻（节流用）。
+	lastReviveScanAt time.Time
+	// 复活扫描的最小间隔：**2 秒**（与轮询同频）。
+	//
+	// ⚠️ mac 上原来定的是 30 秒，**实测证明定得毫无道理**（2026-12-14）：
+	//   - 253 个地址全部并发探测，整轮只要 **0.41 秒**（耗时由「没人应答的地址等满 400ms 超时」
+	//     决定，跟地址总数无关）；有响应的地址 5~50 毫秒就回来了。
+	//   - 每轮 CPU 只要 **33 毫秒**（占单核 8%），内存不涨、连接用完即关不泄漏。
+	//   - 挂在 2 秒轮询里，CPU 占比约 **1.6%**。
+	//   而 30 秒的间隔意味着 98% 的时间在空转，用户拔线后要干等半分钟。
+	reviveScanInterval time.Duration
+	// 复活扫描正在跑（探测还没全部结束）。**只在持有 m.mu 时读写。**
+	// 流式改造后扫描不阻塞轮询，所以必须有这个标记防止两轮扫描叠在一起。
+	reviveScanInFlight bool
+	// 上一次打「开始扫描」日志时的掉线设备集合 —— 集合没变就不重复打，
+	// 否则 2 秒一轮会把 debug.log 刷满（真正有用的日志是「扫到了什么 / 认没认领」）。
+	lastReviveOrphanKey string
+	// 复活扫描交上来、待处理的地址（要跑 adb，必须串行）。
+	reviveQueue chan reviveTask
+
+	stopReq   bool // 用户主动停止：用来区分「手动停」和「意外中断」
+	paused    bool // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
+	hint      string
+	hintTone  string
+	notice    string
+	noticeAt  time.Time
+	scanFound int // -1 = 还没扫过
 	// 探测进度显示（UI 用）：真实进度写 rawScanned，显示值 scanShown 平滑追赶
 	rawScanned      int
 	scanShown       int
@@ -528,7 +554,10 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 		scanFound: -1,
 		debugfOn:  true, // 临时详细 debug
 
-		lastKnownIsTV: map[string]bool{},
+		lastKnownIsTV:      map[string]bool{},
+		snVerifiedAddrs:    map[string]bool{},
+		reviveScanInterval: 2 * time.Second,
+		reviveQueue:        make(chan reviveTask, 64),
 	}
 	exe, err := os.Executable()
 	if err == nil {
@@ -591,6 +620,8 @@ func (m *Model) Run() {
 	m.logf("Scrcpy Desk %s 启动（%s）", appVersion, runtime.GOARCH)
 	m.debugf("[启动] 参数=%v 实验模式=%v", os.Args, netprobe.BypassAllFilters)
 	m.logDiagnostics()
+	// 复活扫描交上来的地址要跑 adb，必须串行消费 —— 起一个常驻 worker。
+	go m.reviveWorker()
 	m.flush()
 
 	// 初始化直接复用「重新探测」的流程（与按钮完全一致），不再单独拼一套
@@ -667,9 +698,18 @@ func (m *Model) Run() {
 			if skip {
 				continue
 			}
+			// adb 列表里出现**不认识**的无线地址 → 读序列号核对，对得上离线的已知设备就认领
+			//（2026-12-14 与 mac 对齐）。必须在 refreshDevices 的 C 规则过滤**之前**跑，
+			// 否则那个地址会被当成「不认识的新设备」丢掉。
+			if list, err := m.adb.Devices(); err == nil {
+				m.adoptWirelessBySN(list)
+			}
 			m.refreshDevices(false)
 			m.probeNewUSBFn()        // 新插的 USB：探测一次 Wi-Fi，不重试
 			m.retryOfflineWireless() // 掉线的无线设备：每轮自动重连一次
+			// 纯 USB 设备掉线后主动扫网段找它（adb 不会凭空去连一台设备，必须有人发 connect）。
+			// 2 秒一轮、流式处理；都在线时零开销。
+			m.reviveOfflineByScan()
 			m.flush()
 		}
 	}
@@ -1456,6 +1496,9 @@ func (m *Model) resetAll() {
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空，否则新设备会被当成"已存在"
 	m.rowOrder = map[string]int{}             // 行序记忆也归零（重置 = 从零开始）
 	m.rowOrderNext = 0
+	m.snVerifiedAddrs = map[string]bool{} // 复活扫描的已核对地址也归零（重置 = 从零开始）
+	m.lastReviveScanAt = time.Time{}
+	m.lastReviveOrphanKey = ""
 	m.lastKnownIsTV = map[string]bool{} // 设备类型记忆也归零（提示文案退回不预设类型）
 	m.pendingUnreachable = nil
 	m.merged = nil

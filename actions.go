@@ -226,6 +226,280 @@ func (m *Model) retryOfflineWireless() {
 	}
 }
 
+// adoptWirelessBySN adb 列表里出现**不认识**的无线地址 → 读一次序列号核对，
+// 对得上总参数里某台「已认识但当前不在场」的设备 → 认领，让它用 WiFi 重新上线。
+//
+// 2026-12-14 与 mac 对齐。**为什么需要**：纯 USB 设备拔线后，总参数里没有它的 IP：
+//
+//	① 自动重连要求「记着 IP」→ 永远轮不到它；
+//	② 就算 adb 里出现了它的无线地址，轮询的 C 规则也会当成「不认识的新设备」丢掉。
+//
+// ⛔ 这是「连上设备读到序列号再核对」，**不是由 IP 反查身份** —— 合法途径。
+// ⛔ 认不出来的地址**什么都不做**（不删映射、不断开）—— 那是别人的设备或别的 app 的连接。
+//
+// 必须在轮询里、C 规则过滤**之前**调用。
+func (m *Model) adoptWirelessBySN(list []adb.Device) {
+	m.mu.Lock()
+	var candidates []string
+	for _, d := range list {
+		if d.IsUSB || !d.Online() || !strings.Contains(d.Serial, ":") {
+			continue
+		}
+		if m.snVerifiedAddrs[d.Serial] {
+			continue
+		}
+		if m.isKnownSerialLocked(d.Serial, false) {
+			continue
+		}
+		candidates = append(candidates, d.Serial)
+	}
+	m.mu.Unlock()
+	if len(candidates) == 0 {
+		return
+	}
+
+	for _, addr := range candidates {
+		meta := m.adb.FetchMetaTimeout(addr, 1800*time.Millisecond)
+		// ⚠️ 「有没有真读到 SN」必须看 SNReal —— FetchMeta 读失败时 SN 会被兜底成地址本身，
+		//    判 `SN == ""` 是死代码（这条坑 2026-12-13 踩过）。
+		if !meta.SNReal {
+			// 读不到序列号多半是 adb 抽风，**不记表**，下一轮还能再试
+			m.debugf("[WiFi认领] %s 读不到序列号，下一轮再试（保留原状，不断开）", addr)
+			continue
+		}
+		// 拿到明确结论了，记一笔，别每 2 秒重读一遍
+		m.mu.Lock()
+		m.snVerifiedAddrs[addr] = true
+		st := m.presence[meta.SN]
+		m.mu.Unlock()
+		if st == nil {
+			m.debugf("[WiFi认领] %s 的序列号 %s 不在总参数里 → 是别的设备，不认领", addr, meta.SN)
+			continue
+		}
+		m.mu.Lock()
+		online := st.IsOnline
+		m.mu.Unlock()
+		if online {
+			// 这台此刻在线（多半是同台的另一条链路），交给既有逻辑处理，不抢
+			m.debugf("[WiFi认领] %s 的序列号 %s 当前在线，不认领", addr, meta.SN)
+			continue
+		}
+		m.debugf("[WiFi认领] %s 的序列号 %s 与已认识但离线的设备一致 → 认领，用 WiFi 重新上线", addr, meta.SN)
+		m.pinAlias(meta.SN, addr)
+		m.markWifiOnline(meta.SN, addr)
+	}
+}
+
+// reviveOfflineByScan 纯 USB 识别的设备掉线后，主动扫网段找 5555 端口，
+// 连上后核对序列号，对得上就认领 —— 让它用 WiFi 形式重新上线。
+//
+// 2026-12-14 与 mac 对齐（mac `3e22469`）。**只靠轮询，不靠 mDNS**。
+//
+// **为什么 adoptWirelessBySN 不够**：它只能覆盖「adb 列表里已经出现」的情况；
+// 而纯 USB 设备拔线后，adb 列表里压根不会有它的无线地址 —— adb 不会凭空去连一台设备，
+// 必须有人发 connect。所以必须轮询里主动扫网段去连。
+//
+// **做法（流式）**：并发探本机网段的 5555 端口，**哪个地址一有响应就立刻**
+// connect → 读序列号核对 → 对得上总参数里某台「已认识但当前不在场」的设备 → 认领上屏。
+// 不等整轮扫完 —— 实测有响应的地址 5~50 毫秒就回来了，
+// 而没人应答的地址要等满超时，等它们纯属浪费。
+//
+// ⛔ 这是「连上设备读到序列号再核对」，**不是由 IP 反查身份** —— 合法途径。
+// ⛔ 认不出来的地址**什么都不做**（不删映射、不断开）。
+//
+// **负担（2026-12-14 mac 实测）**：整轮 253 个地址 0.41 秒、CPU 33 毫秒（占单核 8%），
+// 内存不涨、连接用完即关不泄漏。挂在 2 秒轮询里，CPU 占比约 1.6%。
+//   - 只在「确实有设备掉线、且它没有 IP 记录」时才扫；都在线时零开销；
+//   - 投屏期间绝不跑（最高优先级原则）；
+//   - 扫描不阻塞轮询（探测在 goroutine 上跑，本函数立刻返回）。
+func (m *Model) reviveOfflineByScan() {
+	m.mu.Lock()
+	// 投屏期间绝不碰网络；探测期间总参数正在重建，也不跑
+	if m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
+		m.scan.Running || m.scanStage == "identifying" {
+		m.mu.Unlock()
+		return
+	}
+	// 上一轮探测还没全部结束就别再起一轮（流式改造后不再等，所以要自己挡）
+	if m.reviveScanInFlight {
+		m.mu.Unlock()
+		return
+	}
+	// 只为「已认识、当前不在场、且没有 IP 记录」的设备跑 —— 有 IP 的交给自动重连
+	var orphanKeys []string
+	for key, st := range m.presence {
+		if st != nil && !st.IsOnline && st.LastIP == "" {
+			orphanKeys = append(orphanKeys, key)
+		}
+	}
+	if len(orphanKeys) == 0 {
+		m.mu.Unlock()
+		return
+	}
+	// 节流：两次扫描至少隔 2 秒（与轮询同频）
+	if !m.lastReviveScanAt.IsZero() && time.Since(m.lastReviveScanAt) < m.reviveScanInterval {
+		m.mu.Unlock()
+		return
+	}
+	m.lastReviveScanAt = time.Now()
+	port := 5555
+	if m.record != nil && m.record.Port != 0 {
+		port = m.record.Port
+	}
+	m.reviveScanInFlight = true
+	m.mu.Unlock()
+
+	// ⚠️ 下面两件事都要做 I/O（读僵尸清单文件 / 枚举网卡），**必须在锁外**做 ——
+	// 界面读状态也要抢这把锁，持锁做 I/O 会让界面卡顿。
+	zombies := map[string]bool{}
+	for _, z := range m.st.LoadZombiePrefixes() {
+		zombies[z] = true
+	}
+	var hosts []string
+	for _, ifc := range netprobe.LocalIPv4s() {
+		if zombies[ifc.Prefix] {
+			continue // VPN 伪造端口全开的网段，扫了也是白扫
+		}
+		for i := 1; i <= 254; i++ {
+			ip := fmt.Sprintf("%s.%d", ifc.Prefix, i)
+			if ip == ifc.IP.String() {
+				continue // 自己不用探
+			}
+			hosts = append(hosts, ip)
+		}
+	}
+
+	// 「开始扫描」只在掉线设备集合变化时打一次，否则 2 秒一轮会把 debug.log 刷满
+	sort.Strings(orphanKeys)
+	orphanKey := strings.Join(orphanKeys, ",")
+	m.mu.Lock()
+	if orphanKey != m.lastReviveOrphanKey {
+		m.lastReviveOrphanKey = orphanKey
+		m.debugf("[复活扫描] %d 台掉线设备没有 IP 记录（%s），扫 %d 个地址找 %d",
+			len(orphanKeys), orphanKey, len(hosts), port)
+	}
+	m.mu.Unlock()
+
+	if len(hosts) == 0 {
+		m.mu.Lock()
+		m.reviveScanInFlight = false
+		m.mu.Unlock()
+		return
+	}
+
+	var wg sync.WaitGroup
+	for _, ip := range hosts {
+		wg.Add(1)
+		go func(ip string) {
+			defer wg.Done()
+			if !netprobe.PortOpen(ip, port, 400*time.Millisecond) {
+				return
+			}
+			// ⚠️ 有响应就**立刻**处理，不等整轮扫完。
+			// 处理动作（connect / getprop）要跑 adb，放进串行 channel 排队，
+			// 多个地址同时响应时不会并发打 adb。
+			//
+			// ⚠️ **队列满就丢弃、绝不能阻塞**：这里阻塞会让 wg 永远等不到 Done，
+			// reviveScanInFlight 永远放不回来 → 复活扫描整个卡死。
+			// 丢弃是安全的：这个地址没记进 snVerifiedAddrs，下一轮还能再试。
+			select {
+			case m.reviveQueue <- reviveTask{ip: ip, port: port}:
+			default:
+				m.debugf("[复活扫描] %s:%d 队列已满，本轮跳过（下一轮再试）", ip, port)
+			}
+		}(ip)
+	}
+	go func() {
+		wg.Wait()
+		m.mu.Lock()
+		m.reviveScanInFlight = false
+		m.mu.Unlock()
+	}()
+}
+
+// reviveTask 复活扫描里「有响应、待处理」的一个地址
+type reviveTask struct {
+	ip   string
+	port int
+}
+
+// adoptRevivedAddr 复活扫描里某个地址**有响应** → 立刻连接 + 核对序列号 + 对得上就认领。
+// 由 reviveWorker 串行调用（要跑 adb 命令）。
+func (m *Model) adoptRevivedAddr(ip string, port int) {
+	addr := fmt.Sprintf("%s:%d", ip, port)
+
+	m.mu.Lock()
+	// 探测是异步的，此刻状态可能已经变了（开始投屏 / 开始探测 / 已经没有掉线设备）→ 重查一遍
+	if m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
+		m.scan.Running || m.scanStage == "identifying" {
+		m.mu.Unlock()
+		return
+	}
+	stillOrphan := false
+	for _, st := range m.presence {
+		if st != nil && !st.IsOnline && st.LastIP == "" {
+			stillOrphan = true
+			break
+		}
+	}
+	if !stillOrphan {
+		m.mu.Unlock()
+		return
+	}
+	// 已经核对出结果的地址不再试
+	if m.snVerifiedAddrs[addr] {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
+	if !m.adb.ConnectTimeout(addr, 1500*time.Millisecond) {
+		// ⚠️ **连接失败不记进 snVerifiedAddrs**（2026-12-14 用户定）：
+		// 设备刚开 WiFi 调试时 adb 可能还没准备好，这次失败不代表下次也失败。
+		// 记了就等于永久放弃这个地址 —— 2 秒一轮的扫描频率下尤其可惜。
+		m.debugf("[复活扫描] %s 连接失败，下一轮再试", addr)
+		return
+	}
+	meta := m.adb.FetchMetaTimeout(addr, 1800*time.Millisecond)
+	// ⚠️ 「有没有真读到 SN」必须看 SNReal —— 读失败时 SN 会被兜底成地址本身。
+	if !meta.SNReal {
+		// 同上：读不到序列号可能是 adb 抽风，不记表，下一轮再试
+		m.debugf("[复活扫描] %s 连上了但读不到序列号，下一轮再试（保留原状，不断开）", addr)
+		return
+	}
+	// 到这里已经拿到明确结论了，记一笔，别每 2 秒重读一遍
+	m.mu.Lock()
+	m.snVerifiedAddrs[addr] = true
+	st := m.presence[meta.SN]
+	m.mu.Unlock()
+	if st == nil {
+		m.debugf("[复活扫描] %s 的序列号 %s 不在总参数里 → 是别的设备，不认领", addr, meta.SN)
+		return
+	}
+	m.mu.Lock()
+	online := st.IsOnline
+	m.mu.Unlock()
+	if online {
+		m.debugf("[复活扫描] %s 的序列号 %s 当前在线，不认领", addr, meta.SN)
+		return
+	}
+	m.debugf("[复活扫描] %s 的序列号 %s 与已认识但掉线的设备一致 → 认领，用 WiFi 重新上线", addr, meta.SN)
+	m.pinAlias(meta.SN, addr)
+	m.markWifiOnline(meta.SN, addr)
+}
+
+// reviveWorker 串行消费复活扫描交上来的地址（要跑 adb，不能并发打）。
+func (m *Model) reviveWorker() {
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case t := <-m.reviveQueue:
+			m.adoptRevivedAddr(t.ip, t.port)
+		}
+	}
+}
+
 func (m *Model) probeNewUSBFn() {
 	m.mu.Lock()
 	// 扫描 / 识别 / 重新探测期间不跑变化检测（那时设备状态还没确定）
@@ -629,6 +903,10 @@ func (m *Model) scanLAN(warmHits []string) {
 	// 行序记忆表一并清空：重新探测 = 一切重来，按新一轮上屏顺序重新排
 	m.rowOrder = map[string]int{}
 	m.rowOrderNext = 0
+	// 复活扫描的「已核对地址」与节流一并清空：重新探测 = 一切重来
+	m.snVerifiedAddrs = map[string]bool{}
+	m.lastReviveScanAt = time.Time{}
+	m.lastReviveOrphanKey = ""
 	m.pendingUnreachable = nil          // 本轮「扫到端口但连不上」的地址重新收集
 	m.announcedKeys = map[string]bool{} // 本轮已报集合一起清空
 	m.active = ""                       // 1 号卡也清空，扫描期间显示默认状态
