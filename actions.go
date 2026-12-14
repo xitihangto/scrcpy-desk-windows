@@ -178,9 +178,9 @@ func (m *Model) retryOfflineWireless() {
 		m.mu.Unlock()
 		return
 	}
-	// ⚠️ 自愈期间不重连（2026-12-14 真机实测踩到）：
-	// 自愈自己会连，这里再连一次就是和它抢 5037（adb 客户端还会顺手起 server）。
-	if m.healingActiveLocked() {
+	// ⚠️ 服务僵死中别往队列里塞重连任务（mac 同）：僵死时每个 connect 都要白等满超时，
+	// 一台设备一个任务，队列越积越长、界面点不动。服务都不回应了，重连必然失败，省掉。
+	if m.serverStuckNotified {
 		m.mu.Unlock()
 		return
 	}
@@ -326,8 +326,8 @@ func (m *Model) reviveOfflineByScan() {
 		m.mu.Unlock()
 		return
 	}
-	// ⚠️ 自愈期间不扫：扫到地址就会去 connect，等于和自愈抢 5037。
-	if m.healingActiveLocked() {
+	// ⚠️ 服务僵死时别白等（mac 同）
+	if m.serverStuckNotified {
 		m.mu.Unlock()
 		return
 	}
@@ -446,10 +446,8 @@ func (m *Model) adoptRevivedAddr(ip string, port int) {
 		m.mu.Unlock()
 		return
 	}
-	// ⚠️ 自愈期间不处理（2026-12-14 真机实测踩到）：
-	// 这个 worker 是常驻的，扫描交上来的地址可能在自愈开始前就排进队列了，
-	// 自愈期间照做就是 connect + getprop，和自愈抢 5037。
-	if m.healingActiveLocked() {
+	// ⚠️ 服务僵死时别白等（mac 同）
+	if m.serverStuckNotified {
 		m.mu.Unlock()
 		return
 	}
@@ -522,11 +520,6 @@ func (m *Model) probeNewUSBFn() {
 	m.mu.Lock()
 	// 扫描 / 识别 / 重新探测期间不跑变化检测（那时设备状态还没确定）
 	if m.busy || m.running || m.redetecting || m.progressFilling || m.scan.Running || m.scanStage == "identifying" {
-		m.mu.Unlock()
-		return
-	}
-	// ⚠️ 自愈期间不跑：它会读 adb 列表，半死的 server 会让所有设备被标离线。
-	if m.healingActiveLocked() {
 		m.mu.Unlock()
 		return
 	}

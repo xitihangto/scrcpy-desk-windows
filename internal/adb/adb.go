@@ -184,6 +184,13 @@ func (c Client) FetchMetaTimeout(serial string, timeout time.Duration) Meta {
 	// 之前按 key 逐个查再按 "[k]: [v]" 解析，结果全是空 —— 这里改成一次读全量。
 	r := c.run(timeout, "-s", serial, "shell", "getprop")
 	m := Meta{SN: serial}
+	// ⚠️ **进解析前先判退出码**（SELF_HEAL.md 踩坑 6，mac 同）：
+	// 超时 / 命令失败时 r.Err 非 nil，输出可能是半截报错文字。
+	// 不判就往下解析，脏数据会进来（mac 上实测设备名显示成那句超时提示、
+	// SN 读不到导致 key 退化成地址）。
+	if r.Err != nil {
+		return m
+	}
 	if strings.TrimSpace(r.Out) == "" {
 		return m
 	}

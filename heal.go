@@ -31,32 +31,12 @@ const serverStuckGuide = `❗ adb 服务卡死了，无法连接设备，需清�
 ⚠️ 代价：所有连着的安卓设备都会断开，别的正在用 adb 的程序也会断线。
 执行完重开本 App 就能恢复。`
 
-// healMaxDuration 自愈最长持续时间。超过它一律视为「流程卡住了」，
-// 所有让路判定失效、轮询照常恢复 —— 界面不会永久冻结在「正在恢复」。
-// 正常流程实测 2~5 秒；给 90 秒是极宽松的兜底（start-server 12 秒 + 重连等待 5 秒都算进去）。
-const healMaxDuration = 90 * time.Second
-
-// healingActive 自愈是否**真的**在进行中（带兜底超时）。
-//
-// ⚠️ **所有「自愈让路」的判定都必须走这里，不要直接读 m.healing** ——
-// 直接读的话，一旦自愈流程卡死（某个 adb 调用挂住），设备栏就永久冻结了。
-//
-// 调用方不需要持锁。
-func (m *Model) healingActive() bool {
+// healingOrGrace 自愈是否进行中 / 是否还在自愈成功后的宽限期内。
+// **在途轮询丢弃用**（SELF_HEAL.md 踩坑 5 第三条）：读完设备列表、写设备栏之前查一次。
+func (m *Model) healingOrGrace() (healing bool, inGrace bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.healingActiveLocked()
-}
-
-// healingActiveLocked 同上，但调用方**已经持有 m.mu**。
-func (m *Model) healingActiveLocked() bool {
-	if !m.healing {
-		return false
-	}
-	if !m.healStartedAt.IsZero() && time.Since(m.healStartedAt) > healMaxDuration {
-		return false // 卡住了，让路失效，轮询照常恢复
-	}
-	return true
+	return m.healing, time.Now().Before(m.healGraceUntil)
 }
 
 // blockedByHealing 自愈期间的拦截：返回 true = 被拦下。
@@ -65,7 +45,10 @@ func (m *Model) healingActiveLocked() bool {
 // 万一点了，只在日志说一声，不会撞上正在重启的 server。
 // 投屏参数（画质 / 码率 / 帧率）不碰 adb，不走这里，照常可用。
 func (m *Model) blockedByHealing() bool {
-	if !m.healingActive() {
+	m.mu.Lock()
+	h := m.healing
+	m.mu.Unlock()
+	if !h {
 		return false
 	}
 	m.noteHealingBlocked()
@@ -90,14 +73,8 @@ func (m *Model) handleServerStuck() {
 	m.mu.Lock()
 	running := m.running
 	attempts := m.healAttempts
-	// 已经在自愈中就别再触发一次（自愈期间 5037 本来就是半死的，
-	// 探测到「僵死」是意料之中，不是新情况）。
-	alreadyHealing := m.healingActiveLocked()
 	m.mu.Unlock()
 
-	if alreadyHealing {
-		return
-	}
 	// 投屏中不自愈（自愈会掐断投屏，用户会以为是 app 抽风）
 	if running {
 		m.notifyStuck(own, "投屏中，不自愈")
@@ -123,7 +100,6 @@ func (m *Model) handleServerStuck() {
 	m.healAttempts++
 	attempt := m.healAttempts
 	m.healing = true
-	m.healStartedAt = time.Now()
 	// 静默整个恢复过程（含随后的重连与下一轮轮询）的常规日志
 	m.logMuteUntil = time.Now().Add(40 * time.Second)
 	m.mu.Unlock()
@@ -182,31 +158,19 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev) {
 	// 期间按钮点击被 healing 拦截、设备栏冻结，用户看到的是「正在恢复 adb 服务」。
 	r := m.adb.StartServerTimeout(12 * time.Second)
 	if r != nil {
-		// ⚠️ **报错不等于服务没起来**（2026-12-14 真机实测踩到）：
-		// 强杀之后、端口还没散干净的那一小段时间里，任何一个 adb 客户端命令
-		// 都会「顺手」自己拉起一个新 server。于是自愈的 start-server 和它撞车 ——
-		// 自愈这边报 `failed to start daemon`，但服务其实已经被对方拉起来了。
-		// 实测表现：日志出「重启失败，请重启 app」，设备却随后正常重连、投屏也正常。
-		//
-		// 所以**必须复核一次**：服务已经能正常应答就按成功继续，绝不误报失败。
-		if adb.ProbeServerHealth(2*time.Second) == adb.ServerAlive {
-			m.debugf("[自愈] start-server 报错（%v），但复核探测显示服务已活，按成功继续", r)
-		} else {
-			m.debugf("[自愈] start-server 失败：%v，复核确认服务确实没起，放弃自愈", r)
-			m.mu.Lock()
-			m.healing = false
-			m.healStartedAt = time.Time{}
-			// ⚠️ 必须重置再提示：之前出过的提示是「正在恢复」，
-			// 现在情况变成「自愈失败」，不能因为发过一次就静默（用户会看不到任何说明）。
-			m.serverStuckNotified = false
-			m.logMuteUntil = time.Time{}
-			m.mu.Unlock()
-			// ⚠️ 自己的 server 一律短文案 —— 重启 app 时退出流程会把它清掉，
-			// 比让用户开命令行跑命令省事得多。
-			m.notifyStuck(true, "自愈失败")
-			m.flush()
-			return
-		}
+		m.debugf("[自愈] start-server 失败：%v，放弃自愈", r)
+		m.mu.Lock()
+		m.healing = false
+		// ⚠️ 必须重置再提示：之前出过的提示是「正在恢复」，
+		// 现在情况变成「自愈失败」，不能因为发过一次就静默（用户会看不到任何说明）。
+		m.serverStuckNotified = false
+		m.logMuteUntil = time.Time{}
+		m.mu.Unlock()
+		// ⚠️ 自己的 server 一律短文案 —— 重启 app 时退出流程会把它清掉，
+		// 比让用户开命令行跑命令省事得多。
+		m.notifyStuck(true, "自愈失败")
+		m.flush()
+		return
 	}
 	m.debugf("[自愈] start-server 成功，等 USB 重新枚举")
 
@@ -228,7 +192,6 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev) {
 
 	m.mu.Lock()
 	m.healing = false
-	m.healStartedAt = time.Time{}
 	m.serverStuckNotified = false
 	m.healGraceUntil = time.Now().Add(2 * time.Second)
 	m.mu.Unlock()
