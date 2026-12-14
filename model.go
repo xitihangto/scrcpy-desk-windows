@@ -19,7 +19,7 @@ import (
 	"scrcpydesk/internal/store"
 )
 
-const appVersion = "0.2.8"
+const appVersion = "0.2.9"
 
 // ---------- 发给前端的状态 ----------
 
