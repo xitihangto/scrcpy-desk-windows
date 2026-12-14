@@ -91,6 +91,7 @@ type Snapshot struct {
 	Rows     []RowState   `json:"rows"`
 	Scan     ScanState    `json:"scan"`
 	Running  bool         `json:"running"`
+	Healing  bool         `json:"healing"`   // 自愈进行中：前端盖透明遮罩吞掉所有点击
 	USBWire  bool         `json:"usbMirror"` // 本次投屏走的是有线
 	Hint     string       `json:"hint"`
 	HintTone string       `json:"hintTone"`
@@ -476,6 +477,28 @@ type Model struct {
 	// 复活扫描交上来、待处理的地址（要跑 adb，必须串行）。
 	reviveQueue chan reviveTask
 
+	// ——— adb server 健康探测与自愈（2026-12-14 与 mac 对齐）———
+	// adb server 僵死的提示已经发过了（避免每 2 秒刷一次屏）。服务恢复后重置，
+	// 下次再僵死还能再提示。
+	serverStuckNotified bool
+	// 自愈进行中。期间**拦截功能类按钮的点击，但按钮不禁用** ——
+	// 用户不操作的话界面完全无感地过去；万一点了，日志说一声即可。
+	// 投屏参数（画质 / 码率 / 帧率）不碰 adb，照常可用。
+	healing bool
+	// 自愈已尝试次数。上限 2 次：第 3 次还僵死就放弃、改出短文案，
+	// 免得 server 起来又僵死时无限循环重启。
+	healAttempts int
+	// 自愈期间静默常规日志：恢复过程中会重复跑「检测到 WiFi / 检测到 USB /
+	// 有线兜底 / 列表加入设备」这些常规流程，同一件事在日志里出现两三遍，
+	// 看着像出问题了。恢复期间一律不写，只留自愈自己的两句话。
+	// ⚠️ 用**时间戳**而不是布尔值 —— 万一恢复流程卡住，静默也会自己到期，
+	// 不会永久闭嘴。被静默的行仍进 debug.log，排查不受影响。
+	logMuteUntil time.Time
+	// 自愈成功后的重连宽限：这段时间轮询直接跳过，设备栏保持自愈前那一帧（仍显示在线）。
+	// 不加的话会出现「自愈成功后瞬间两台全离线」—— 新 server 刚起、无线连接还没重建，
+	// 轮询读到空列表就把设备全标离线，1~2 秒后才连回来（闪一下）。
+	healGraceUntil time.Time
+
 	stopReq   bool // 用户主动停止：用来区分「手动停」和「意外中断」
 	paused    bool // 重置后为 true：暂停轮询 / 自动切无线 / 自动重连，直到用户手动操作或重启
 	hint      string
@@ -704,6 +727,50 @@ func (m *Model) Run() {
 			if list, err := m.adb.Devices(); err == nil {
 				m.adoptWirelessBySN(list)
 			}
+			// adb server 健康探测**放在最前面**（2026-12-14 与 mac 对齐）：
+			// 服务僵死时下面的 adb devices 要白等满 5 秒超时，探测放后面就得多等 5 秒。
+			// 放最前面，僵死后 1~3 秒就能确诊并提示（轮询间隔 0~2 秒 + 探测 1 秒）。
+			// 平时零感知：一次本地连接、一问一答几个字节。
+			switch adb.ProbeServerHealth(1 * time.Second) {
+			case adb.ServerAlive:
+				m.mu.Lock()
+				needReset := m.serverStuckNotified || m.healAttempts > 0
+				if needReset {
+					m.serverStuckNotified = false
+					m.healAttempts = 0
+				}
+				healing := m.healing
+				m.mu.Unlock()
+				if needReset {
+					m.debugf("[健康] adb server 已恢复响应")
+				}
+				if healing {
+					continue // 自愈进行中：设备栏保持上一帧，别去读半死的列表
+				}
+			case adb.ServerUnresponsive:
+				m.debugf("[健康] adb server 僵死（5037 连得上但不回应 host:version）")
+				m.mu.Lock()
+				healing := m.healing
+				m.mu.Unlock()
+				// 自愈进行中别重复触发；本轮也绝不再跑 adb devices（服务都不回应了，
+				// 白等 5 秒还会把队列堵住）—— 设备栏保持上一轮的样子。
+				if healing {
+					continue
+				}
+				m.handleServerStuck()
+				continue
+			case adb.ServerNotRunning:
+				// 服务没起不算僵死（启动时本来就会起；扫描 / 重新探测流程自己会处理）
+			}
+
+			// 自愈成功后的宽限：这段时间不轮询，等无线连接重建完，避免设备栏闪「全离线」
+			m.mu.Lock()
+			inGrace := time.Now().Before(m.healGraceUntil)
+			m.mu.Unlock()
+			if inGrace {
+				continue
+			}
+
 			m.refreshDevices(false)
 			m.probeNewUSBFn()        // 新插的 USB：探测一次 Wi-Fi，不重试
 			m.retryOfflineWireless() // 掉线的无线设备：每轮自动重连一次
@@ -774,6 +841,30 @@ func (m *Model) debugf(format string, args ...any) {
 
 func (m *Model) logf(format string, args ...any) {
 	line := fmt.Sprintf(format, args...)
+	// 自愈静默期：常规日志一律不写界面（仍进 debug.log，排查不受影响）
+	m.mu.Lock()
+	muted := false
+	if !m.logMuteUntil.IsZero() {
+		if time.Now().Before(m.logMuteUntil) {
+			muted = true
+		} else {
+			m.logMuteUntil = time.Time{} // 到期自动闭嘴解除
+		}
+	}
+	m.mu.Unlock()
+	if muted {
+		m.debugf("[静默] " + line)
+		return
+	}
+	m.appendLog(line)
+}
+
+// logfForce 不受静默影响的日志 —— 只给自愈自己的两句话、以及「点击被拦截」的回应用。
+func (m *Model) logfForce(format string, args ...any) {
+	m.appendLog(fmt.Sprintf(format, args...))
+}
+
+func (m *Model) appendLog(line string) {
 	m.mu.Lock()
 	m.log = append(m.log, line)
 	if len(m.log) > 400 {
@@ -1292,6 +1383,20 @@ func (m *Model) Handle(raw string) string {
 	if err := json.Unmarshal([]byte(raw), &req); err != nil {
 		return errJSON("命令格式错误")
 	}
+	// 自愈期间拦截功能类命令（2026-12-14 与 mac 对齐）：
+	// 按钮外观不变、不禁用 —— 前端另有透明遮罩吞掉点击；这里是后端的第二道保险，
+	// 万一有命令绕过前端（比如键盘快捷键），也不会撞上正在重启的 server。
+	// 投屏参数（画质 / 码率 / 帧率 / 静音…）不碰 adb，照常可用。
+	switch req.Cmd {
+	case "snapshot", "jsError", "setPref", "openRepo", "healingBlocked":
+		// 这些不碰 adb，放行（healingBlocked 本身就是「点击被拦下」的回执）
+	default:
+		if m.blockedByHealing() {
+			m.flush()
+			return `{"ok":false,"healing":true}`
+		}
+	}
+
 	switch req.Cmd {
 	case "snapshot":
 		// 前端主动拉一次状态：不依赖 Eval 推送，首屏更可靠
@@ -1300,6 +1405,11 @@ func (m *Model) Handle(raw string) string {
 		if msg, _ := req.Value.(string); msg != "" {
 			m.logf("⚠️ 前端错误：%s", msg)
 		}
+		return `{"ok":true}`
+	case "healingBlocked":
+		// 遮罩吞掉了一次点击：只在日志回一句黄三角（2026-12-14 与 mac 对齐）
+		m.noteHealingBlocked()
+		m.flush()
 		return `{"ok":true}`
 	case "redetect":
 		// 投屏期间禁止重新探测：会先清空设备与总参数，但 scanLAN 又被 running 拦下，
@@ -1925,6 +2035,7 @@ func (m *Model) snapshot() Snapshot {
 		Rows:     rows,
 		Scan:     scan,
 		Running:  m.running,
+		Healing:  m.healing,
 		USBWire:  m.usbMir,
 		Hint:     hint,
 		HintTone: tone,

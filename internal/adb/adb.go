@@ -274,6 +274,17 @@ func (c Client) TCPIP(serial string, port int) (string, bool) {
 	return out, ok
 }
 
+// StartServerTimeout 起 adb server（自愈用）。
+// ⚠️ 超时必须给够：新 server 要清理残留连接、重建设备通道，实测要 5~10 秒。
+// 返回 nil = 成功。
+func (c Client) StartServerTimeout(timeout time.Duration) error {
+	r := c.run(timeout, "start-server")
+	if r.Err != nil {
+		return fmt.Errorf("start-server 失败: %v (%s)", r.Err, strings.TrimSpace(r.Out))
+	}
+	return nil
+}
+
 // KillServer 重启 adb server（会断掉所有传输，投屏中禁止调用）
 func (c Client) KillServer() {
 	c.run(8*time.Second, "kill-server")

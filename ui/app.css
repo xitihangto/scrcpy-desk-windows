@@ -715,3 +715,17 @@ body::before {
   0%   { background-position: 0% 50%; }
   100% { background-position: 300% 50%; }
 }
+
+/* ---------- 自愈期间的透明遮罩（2026-12-14 与 mac 对齐）---------- */
+/* 盖住整个窗口、但完全透明 —— 用户看不出任何变化，点击却到不了按钮。
+   窗口本身照常可拖动 / 关闭（遮罩在 WebView 内，不影响系统标题栏）。 */
+.heal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: transparent;
+  cursor: default;
+}
+.heal-mask-hidden {
+  display: none;
+}

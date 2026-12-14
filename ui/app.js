@@ -553,8 +553,23 @@ function setHTML(id, html) {
   return true;
 }
 
+// 自愈期间的遮罩（2026-12-14 与 mac 对齐）：盖住整个界面吞掉所有点击，
+// 只在日志回一句黄三角提示。按钮外观不变、不置灰 —— 用户不操作时完全无感。
+function renderHealMask(s) {
+  const mask = $("healMask");
+  if (!mask) return;
+  if (s.healing) {
+    mask.classList.remove("heal-mask-hidden");
+    mask.onclick = () => { send({ cmd: "healingBlocked" }); };
+  } else {
+    mask.classList.add("heal-mask-hidden");
+    mask.onclick = null;
+  }
+}
+
 function render(s) {
   last = s;
+  renderHealMask(s);
   renderStatus(s);
   renderUSB(s);
   renderQuality(s);
