@@ -1950,6 +1950,9 @@ func (m *Model) onMirrorExit(code int) {
 		// 2026-12-14 用户定：原因不写死（adb push 失败这类情况未必是掉线）
 		m.logf("⚠️ 投屏意外中断，请检查设备连接状况")
 		m.setHint("投屏意外中断，请检查设备连接状况", "warn")
+		// 诊断：线还在总线上、只是 adb 侧丢了传输 → 只提示，不重启 server
+		//（2026-12-14 与 mac 的 recoverIfUSBPresentButADBLost 对齐）。
+		go m.recoverIfUSBPresentButADBLost()
 	}
 	m.flush()
 	go m.refreshDevices(false)
