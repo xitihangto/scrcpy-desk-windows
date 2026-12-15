@@ -4,4 +4,3 @@
 package sysinfo
 
 func OSVersion() string { return "Windows" }
-func Display() string   { return "显示器 读取失败" }

@@ -48,12 +48,12 @@ type QualityState struct {
 //	① 「系统信息」+「重新探测」按钮（无圆点）
 //	② 系统版本
 //	③ 圆点 + adb server 状态（ok 绿 / healing 橙黄 / stuck 红）
-//	④ 显示器
+//	④ 当前已连接设备数量（2026-12-15 用户定：原「显示器」已删）
 type StatusState struct {
-	OS     string `json:"os"`     // 系统版本，如 Windows 11 24H2 26100
-	Server string `json:"server"` // ok / healing / stuck
-	Label  string `json:"label"`  // adb server 那一行的文案
-	Screen string `json:"screen"` // 显示器，如 显示器 2560×1440 @ 120Hz
+	OS      string `json:"os"`      // 系统版本，如 Windows 11 24H2 26100
+	Server  string `json:"server"`  // ok / healing / stuck
+	Label   string `json:"label"`   // adb server 那一行的文案
+	Devices int    `json:"devices"` // 当前已连接设备数量（按合并行数，双在线算 1 台）
 }
 
 type USBState struct {
@@ -1960,9 +1960,9 @@ func (m *Model) snapshot() Snapshot {
 	// ---- 1 号卡：系统信息（2026-12-15 用户定的文案大洗盘，与 mac 对齐）----
 	// 四行恒定，不随选没选设备跳变。
 	st := StatusState{
-		OS:     sysinfo.OSVersion(),
-		Screen: sysinfo.Display(),
-		Server: m.adbServerStateLocked(),
+		OS:      sysinfo.OSVersion(),
+		Server:  m.adbServerStateLocked(),
+		Devices: m.pickableCount(),
 	}
 	st.Label = adbServerLabel(st.Server)
 
