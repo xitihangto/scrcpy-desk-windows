@@ -28,10 +28,10 @@
 
   <main class="col-right">
     <header class="toolbar">
-      <h1>控制台</h1>
+      <!-- 2 号卡开关「无法切换」的提示条：绝对横移盖在「控制台」上、水平居中（2026-12-15 用户定）
+           ⚠️ 必须放在 h1 里面 —— h1 是它的定位参照，放外面会跟着工具栏居中而不是跟着「控制台」 -->
+      <h1>控制台<span id="linkTip" class="link-tip link-tip-hidden"></span></h1>
       <span id="mirrorChip" class="chip chip-hidden"></span>
-      <!-- 2 号卡开关「无法切换」的提示条：贴在吸顶栏左侧、上下居中（2026-12-15 用户定） -->
-      <div id="linkTip" class="link-tip link-tip-hidden"></div>
     </header>
 
     <section class="group">

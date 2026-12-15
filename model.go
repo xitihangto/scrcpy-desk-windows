@@ -2512,6 +2512,12 @@ func (m *Model) syncLinkModeLocked() {
 
 // toggleLinkMode 用户点 2 号卡开关。
 // 设备只支持一种方式 → 不动开关，冒一条提示；否则正常切换。
+//
+// ⚠️ **切换必须当场生效**（2026-12-15 用户定：点击 CD 太长，要和 mac 一致）——
+// mac 是 @Published 改完立刻上屏；win 原来这里调 refreshDevices，
+// 那是一整轮 adb 轮询，点下去要等它跑完才看得到开关动，像有冷却。
+// 改成：只重算 active（纯内存，不碰 adb）→ flush。
+// 下一轮轮询自然会照常刷新，不会丢任何状态。
 func (m *Model) toggleLinkMode() {
 	m.mu.Lock()
 	switch m.linkSupportLocked() {
@@ -2529,9 +2535,14 @@ func (m *Model) toggleLinkMode() {
 		}
 		m.debugf("[投屏方式] 用户拨到 %s", m.linkMode)
 	}
+	// 开关决定投屏走哪条链路 → 当场重算 active（纯内存，不跑 adb）
+	if r := m.selectedRowLocked(); r != nil {
+		if s := m.linkSerialFor(r); s != "" {
+			m.active = s
+		}
+	}
 	m.mu.Unlock()
-	// 开关决定投屏走哪条链路 → 立刻重算 active 并推给界面
-	m.refreshDevices(false)
+	m.flush()
 }
 
 // showLinkTipLocked 冒提示，1 秒后自动消失（用户定：先 1 秒）。

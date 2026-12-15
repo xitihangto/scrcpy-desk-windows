@@ -303,7 +303,8 @@ body::before {
    不滚动时没有投影，避免 1~3 台以外的多设备初始态多出一道阴影 */
 .col-right.multi .toolbar.stuck { box-shadow: 0 1px 4px rgba(0,0,0,.08); }
 
-.toolbar h1 { font-size: 13px; font-weight: 700; margin: 0; }
+/* h1 是提示条的定位参照（提示条要绝对居中盖在「控制台」上） */
+.toolbar h1 { font-size: 13px; font-weight: 700; margin: 0; position: relative; }
 .chip {
   font-size: 10px; font-weight: 700; color: var(--accent);
   background: rgba(92,107,242,.12);
@@ -735,12 +736,17 @@ body::before {
    · 圆停在最边上时距胶囊左右边缘各留 1px（inset = 1）；
    · 图标与圆心**用同一个偏移量 travel** → 图标正好在圆内居中。
    ⚠️ 图标必须各自绝对定位在圆心，**不能**用 flex 均分两半 —— 那样图标会偏出圆心。 */
+/* 第一行（2026-12-15 用户定）：字号比其余两行**大一号并加粗**（10.5 → 11.5 / 600）。 */
 .link-row {
   display: flex; align-items: center; gap: 6px;
-  font-size: 10.5px; color: rgba(255,255,255,.88);
+  font-size: 11.5px; font-weight: 600; color: rgba(255,255,255,.92);
   white-space: nowrap; overflow: hidden;
 }
 .link-row .spacer { flex: 1 1 auto; min-width: 0; }
+/* ⚠️ 行距：第一行因为塞了 24px 高的开关，文字垂直居中 → 一、二行之间天然多出约 5px。
+   二、三行都是纯文字，没有这个余量，看起来就窄了。
+   所以给第三行补一个等量的 margin-top，让两处行距一致（用户定：二、三行行距对齐一、二行）。 */
+.link-line3 { margin-top: 5px; }
 /* 第二行：有线 = 名字优先 + 序列号先截断；无线 = 见 .link-row-right */
 .link-row2 { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .link-name {
@@ -772,20 +778,11 @@ body::before {
 /* 开关：圆角最大化的胶囊 + 会左右滑动的圆形滑块。
    圆在**图标下方图层**（z-index 更低），不遮挡图标；圆停在哪侧就代表哪种方式。
    光源左上 → 内阴影暗部落右下、圆点投影落右下。 */
+/* 胶囊内部背景色**改深**，**取消内投影**（2026-12-15 用户定）。 */
 .link-switch {
   position: relative; flex: 0 0 auto; cursor: pointer;
   width: 46px; height: 24px; border-radius: 12px;
-  background: rgba(0,0,0,.28);
-}
-/* 内阴影：光源左上 → 暗部落在右下内沿 */
-.link-switch::after {
-  content: ""; position: absolute; inset: 0; border-radius: 12px;
-  border: 2.5px solid transparent;
-  background: linear-gradient(135deg, rgba(0,0,0,.10), rgba(0,0,0,.42)) border-box;
-  -webkit-mask: linear-gradient(#000 0 0) padding-box, linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor; mask-composite: exclude;
-  filter: blur(1.6px);
-  pointer-events: none;
+  background: rgba(0,0,0,.46);
 }
 .link-knob {
   position: absolute; top: 2px; left: 50%;
@@ -807,8 +804,11 @@ body::before {
 
 /* 「无法切换」提示条：贴在**右侧吸顶栏的左侧**、上下居中、左边距 12px
    （2026-12-15 用户定）。⛔ 别放到整个 app 顶部 —— 那样会压住标题栏。 */
+/* 提示条（2026-12-15 用户定）：**绝对横移**到「控制台」文案位置、水平绝对居中并遮住它，
+   高度不变（仍上下居中）。定位参照是 h1（见 .toolbar h1 的 position: relative），
+   不是工具栏 —— 这样「控制台」相对提示条永远水平居中，不会因为旁边的胶囊而偏。 */
 .link-tip {
-  position: absolute; left: 12px; top: 50%; transform: translateY(-50%);
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
   display: flex; align-items: center; gap: 6px;
   font-size: 11.5px; font-weight: 600; color: #fff; white-space: nowrap;
   padding: 6px 12px; border-radius: 999px;
@@ -821,6 +821,6 @@ body::before {
 .link-tip svg { flex: 0 0 auto; }
 .link-tip-hidden { display: none; }
 @keyframes linkTipIn {
-  from { opacity: 0; transform: translateY(-50%) translateY(-10px); }
-  to   { opacity: 1; transform: translateY(-50%); }
+  from { opacity: 0; transform: translate(-50%, -50%) translateY(-10px); }
+  to   { opacity: 1; transform: translate(-50%, -50%); }
 }

@@ -92,14 +92,46 @@ function renderLink(s) {
   const support = L.support || "none";
   const SUPPORT = { usbOnly: "USB", wifiOnly: "WIFI", both: "USB/WIFI" };
 
-  // 第一行：当前投屏方式 + 开关（靠右）
-  const row1 = `<div class="link-row"><span>当前投屏方式：${mode === "usb" ? "USB" : "无线"}</span>
-    <span class="spacer"></span>
-    <div class="link-switch ${mode}" id="linkSwitch">
-      <div class="link-knob"></div>
-      <span class="link-ico usb">${ICON_USB}</span>
-      <span class="link-ico wifi">${ICON_WIFI}</span>
-    </div></div>`;
+  // ⚠️ **开关元素必须常驻、不能每帧重建**（2026-12-15 用户定：点击 CD 太长）。
+  // 重建 innerHTML 会把圆点换成新元素 → CSS transition 不认新元素 → 圆点直接跳变没有动效，
+  // 而且 onclick 也要重新绑。所以骨架只建一次，之后只改 class / 文本。
+  const el = $("cardUSB");
+  if (!$("linkSwitch")) {
+    el.innerHTML = `
+      <div class="link-row"><span id="linkModeText"></span>
+        <span class="spacer"></span>
+        <div class="link-switch" id="linkSwitch">
+          <div class="link-knob"></div>
+          <span class="link-ico usb">${ICON_USB}</span>
+          <span class="link-ico wifi">${ICON_WIFI}</span>
+        </div></div>
+      <div id="linkRow2Host"></div>
+      <div id="linkRow3Host"></div>`;
+    // 点击**当场翻转**再发命令：不等后端回包，和 mac 的 @Published 一样即时。
+    // ⚠️ 但设备只支持一种方式时**不许翻**（mac 也不翻，只冒提示）——
+    //    先翻了再被后端纠回来，界面上就是一次假动作。support 存在 dataset 里现场读。
+    $("linkSwitch").onclick = () => {
+      const sw = $("linkSwitch");
+      const sup = sw.dataset.support || "none";
+      if (sup !== "usbOnly" && sup !== "wifiOnly") {
+        const next = sw.classList.contains("usb") ? "wifi" : "usb";
+        sw.classList.remove("usb", "wifi");
+        sw.classList.add(next);
+        $("linkModeText").textContent = "当前投屏方式：" + (next === "usb" ? "USB" : "无线");
+      }
+      send({ cmd: "toggleLink" });
+    };
+  }
+
+  // 开关档位：只在变了的时候才改 class（改 class 才会触发 transition 动效）
+  const sw = $("linkSwitch");
+  sw.dataset.support = support;
+  if (!sw.classList.contains(mode)) {
+    sw.classList.remove("usb", "wifi");
+    sw.classList.add(mode);
+  }
+  const modeText = "当前投屏方式：" + (mode === "usb" ? "USB" : "无线");
+  if ($("linkModeText").textContent !== modeText) $("linkModeText").textContent = modeText;
 
   // 第二行：有线 = 名字优先 + 序列号先截断；无线 = 都左对齐，放不下才 IP 右对齐（见 measureLinkRow2）
   let row2;
@@ -111,21 +143,22 @@ function renderLink(s) {
   } else {
     row2 = `<div class="link-empty">请在右侧设备栏选择投屏设备</div>`;
   }
+  const host2 = $("linkRow2Host");
+  if (host2.dataset.html !== row2) {
+    host2.dataset.html = row2;
+    host2.innerHTML = row2;
+    measureLinkRow2();
+  }
 
-  // 第三行：恒定显示
+  // 第三行：恒定显示（没选设备时是「当前未选择设备」）—— 否则卡片高度会跳变
   const row3 = support === "none"
     ? `<div class="link-line3 faint">当前未选择设备</div>`
     : `<div class="link-line3">当前设备支持投屏方式：${SUPPORT[support] || ""}</div>`;
-
-  const html = row1 + row2 + row3;
-  // 内容没变就不重建 DOM：否则每 2 秒重建会把 hover / 点击状态清掉（与 1 号卡同一做法）
-  const el = $("cardUSB");
-  if (el.dataset.html === html) return;
-  el.dataset.html = html;
-  el.innerHTML = html;
-  const sw = $("linkSwitch");
-  if (sw) sw.onclick = () => send({ cmd: "toggleLink" });
-  measureLinkRow2();
+  const host3 = $("linkRow3Host");
+  if (host3.dataset.html !== row3) {
+    host3.dataset.html = row3;
+    host3.innerHTML = row3;
+  }
 }
 
 // 无线第二行的自动测量（对应 mac 的 ViewThatFits）：
