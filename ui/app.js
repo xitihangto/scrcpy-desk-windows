@@ -56,7 +56,7 @@ function renderStatus(s) {
   // 圆点颜色即 adb server 状态：绿 = 正常 / 橙黄 = 真自愈中 / 红 = 失去响应
   const dotColor = st.server === "stuck" ? "#DE5257"
                  : st.server === "healing" ? "#EB9933" : "#2BAD70";
-  // ⚠️ 四行恒定（不随选没选设备跳变）；第 ②③④ 行统一加粗 600（与 mac 对齐）。
+  // ⚠️ 四行恒定（不随选没选设备跳变）；第 ②③④ 行统一字重 500（2026-12-15 用户定）。
   // 标题行**无圆点**，纯「系统信息」四个字 + 重新探测按钮。
   const html = `
     <div class="sys-head"><span class="sys-title">系统信息</span><span class="spacer"></span>
@@ -64,7 +64,7 @@ function renderStatus(s) {
     <div class="sys-line">${esc(st.os || "Windows")}</div>
     <div class="sys-row"><span class="sys-dot" style="background:${dotColor}"></span>
       <span class="sys-line">${esc(st.label || "adb server 5037 · 正常")}</span></div>
-    <div class="sys-line sys-count">当前已探测在线设备数量：共${st.devices ?? 0}台</div>`;
+    <div class="sys-line">当前已探测在线设备数量：共${st.devices ?? 0}台</div>`;
   // 内容没变就不重建 DOM：否则每 2 秒重建会把 hover 状态清掉，导致按钮"抽搐"
   const prev = $("cardStatus").dataset.html || "";
   if (prev === html) return;

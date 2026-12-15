@@ -836,14 +836,14 @@ body::before {
 .sys-head .spacer { flex: 1 1 auto; min-width: 0; }
 .sys-title { font-size: 13.5px; font-weight: 600; color: #fff; white-space: nowrap; }
 .sys-line {
-  font-size: 10.5px; font-weight: 600; color: #fff;
+  font-size: 10.5px; font-weight: 500; color: #fff;
   margin-top: 8px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .sys-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .sys-row .sys-line { margin-top: 8px; min-width: 0; }
 .sys-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; margin-top: 8px; }
-/* 第 ④ 行（在线设备数量）是纯中文：微软雅黑在 600 下中文笔画明显比 ②③ 行的英文/数字重，
-   肉眼看着更粗。字重降到 500 让它**视觉上**与 ②③ 一致；字号不动、也不参考标题行。
-   （2026-12-15 用户肉眼看出来的） */
-.sys-count { font-weight: 500; }
+/* 2026-12-15 用户定：②③④ 行统一 500。
+   原因：微软雅黑不是可变字体，只有常规(400)/粗体(700) 两个字面 —— 600 会被吸到粗体，
+   纯中文的第 ④ 行因此比英文/数字的 ②③ 行（Segoe UI 有真 Semibold）肉眼更粗。
+   统一 500 后三行都落到常规，**保证完全一致**；字号不动，标题行不参与（13.5px / 600）。 */
