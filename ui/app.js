@@ -564,8 +564,7 @@ function renderParams(s) {
     <div class="param"><span class="param-label">编码</span>
       ${seg("segCodec", [["h264", "H.264"], ["h265", "H.265"]], q.codec, null, dis)}
       <span class="param-label param-label-inline">帧率</span>
-      ${seg("segFps", [["0", "不限"], ["60", "60"], ["30", "30"]], q.fps, null, dis)}</div>
-    <div class="param"><span class="param-label">选项</span>
+      ${seg("segFps", [["0", "不限"], ["60", "60"], ["30", "30"]], q.fps, null, dis)}
       <div class="toggles">
         <label class="toggle"><input type="checkbox" id="cbAudio" ${q.noAudio ? "checked" : ""} ${dis ? "disabled" : ""}><i></i>静音</label>
         <label class="toggle"><input type="checkbox" id="cbFull" ${q.fullscreen ? "checked" : ""} ${dis ? "disabled" : ""}><i></i>全屏</label>

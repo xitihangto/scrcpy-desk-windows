@@ -369,6 +369,7 @@ body::before {
 .param-label { width: 58px; font-size: 11.5px; color: var(--text-2); }
 .seg {
   flex: 1; display: flex; gap: 2px;
+  min-width: 96px;                     /* 对齐 mac 的 minWidth 116：窗口再窄也不塌成一条缝 */
   background: #EDEEF1; border-radius: 9px; padding: 2px;
 }
 .seg button {
@@ -382,8 +383,10 @@ body::before {
   background: #fff; color: var(--accent); font-weight: 700;
   box-shadow: 0 1px 3px rgba(0,0,0,.12);
 }
-.toggles { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11px; color: var(--text-2); align-items: center; }
-.toggle { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+/* 四个开关并进第三行（2026-12-16 用户定，与 mac 对齐）：不换行、不参与压缩。
+   mac 那边是 HStack + .fixedSize()，语义一致 —— 开关文字绝不被挤掉。 */
+.toggles { display: flex; gap: 14px; flex-wrap: nowrap; flex: 0 0 auto; font-size: 11px; color: var(--text-2); align-items: center; }
+.toggle { display: flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
 .toggle input { position: absolute; opacity: 0; width: 0; height: 0; }
 .toggle i {
   width: 13px; height: 13px; border-radius: 50%;
