@@ -843,3 +843,7 @@ body::before {
 .sys-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .sys-row .sys-line { margin-top: 8px; min-width: 0; }
 .sys-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; margin-top: 8px; }
+/* 第 ④ 行（在线设备数量）是纯中文：微软雅黑在 600 下中文笔画明显比 ②③ 行的英文/数字重，
+   肉眼看着更粗。字重降到 500 让它**视觉上**与 ②③ 一致；字号不动、也不参考标题行。
+   （2026-12-15 用户肉眼看出来的） */
+.sys-count { font-weight: 500; }
