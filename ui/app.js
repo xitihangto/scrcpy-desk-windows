@@ -64,7 +64,7 @@ function renderStatus(s) {
     <div class="sys-line">${esc(st.os || "Windows")}</div>
     <div class="sys-row"><span class="sys-dot" style="background:${dotColor}"></span>
       <span class="sys-line">${esc(st.label || "adb server 5037 · 正常")}</span></div>
-    <div class="sys-line">当前已连接设备数量：${st.devices ?? 0}</div>`;
+    <div class="sys-line">当前在线设备数量：${st.devices ?? 0}</div>`;
   // 内容没变就不重建 DOM：否则每 2 秒重建会把 hover 状态清掉，导致按钮"抽搐"
   const prev = $("cardStatus").dataset.html || "";
   if (prev === html) return;

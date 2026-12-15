@@ -48,12 +48,12 @@ type QualityState struct {
 //	① 「系统信息」+「重新探测」按钮（无圆点）
 //	② 系统版本
 //	③ 圆点 + adb server 状态（ok 绿 / healing 橙黄 / stuck 红）
-//	④ 当前已连接设备数量（2026-12-15 用户定：原「显示器」已删）
+//	④ 当前在线设备数量（2026-12-15 用户定：原「显示器」已删）
 type StatusState struct {
 	OS      string `json:"os"`      // 系统版本，如 Windows 11 24H2 26100
 	Server  string `json:"server"`  // ok / healing / stuck
 	Label   string `json:"label"`   // adb server 那一行的文案
-	Devices int    `json:"devices"` // 当前已连接设备数量（按合并行数，双在线算 1 台）
+	Devices int    `json:"devices"` // 当前在线设备数量（以上屏为准，离线行不算）
 }
 
 type USBState struct {
@@ -1962,7 +1962,7 @@ func (m *Model) snapshot() Snapshot {
 	st := StatusState{
 		OS:      sysinfo.OSVersion(),
 		Server:  m.adbServerStateLocked(),
-		Devices: m.pickableCount(),
+		Devices: m.onlineRowCount(),
 	}
 	st.Label = adbServerLabel(st.Server)
 
@@ -2337,6 +2337,22 @@ func (m *Model) pickableCount() int {
 	n := 0
 	for _, r := range m.merged {
 		if (r.usb != nil && r.usb.Online()) || (r.wifi != nil && r.wifi.Online()) {
+			n++
+		}
+	}
+	return n
+}
+
+// onlineRowCount 1 号卡第四行：当前在线设备数量（2026-12-15 用户定）。
+// **以上屏为准**：这一行画出了 USB 或 WiFi 图标就算在线（握手中也按在线显示，
+// 与设备栏「握手中不闪离线」一致）；离线行没有图标，**不算**。
+// 按合并行数 —— 双在线（USB+WiFi 同一台）算 1 台。
+// ⛔ 不要改 pickableCount：它管的是「选用」按钮能不能点，语义是「真在线」。
+// **调用方必须已持有 m.mu。**
+func (m *Model) onlineRowCount() int {
+	n := 0
+	for _, r := range m.merged {
+		if r.usb != nil || r.wifi != nil {
 			n++
 		}
 	}
