@@ -600,10 +600,6 @@ type Model struct {
 	// linkMode 决定投屏走哪条链路。**默认无线、不落盘**：每次开 app 都从无线起步
 	// （本 app 以无线投屏为初衷）。用户明确要求的，不要加持久化。
 	linkMode string // "usb" / "wifi"
-	// linkEvalKey 已经比对过投屏方式的那台设备身份；"" = 下一次选中算新选择。
-	// 2 号卡开关**只在「设备栏做出新选择」时比对一次**（2026-12-15 用户定）——
-	// 同一台设备之后的链路变化（插线开无线通道、adbd 重启让 USB 短暂消失）一律不再碰开关。
-	linkEvalKey string
 	// 开关「无法切换」时的提示，1 秒后自动消失（与 mac 的 linkTip 同规格）
 	linkTip    string
 	linkTipSeq int // 每次冒提示 +1，前端据此判断是不是新提示（避免重复播放动效）
@@ -1701,9 +1697,8 @@ func (m *Model) Handle(raw string) string {
 		}
 		m.userPicked = key
 		m.active = req.Serial
-		// 用户手动选用 = 一次新选择 → 开关重新比对该设备的支持情况
+		// 用户手动选用 → 立刻按设备栏上屏状态比对一次（不等下一轮轮询，避免闪一下）
 		// —— 与 mac 的 choose() 同一位置
-		m.linkEvalKey = ""
 		m.syncLinkModeLocked()
 		// 僵死期间用户自己改选了 → 僵死快照作废，恢复时**不许**拿旧的覆盖回去
 		m.invalidateStuckPickLocked("用户手动改选")
@@ -1723,7 +1718,6 @@ func (m *Model) Handle(raw string) string {
 		}
 		m.userPicked = ""
 		m.active = ""
-		m.linkEvalKey = "" // 取消选择 → 下一次选中算新选择
 		// 僵死期间用户自己取消了 → 僵死快照作废，恢复时**不许**把选择还原回去
 		m.invalidateStuckPickLocked("用户手动取消")
 		m.mu.Unlock()
@@ -1868,7 +1862,6 @@ func (m *Model) resetAll() {
 	m.prefs = store.DefaultSettings()
 	m.active = ""
 	m.userPicked = "" // 「最后选的那台」跟着清：标记已随总参数一起没了
-	m.linkEvalKey = "" // 重置 = 从零开始：下一次选中算新选择
 	// 重置 = 一切归零，僵死快照也作废（2026-12-14 用户定）
 	m.invalidateStuckPickLocked("重置 App")
 	m.devices = nil
@@ -2455,14 +2448,16 @@ func (m *Model) selectedRowLocked() *merged {
 }
 
 // linkSupportLocked 当前选中设备支持哪几种投屏方式：none / usbOnly / wifiOnly / both。
-// 调用方必须已持有 m.mu。
+// **严格按设备栏上屏画出的图标**（2026-12-15 用户定）：
+// 前端画图标用的是 `row.USB = r.usb != nil` / `row.WiFi = r.wifi != nil`，这里同一份判据，
+// 判定与肉眼所见永远一致。调用方必须已持有 m.mu。
 func (m *Model) linkSupportLocked() string {
 	r := m.selectedRowLocked()
 	if r == nil {
 		return "none"
 	}
-	usb := r.usb != nil && (r.usb.Online() || r.usb.Handshaking())
-	wifi := r.wifi != nil && (r.wifi.Online() || r.wifi.Handshaking())
+	usb := r.usb != nil
+	wifi := r.wifi != nil
 	switch {
 	case usb && wifi:
 		return "both"
@@ -2474,43 +2469,73 @@ func (m *Model) linkSupportLocked() string {
 	return "none"
 }
 
-// syncLinkModeLocked 2 号卡开关只在「设备栏做出新选择」时比对一次（2026-12-15 用户定）。
+// linkEvalBlockedLocked 预填充阶段：肉眼看到的设备栏**不是最终态**，2 号卡一律不判定
+// （2026-12-15 用户定）。覆盖：启动预热 / 扫描 / 重新探测 / 进度补满 / 识别阶段 /
+// 自愈与恢复宽限 / 待识别设备。调用方必须已持有 m.mu。
+func (m *Model) linkEvalBlockedLocked() bool {
+	if m.scan.Warmup || m.scan.Running || m.redetecting || m.progressFilling {
+		return true
+	}
+	if m.scanStage == "identifying" {
+		return true
+	}
+	if m.healing || time.Now().Before(m.healGraceUntil) {
+		return true
+	}
+	if len(m.pendingIdentify) > 0 {
+		return true
+	}
+	return false
+}
+
+// syncLinkModeLocked 2 号卡开关：以**肉眼所见的设备栏**为唯一依据（2026-12-15 用户定）。
 //
-// 规则：**新选择**（用户手选 / 只有一台在线被 app 自动选中）时，拿这台设备的
-// 支持情况对比开关当前值 ——
-//   · 当前值被这台设备支持（双在线、或只支持当前这一种）→ **绝对不动**；
-//   · 当前值不被支持 → 自动拨到它支持的那一档。
-// 同一台设备之后的链路变化一律不再比对。调用方必须已持有 m.mu。
-//
-// ⚠️ 为什么必须按「新选择」而不是每轮轮询都比对（这就是之前那个 bug）：
-//
-//	`adb tcpip` 会让手机调试服务重启一次，USB 那条链路会短暂从 adb 列表消失、
-//	无线地址先出现 —— 这一瞬间支持情况是 wifiOnly，每轮比对就会把开关**永久**拨到无线。
-//	单手机插线开通道时必现。
+// 规则：
+//   · 设备栏这一行画出了哪些图标（USB / WiFi）= 这台设备的支持情况；
+//   · 开关当前值被支持 → **绝对不动**；
+//   · 当前值不被支持 → 拨到它支持的那一档。
+// ⛔ 预填充阶段整轮不判定（见 linkEvalBlockedLocked）。
+// ⛔ 没有任何真实在线链路的行（纯握手占位 / 离线行）也不判定。
+// 调用方必须已持有 m.mu。
 func (m *Model) syncLinkModeLocked() {
-	r := m.selectedRowLocked()
-	if r == nil {
-		// 没有生效设备 → 开关不动；也不清比对记录：
-		// 瞬时「无设备」（握手抖动等）之后同一台设备回来，不能被当成新选择重新比对。
+	if m.linkEvalBlockedLocked() {
 		return
 	}
-	if m.linkEvalKey == r.key {
-		return // 同一台设备，不重复比对
+	r := m.selectedRowLocked()
+	if r == nil {
+		return
 	}
-	m.linkEvalKey = r.key
-	switch m.linkSupportLocked() {
-	case "usbOnly":
-		if m.linkMode != "usb" {
-			m.linkMode = "usb"
-			m.debugf("[投屏方式] 新选择 %s 仅支持 USB → 开关拨到 USB", r.key)
-		}
-	case "wifiOnly":
-		if m.linkMode != "wifi" {
-			m.linkMode = "wifi"
-			m.debugf("[投屏方式] 新选择 %s 仅支持 WiFi → 开关拨到无线", r.key)
-		}
+	// 全是握手中占位或离线行 → 预填充，不判定
+	usbOnline := r.usb != nil && r.usb.Online()
+	wifiOnline := r.wifi != nil && r.wifi.Online()
+	if !usbOnline && !wifiOnline {
+		return
 	}
-	// both → 当前值必然被支持 → 绝对不动；none → 无从判断，不动
+
+	// 支持情况 = 设备栏这一行画出来的图标
+	usbShown := r.usb != nil
+	wifiShown := r.wifi != nil
+	if !usbShown && !wifiShown {
+		return
+	}
+
+	// 当前值被支持 → 绝对不动
+	if m.linkMode == "usb" && usbShown {
+		return
+	}
+	if m.linkMode == "wifi" && wifiShown {
+		return
+	}
+
+	// 当前值不被支持 → 拨到它支持的那一档
+	if usbShown && !wifiShown {
+		m.linkMode = "usb"
+		m.debugf("[投屏方式] 设备栏 %s 只画出 USB → 开关拨到 USB", r.key)
+	} else if wifiShown && !usbShown {
+		m.linkMode = "wifi"
+		m.debugf("[投屏方式] 设备栏 %s 只画出 WiFi → 开关拨到无线", r.key)
+	}
+	// 两个图标都在 → 当前值必然被支持，上面已经 return
 }
 
 // toggleLinkMode 用户点 2 号卡开关。
