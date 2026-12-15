@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"io"
 	"os/exec"
+	"strings"
 	"sync"
 )
 
@@ -89,4 +90,29 @@ func (r *Runner) Running() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return !r.done
+}
+
+// Version 实探 scrcpy 版本号：跑一次 `scrcpy --version`，解析首行
+// （形如 "scrcpy 5.0.1 <https://github.com/Genymobile/scrcpy>"）。探不到返回 ""。
+//
+// ⚠️ 必须走 newCmd → 带 CREATE_NO_WINDOW：**scrcpy.exe 是控制台子系统**，
+// 用裸 exec.Command 起它会**闪一下黑框**（2026-12-16 用户真机看到的，
+// 就是因为第一版把探测写在了 main 包里、绕过了 setupHidden）。
+//
+// `--version` 纯打印后退出，不起 adb server、不连设备；只在启动时跑一次。
+func Version(exe string) string {
+	out, err := newCmd(exe, []string{"--version"}).Output()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "scrcpy ") {
+			continue
+		}
+		if parts := strings.Fields(line); len(parts) >= 2 {
+			return parts[1]
+		}
+	}
+	return ""
 }

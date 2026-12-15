@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -781,30 +780,23 @@ func (m *Model) fetchMeta(serial string, timeout time.Duration) adb.Meta {
 
 // probeScrcpyVersion 实探内置 scrcpy 的版本号（与 mac 的 Tools.scrcpyVersion 同一思路）。
 //
-// 跑 `bin\scrcpy.exe --version`：纯打印后退出，**不会起 adb server、不会连设备**。
+// ⛔ **必须走 scrcpy.Version**（内部用 newCmd → 带 CREATE_NO_WINDOW）：
+// scrcpy.exe 是控制台子系统，裸 exec.Command 起它会**闪一下黑框**。
+// 2026-12-16 第一版就是直接 exec.Command，真机一开 app 就闪 cmd 窗口 —— 已修。
+//
+// `--version` 纯打印后退出，不起 adb server、不连设备。
 // ⚠️ 只在启动时跑一次，结果缓存进 m.scrcpyVer —— 绝不能放进快照路径（那会每 2 秒起一个进程）。
 func (m *Model) probeScrcpyVersion() {
-	out, err := exec.Command(m.scrcpyExe, "--version").Output()
-	if err != nil {
-		m.debugf("[关于] 探测 scrcpy 版本失败：%v", err)
+	v := scrcpy.Version(m.scrcpyExe)
+	if v == "" {
+		m.debugf("[关于] 探测 scrcpy 版本失败")
 		return
 	}
-	// 首行形如 "scrcpy 5.0.1 <https://github.com/Genymobile/scrcpy>"
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "scrcpy ") {
-			continue
-		}
-		parts := strings.Fields(line)
-		if len(parts) >= 2 {
-			m.mu.Lock()
-			m.scrcpyVer = parts[1]
-			m.mu.Unlock()
-			m.debugf("[关于] 内置 scrcpy 版本 = %s", parts[1])
-			m.flush()
-			return
-		}
-	}
+	m.mu.Lock()
+	m.scrcpyVer = v
+	m.mu.Unlock()
+	m.debugf("[关于] 内置 scrcpy 版本 = %s", v)
+	m.flush()
 }
 
 // Run 主循环：每 2 秒刷新一次
