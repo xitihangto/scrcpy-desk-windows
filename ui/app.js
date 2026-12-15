@@ -52,29 +52,19 @@ function toneClass(tone) {
 
 // ---------- 左栏 ----------
 function renderStatus(s) {
-  const st = s.status;
-  const dotColor = st.dot === "ok" ? "#2BAD70" : st.dot === "warn" ? "#EB9933" : "rgba(255,255,255,.55)";
-  let body = "";
-  if (st.hasDevice) {
-    const detail = [st.model, st.sn ? "SN " + st.sn : "", st.android ? "Android " + st.android : ""]
-      .filter(Boolean).join(" · ");
-    const connIcon = st.isUsb ? ICON_USB : ICON_WIFI_WHITE;   // 青绿卡上用白色，蓝色太接近背景
-    const connText = st.isUsb ? "USB 有线 · " + esc(st.addr) : esc(displayAddr(st.addr));
-    body = `
-      <div class="hero-name">${esc(st.name)}</div>
-      ${detail ? `<div class="hero-detail">${esc(detail)}</div>` : ""}
-      <div class="hero-conn">${connIcon}<span>${connText}</span></div>`;
-  } else {
-    body = `
-      <div class="hero-name hero-empty">${st.undecided ? "多台设备，请在下表选用" : "未连接"}</div>
-      <div class="hero-detail hero-placeholder">暂无型号</div>
-      <div class="hero-conn hero-hint-strong"><span>点右上角「重新探测」或插线开始</span>${ICON_WIFI_TRANSPARENT}</div>`;
-  }
+  const st = s.status || {};
+  // 圆点颜色即 adb server 状态：绿 = 正常 / 橙黄 = 真自愈中 / 红 = 失去响应
+  const dotColor = st.server === "stuck" ? "#DE5257"
+                 : st.server === "healing" ? "#EB9933" : "#2BAD70";
+  // ⚠️ 四行恒定（不随选没选设备跳变）；第 ②③④ 行统一加粗 600（与 mac 对齐）。
+  // 标题行**无圆点**，纯「系统信息」四个字 + 重新探测按钮。
   const html = `
-    <div class="card-head"><span class="dot" style="background:${dotColor}"></span>
-      <span>${esc(st.title)}</span><span class="spacer"></span>
+    <div class="sys-head"><span class="sys-title">系统信息</span><span class="spacer"></span>
       <button class="hero-redetect" id="btnRedetect" ${(s.scan && (s.scan.running || s.scan.filling || s.scan.redetect || s.scan.pending)) || s.busy ? "disabled" : ""}>${ICON_REFRESH}重新探测</button></div>
-    ${body}`;
+    <div class="sys-line">${esc(st.os || "Windows")}</div>
+    <div class="sys-row"><span class="sys-dot" style="background:${dotColor}"></span>
+      <span class="sys-line">${esc(st.label || "adb server 5037 · 正常")}</span></div>
+    <div class="sys-line">${esc(st.screen || "显示器 读取失败")}</div>`;
   // 内容没变就不重建 DOM：否则每 2 秒重建会把 hover 状态清掉，导致按钮"抽搐"
   const prev = $("cardStatus").dataset.html || "";
   if (prev === html) return;
@@ -83,9 +73,6 @@ function renderStatus(s) {
   $("btnRedetect").onclick = () => send({ cmd: "redetect" });
 }
 
-// ---------- 2 号卡「投屏方式」（2026-12-15 与 mac 对齐，替代原「USB 插线探测」卡）----------
-// ⚠️ 恒定三行、无标题行（用户定）：① 当前投屏方式 + 开关 ② 设备信息 / 兜底 ③ 支持方式 / 未选择。
-//    第三行必须恒定显示 —— 否则卡片高度会随选没选设备跳变。
 function renderLink(s) {
   const L = s.link || {};
   const mode = L.mode === "usb" ? "usb" : "wifi";

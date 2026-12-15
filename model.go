@@ -17,6 +17,7 @@ import (
 	"scrcpydesk/internal/netprobe"
 	"scrcpydesk/internal/scrcpy"
 	"scrcpydesk/internal/store"
+	"scrcpydesk/internal/sysinfo"
 )
 
 const appVersion = "0.2.9"
@@ -36,18 +37,23 @@ type QualityState struct {
 	Bitrates  []string `json:"bitrates"`
 }
 
+// StatusState 1 号卡「系统信息」（2026-12-15 用户定的文案大洗盘，与 mac 对齐）。
+//
+// 原来这里装的是「即将投屏的设备」——设备名 / 型号 / SN / Android / 地址。
+// 设备名和序列号与 2 号卡重复，型号与 Android 在设备栏已有完整信息，
+// 用户定「2 号卡只做摘要，不重复太多信息反而更好」，所以 1 号卡改成纯系统信息。
+//
+// 四行恒定（不随选没选设备跳变）：
+//
+//	① 「系统信息」+「重新探测」按钮（无圆点）
+//	② 系统版本
+//	③ 圆点 + adb server 状态（ok 绿 / healing 橙黄 / stuck 红）
+//	④ 显示器
 type StatusState struct {
-	Connected bool   `json:"connected"`
-	Title     string `json:"title"` // 1号卡顶部状态："即将投屏的设备"/"多台设备在线"/"暂无设备"
-	Addr      string `json:"addr"`
-	Name      string `json:"name"` // 选中设备显示名
-	Model     string `json:"model"`
-	SN        string `json:"sn"`
-	Android   string `json:"android"`
-	IsUSB     bool   `json:"isUsb"`     // 选中设备是否走 USB
-	HasDevice bool   `json:"hasDevice"` // 是否已选中一台设备
-	Undecided bool   `json:"undecided"` // 多台在线但未选定
-	Dot       string `json:"dot"`       // ok/warn/none
+	OS     string `json:"os"`     // 系统版本，如 Windows 11 24H2 26100
+	Server string `json:"server"` // ok / healing / stuck
+	Label  string `json:"label"`  // adb server 那一行的文案
+	Screen string `json:"screen"` // 显示器，如 显示器 2560×1440 @ 120Hz
 }
 
 type USBState struct {
@@ -1951,46 +1957,14 @@ func (m *Model) snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// ---- 1 号卡：当前选中设备的具象化 ----
-	st := StatusState{}
-	// 探测期间（scanning/finishing/identifying）1 号卡保持默认态，等列表一起出现
-	scanningNow := m.scanStage == "scanning" || m.scanStage == "finishing" || m.scanStage == "identifying"
-	// 找 active 对应的在线设备（USB 或 无线）
-	// ⚠️ 1 号卡是「显示用」：握手中的设备也照常显示，别闪「暂无设备」（与 mac 的 selectedDevice 对齐）。
-	// ⛔ 投屏目标本身仍然只认真在线的设备 —— 握手那几秒点投屏会失败，这是客观事实。
-	var selDev *adb.Device
-	if !scanningNow && m.active != "" {
-		for i := range m.devices {
-			if m.devices[i].Serial == m.active && (m.devices[i].Online() || m.devices[i].Handshaking()) {
-				selDev = &m.devices[i]
-				break
-			}
-		}
+	// ---- 1 号卡：系统信息（2026-12-15 用户定的文案大洗盘，与 mac 对齐）----
+	// 四行恒定，不随选没选设备跳变。
+	st := StatusState{
+		OS:     sysinfo.OSVersion(),
+		Screen: sysinfo.Display(),
+		Server: m.adbServerStateLocked(),
 	}
-	if selDev != nil {
-		st.HasDevice = true
-		st.Connected = true
-		st.Name = m.displayName(*selDev)
-		st.IsUSB = selDev.IsUSB
-		st.Addr = selDev.Serial
-		if ps, ok := m.presence[m.snOf(selDev.Serial)]; ok && ps != nil {
-			st.Model, st.SN, st.Android = ps.Model, ps.Serial, ps.Android
-		} else if ps, ok := m.presence[selDev.Serial]; ok && ps != nil {
-			st.Model, st.SN, st.Android = ps.Model, ps.Serial, ps.Android
-		}
-		st.Title = "即将投屏的设备"
-		st.Dot = "ok"
-	} else {
-		// 没有选中设备
-		if m.wifiCount() > 1 {
-			st.Undecided = true
-			st.Title = "多台设备在线"
-			st.Dot = "warn"
-		} else {
-			st.Title = "暂无设备"
-			st.Dot = "none"
-		}
-	}
+	st.Label = adbServerLabel(st.Server)
 
 	usb := USBState{Busy: m.busy, Present: false}
 	// 扫描/识别/初始化期间不上报"已插入"：那段时间设备会反复出现又消失，
@@ -2560,4 +2534,35 @@ func (m *Model) showLinkTipLocked(text string) {
 		m.mu.Unlock()
 		m.flush()
 	}()
+}
+
+// ---------- 1 号卡「系统信息」：adb server 三态（2026-12-15 与 mac 对齐）----------
+
+// adbServerLabel 三态文案（用户定的语义，别自己改）：
+//
+//	ok      —— 正常（系统绿）
+//	healing —— 恢复中（橙黄，**真自愈专用**，不用纯黄）
+//	stuck   —— 失去响应（系统红：别人的 server 僵死 / 自愈失败 / 投屏中不自愈 / 试满 2 次放弃）
+func adbServerLabel(state string) string {
+	switch state {
+	case "healing":
+		return "adb server 5037 · 恢复中"
+	case "stuck":
+		return "adb server 5037 · 失去响应"
+	}
+	return "adb server 5037 · 正常"
+}
+
+// adbServerStateLocked 当前 adb server 状态。
+// ⚠️ 判定只读内存里的自愈标志，**不额外探测** —— 探测已经在轮询最前面做了，
+// 这里只是把结果给 1 号卡看。平时恒为 ok（用户明确「后台怎么样不必让用户全知道」）。
+// 调用方必须已持有 m.mu。
+func (m *Model) adbServerStateLocked() string {
+	if m.healing {
+		return "healing"
+	}
+	if m.serverStuckNotified {
+		return "stuck"
+	}
+	return "ok"
 }

@@ -826,3 +826,20 @@ body::before {
   from { opacity: 0; transform: translate(-50%, -50%) translateY(-10px); }
   to   { opacity: 1; transform: translate(-50%, -50%); }
 }
+
+/* ---------- 1 号卡「系统信息」（2026-12-15 用户定的文案大洗盘，与 mac 对齐）----------
+   四行恒定：① 标题 + 重新探测（无圆点）② 系统版本 ③ 圆点 + adb server 状态 ④ 显示器。
+   ⚠️ 第 ②③④ 行统一加粗 600；标题 13.5px（用户定：加 2 个号）。
+   ⚠️ 之前那套 .hero-*（设备名 / 型号 / 地址）已经不用了，留着是给旧样式兜底，
+      别再往里加新东西。 */
+.sys-head { display: flex; align-items: center; gap: 6px; }
+.sys-head .spacer { flex: 1 1 auto; min-width: 0; }
+.sys-title { font-size: 13.5px; font-weight: 600; color: #fff; white-space: nowrap; }
+.sys-line {
+  font-size: 10.5px; font-weight: 600; color: #fff;
+  margin-top: 8px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sys-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.sys-row .sys-line { margin-top: 8px; min-width: 0; }
+.sys-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; margin-top: 8px; }
