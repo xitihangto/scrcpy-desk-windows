@@ -301,6 +301,23 @@ func (m *Model) seedPresence(list []adb.Device) {
 // 单一实现是刻意的：以前 actions.go / model.go 里有四套各拼各的写法，
 // 有的 market 独占、有的会补 brand，导致同一台设备在不同路径下名字不一样，
 // 双端也对不齐。现在所有调用点都走这里。
+// codecLabel 编码档的展示名（2026-12-16：随 scrcpy 5.0.1 增加 VP8 / VP9 两档）。
+//
+// scrcpy 5.0.1 的 --video-codec 支持 h264 / h265 / av1 / vp8 / vp9。
+// 本 app 只给 h264 / h265 / vp8 / vp9 四档 —— v4.1 官方说明「有些设备不支持
+// H.264 / H.265 / AV1，但支持 VP8 或 VP9」，加这两档正是为了救那批设备（尤其老电视/盒子）。
+func codecLabel(raw string) string {
+	switch raw {
+	case "h265":
+		return "H.265"
+	case "vp8":
+		return "VP8"
+	case "vp9":
+		return "VP9"
+	}
+	return "H.264"
+}
+
 // displayAddr 是界面展示用的地址：只留 IP，去掉冒号和端口。
 // 2026-12-12 用户要求：本 App 给普通人用，端口号看不懂，而且 IP 末位和 5555 连在一起容易看错。
 // 与 macOS 端 displayAddr 同规则。只用于「给人看的字」，
@@ -906,7 +923,7 @@ func (m *Model) logDiagnostics() {
 		{"adb", m.adb.Bin},
 		{"scrcpy", m.scrcpyExe},
 		{"scrcpy-server", m.serverPath()},
-		{"icon", m.iconPath()},
+		{"icon", m.iconDir()},
 	}
 	for _, it := range items {
 		if _, err := os.Stat(it.path); err != nil {

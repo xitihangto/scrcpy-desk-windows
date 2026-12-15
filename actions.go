@@ -1786,6 +1786,15 @@ func (m *Model) startMirror() {
 	if prefs.Codec != "h264" {
 		args = append(args, "--video-codec", prefs.Codec)
 	}
+	// 编码降级重试时附带（scrcpy v4.1 新增）：忽略设备上报的编码器约束。
+	// 有些设备上报的约束不准，会让投屏「首次就失败」—— 降级重试时多这一层兜底。
+	// ⛔ 只在降级重试时加，不影响正常投屏路径。
+	m.mu.Lock()
+	fallbackTried := m.codecFallbackTried
+	m.mu.Unlock()
+	if fallbackTried {
+		args = append(args, "--ignore-video-encoder-constraints")
+	}
 	if prefs.NoAudio {
 		args = append(args, "--no-audio")
 	}
@@ -1803,7 +1812,7 @@ func (m *Model) startMirror() {
 	env := append(os.Environ(),
 		"ADB="+m.adb.Bin,
 		"SCRCPY_SERVER_PATH="+m.serverPath(),
-		"SCRCPY_ICON_PATH="+m.iconPath(),
+		"SCRCPY_ICON_DIR="+m.iconDir(),
 	)
 
 	m.mu.Lock()
@@ -1822,11 +1831,7 @@ func (m *Model) startMirror() {
 		paramParts = append(paramParts, "📐 "+m.prefs.MaxSize)
 	}
 	paramParts = append(paramParts, "📊 "+m.prefs.Bitrate)
-	if m.prefs.Codec == "h265" {
-		paramParts = append(paramParts, "🎞 H.265")
-	} else {
-		paramParts = append(paramParts, "🎞 H.264")
-	}
+	paramParts = append(paramParts, "🎞 "+codecLabel(m.prefs.Codec))
 	if m.prefs.FPS == "0" {
 		paramParts = append(paramParts, "⚡ 不限帧率")
 	} else {
@@ -1930,12 +1935,13 @@ func (m *Model) onMirrorExit(code int) {
 	// 编码器创建失败：不是掉线，自动降级到 H.264 重试一次
 	if !manual && code != 0 && codecFailed && !fallbackTried {
 		m.mu.Lock()
+		failedCodec := m.prefs.Codec // 记下失败的那一档 —— 下面文案要用
 		m.codecFallbackTried = true
 		m.prefs.Codec = "h264"
 		m.mu.Unlock()
-		m.debugf("[编码] 检测到编码器不支持，5 秒后自动用 H.264 重试")
+		m.debugf("[编码] 检测到编码器不支持（%s），5 秒后自动用 H.264 重试", codecLabel(failedCodec))
 		m.flush()
-		go m.startCodecFallbackCountdown(5)
+		go m.startCodecFallbackCountdown(5, failedCodec)
 		return
 	}
 	m.mu.Lock()
@@ -1956,8 +1962,9 @@ func (m *Model) onMirrorExit(code int) {
 }
 
 // startCodecFallbackCountdown 编码降级倒计时：每秒原地更新一行日志，结束后自动用 H.264 重投
-func (m *Model) startCodecFallbackCountdown(seconds int) {
-	m.logf("⚠️ 这台设备不支持 H.265 编码")
+// ⚠️ failedCodec 必须是**降级前**那一档 —— 调用方已经先把 prefs.Codec 改成 h264 了。
+func (m *Model) startCodecFallbackCountdown(seconds int, failedCodec string) {
+	m.logf("⚠️ 这台设备不支持 %s 编码", codecLabel(failedCodec))
 	msg := fmt.Sprintf("⏳ %d 秒后自动用 H.264 重试…", seconds)
 	m.logf("%s", msg)
 	for i := seconds - 1; i > 0; i-- {
@@ -1974,8 +1981,13 @@ func (m *Model) serverPath() string {
 	return joinPath(m.exeDir, "bin", "scrcpy-server")
 }
 
-func (m *Model) iconPath() string {
-	return joinPath(m.exeDir, "Resources", "icon.png")
+// iconDir 投屏窗口图标**目录**（scrcpy 5.0.1 起改名，2026-12-16）。
+//
+// ⚠️ 3.3.3 用的是 SCRCPY_ICON_PATH（单个 PNG）；**5.0.1 改成 SCRCPY_ICON_DIR（目录）**，
+// 目录里按约定放 scrcpy.png（程序图标）+ disconnected.png（断线时显示的图标）。
+// 不改这个变量名的话，图标会**静默失效**、退回 scrcpy 自带的安卓机器人。
+func (m *Model) iconDir() string {
+	return joinPath(m.exeDir, "Resources")
 }
 
 // ---------- 快捷操作（主窗口内，发送按键给手机） ----------
