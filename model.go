@@ -1814,7 +1814,7 @@ func (m *Model) deriveHint() (string, string) {
 	case connected && usbPresent:
 		return "无线已连通，可以拔线了", "warn"
 	case usbPresent && !connected:
-		return "检测到 USB 设备，正在准备切无线", "warn"
+		return "检测到 USB 设备，正在探测 IP", "warn"
 	case wifiCount > 1 && !picked:
 		return fmt.Sprintf("%d 台在线，请点击「选用」", wifiCount), "warn"
 	case wifiCount > 1 && picked:

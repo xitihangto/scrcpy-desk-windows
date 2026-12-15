@@ -803,70 +803,11 @@ func (m *Model) probeNewUSBFn() {
 		st.LastIP = ip
 	}
 	m.mu.Unlock()
-	m.debugf("[USB检测] %s 有可用 WiFi %s，开始 tcpip+connect", target, ip)
-	m.logf("📶 检测到设备已连接 WiFi(%s)，切换到无线…", ip)
-	go m.detectUSBFor(target)
-}
-
-// detectUSBFor：从 USB 设备读 Wi-Fi IP → tcpip → connect → 写记录
-func (m *Model) detectUSBFor(serial string) {
-	m.mu.Lock()
-	if m.busy || m.running {
-		m.mu.Unlock()
-		return
-	}
-	// ⚠️ 自愈期间不跑（2026-12-14 用户定的 A 方案）：tcpip + connect 都要打 adb。
-	if m.healing {
-		m.mu.Unlock()
-		return
-	}
-	m.busy = true
-	m.mu.Unlock()
-	defer m.setBusy(false)
-
-	m.logf("🔌 探测 %s 的 Wi-Fi 地址…", serial)
-	ip := m.adb.WifiIPv4(serial)
-	if ip == "" {
-		// 读不到 Wi-Fi IP 很常见（手机没连 Wi-Fi）：不打日志，避免刷屏。
-		m.setHint("手机未连 Wi-Fi，当前走 USB 有线投屏", "warn")
-		return
-	}
-	m.logf("📝 手机 Wi-Fi IP：%s", ip)
-
-	// 是否和本机同一网段，不同就走有线兜底
-	if !m.sameSubnet(ip) {
-		m.logf("🔌 手机 %s 与本机不在同一网段 → 走 USB 有线投屏", ip)
-		m.setHint("手机与电脑不在同一网段，将走 USB 有线投屏", "warn")
-		m.saveRecord(ip, serial)
-		m.flush()
-		return
-	}
-
-	if out, ok := m.adb.TCPIP(serial, 5555); ok {
-		m.logf("adb tcpip 5555 → %s", strings.TrimSpace(out))
-	} else {
-		m.logf("⚠️ adb tcpip 返回异常：%s", strings.TrimSpace(out))
-	}
-	addr := ip + ":5555"
-	time.Sleep(1200 * time.Millisecond)
-	if m.adb.Connect(addr) {
-		m.debugf("[连接] 成功 %s", addr)
-		m.setHint("无线已连接，可以拔线了 · "+displayAddr(addr), "ok")
-		m.debugf("[连接] 已切到无线 %s", addr)
-		m.logf("✅ 已切到无线 %s", displayAddr(addr))
-		// 2026-12-14 与 mac 对齐：切无线成功后必须固化「地址 → SN」并标在线，
-		// 否则下一轮轮询会用地址当身份新建空记录 → 名字退化成型号代号、多出一行。
-		// SN 用的是这台 USB 设备自己的序列号（serial 参数），不是由 IP 反查。
-		sn := m.snOf(serial)
-		m.pinAlias(sn, addr)
-		m.markWifiOnline(sn, addr)
-	} else {
-		m.setHint("切无线失败，可继续用 USB 投屏", "warn")
-		m.logf("❌ connect %s 失败", displayAddr(addr))
-	}
-	m.saveRecord(ip, serial)
-	m.refreshDevices(false)
-	m.flush()
+	// ⛔ **只探测记录，不切无线**（2026-12-15 用户定）：
+	//    不再发 `adb tcpip` / `adb connect`，也不标无线在线、不固化地址映射。
+	//    IP 记进总参数（LastIP）+ 存成「上次记录」，要投无线由用户自己在设备栏点。
+	m.debugf("[USB检测] %s 探测到 WiFi %s（只记录，不切无线）", target, ip)
+	m.saveRecord(ip, target)
 }
 
 func (m *Model) saveRecord(ip, usbSerial string) {
