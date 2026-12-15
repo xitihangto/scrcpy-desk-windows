@@ -4,28 +4,40 @@
 //   - 用户明确否掉了「起外部命令查系统」这条路（powershell 太吃性能、不是完全安全）；
 //   - ⛔ 更不能用「手写原生结构体 + unsafe.Pointer」那套 —— 上一版查 USB 总线就是这么写的，
 //     **拔线直接闪退**（进程直接死，recover 接不住；Windows 无控制台连日志都查不到）。
-//     所以这里只调**纯整型参数、纯整型返回值**的 API（GetDeviceCaps），
-//     以及 x/sys 官方封装的注册表读取，**不定义任何原生结构体**。
+//
+// ⛔ 2026-12-15 真机闪退后的加码约束：**不碰任何带句柄的 GDI API**。
+// 上一版用 `GetDC(0)` + `GetDeviceCaps` 取分辨率与刷新率 —— 要申请/释放 DC 句柄，
+// 是这轮唯一新增的原生调用，而 17:31 那版正是一启动就死（日志停在 `[启动] 参数=…`，
+// 之后连轮询都没有）。现在只用 **纯整型参数、纯整型返回值、零句柄** 的
+// `GetSystemMetrics`，刷新率拿不到就不显示，绝不为了一个数字去碰 GDI。
+//
+// 另外：两项都是静态信息，**整个进程只算一次**（sync.Once），之后直接读缓存；
+// 并且全程 recover —— 任何异常都退化成安全文案，绝不让 1 号卡把进程带走。
 package sysinfo
 
 import (
 	"fmt"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/windows/registry"
 )
 
 var (
-	gdi32          = syscall.NewLazyDLL("gdi32.dll")
-	procGetDC      = gdi32.NewProc("GetDC")
-	procReleaseDC  = gdi32.NewProc("ReleaseDC")
-	procGetDevCaps = gdi32.NewProc("GetDeviceCaps")
+	user32               = syscall.NewLazyDLL("user32.dll")
+	procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
 )
 
 const (
-	horzres  = 8   // HORZRES
-	vertres  = 10  // VERTRES
-	vrefresh = 116 // VREFRESH
+	smCXScreen = 0 // SM_CXSCREEN：主显示器宽度（物理像素）
+	smCYScreen = 1 // SM_CYSCREEN：主显示器高度（物理像素）
+)
+
+var (
+	osOnce      sync.Once
+	osCached    string
+	displayOnce sync.Once
+	displayCach string
 )
 
 // OSVersion 系统版本，例如 `Windows 11 24H2 26100`。
@@ -34,6 +46,17 @@ const (
 // 所以要用 CurrentBuild 判断：build ≥ 22000 才是 Windows 11。
 // 读不到就只给一个「Windows」，绝不编造版本号。
 func OSVersion() string {
+	osOnce.Do(func() { osCached = safeOSVersion() })
+	return osCached
+}
+
+func safeOSVersion() (out string) {
+	out = "Windows"
+	defer func() {
+		if r := recover(); r != nil {
+			out = "Windows"
+		}
+	}()
 	name := "Windows"
 	build := ""
 	display := ""
@@ -54,7 +77,7 @@ func OSVersion() string {
 	} else if n > 0 {
 		name = "Windows 10"
 	}
-	out := name
+	out = name
 	if display != "" {
 		out += " " + display
 	}
@@ -64,24 +87,26 @@ func OSVersion() string {
 	return out
 }
 
-// Display 主显示器，例如 `显示器 2560×1440 @ 120Hz`。
+// Display 主显示器，例如 `显示器 2560×1440`。
 //
-// 用 GetDeviceCaps 拿主显示器的当前分辨率与刷新率 —— 全部是整型调用，无结构体。
-// 刷新率读不到（0）就不显示后半段。
+// 只用 `GetSystemMetrics`：纯整型进、纯整型出，**不申请任何句柄**。
+// 刷新率需要 GDI 的 DC 才能拿到 —— 2026-12-15 真机闪退后决定不再碰，缺这一项。
 func Display() string {
-	hdc, _, _ := procGetDC.Call(0)
-	if hdc == 0 {
-		return "显示器 读取失败"
-	}
-	defer procReleaseDC.Call(0, hdc)
-	w, _, _ := procGetDevCaps.Call(hdc, horzres)
-	h, _, _ := procGetDevCaps.Call(hdc, vertres)
-	hz, _, _ := procGetDevCaps.Call(hdc, vrefresh)
+	displayOnce.Do(func() { displayCach = safeDisplay() })
+	return displayCach
+}
+
+func safeDisplay() (out string) {
+	out = "显示器 读取失败"
+	defer func() {
+		if r := recover(); r != nil {
+			out = "显示器 读取失败"
+		}
+	}()
+	w, _, _ := procGetSystemMetrics.Call(smCXScreen)
+	h, _, _ := procGetSystemMetrics.Call(smCYScreen)
 	if w == 0 || h == 0 {
-		return "显示器 读取失败"
-	}
-	if hz > 1 {
-		return fmt.Sprintf("显示器 %d×%d @ %dHz", w, h, hz)
+		return out
 	}
 	return fmt.Sprintf("显示器 %d×%d", w, h)
 }
