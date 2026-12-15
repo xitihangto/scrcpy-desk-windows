@@ -106,6 +106,12 @@ func (s *Store) LoadSettings() Settings {
 	if !contains(BitrateOptions, st.Bitrate) {
 		st.Bitrate = "12M"
 	}
+	// 界面只给 H.264 / H.265 两档（2026-12-16 用户定，与 mac 对齐）。
+	// 旧版本存过 vp8 / vp9 的要收敛回来，否则分段控件选不中任何一档。
+	// VP8 / VP9 / AV1 只做后台兜底，不进偏好。
+	if st.Codec != "h264" && st.Codec != "h265" {
+		st.Codec = "h264"
+	}
 	return st
 }
 
@@ -146,9 +152,29 @@ func (s *Store) ClearRecord() {
 func (s *Store) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, n := range []string{"settings.json", "device.json", "known.json", "zombie_prefixes.json"} {
+	for _, n := range []string{"settings.json", "device.json", "known.json", "zombie_prefixes.json", "codec_pinned.json"} {
 		_ = os.Remove(s.path(n))
 	}
+}
+
+// LoadCodecPins 读取「只能用兜底编码的设备」（SN → 编码档，文件不存在返回空）
+func (s *Store) LoadCodecPins() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := os.ReadFile(s.path("codec_pinned.json"))
+	if err != nil {
+		return nil
+	}
+	var out map[string]string
+	_ = json.Unmarshal(data, &out)
+	return out
+}
+
+// SaveCodecPins 保存「只能用兜底编码的设备」
+func (s *Store) SaveCodecPins(pins map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	writeJSON(s.path("codec_pinned.json"), pins)
 }
 
 // LoadZombiePrefixes 读取已确认的僵尸 /24 前缀（文件不存在返回空）

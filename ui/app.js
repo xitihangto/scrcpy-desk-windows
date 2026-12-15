@@ -562,7 +562,7 @@ function renderParams(s) {
     <div class="param"><span class="param-label">码率</span>
       ${seg("segBitrate", q.bitrates.map((b) => [b, b]), q.bitrate, null, dis)}</div>
     <div class="param"><span class="param-label">编码</span>
-      ${seg("segCodec", [["h264", "H.264"], ["h265", "H.265"], ["vp8", "VP8"], ["vp9", "VP9"]], q.codec, null, dis)}
+      ${seg("segCodec", [["h264", "H.264"], ["h265", "H.265"]], q.codec, null, dis)}
       <span class="param-label param-label-inline">帧率</span>
       ${seg("segFps", [["0", "不限"], ["60", "60"], ["30", "30"]], q.fps, null, dis)}</div>
     <div class="param"><span class="param-label">选项</span>

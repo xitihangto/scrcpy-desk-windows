@@ -301,11 +301,11 @@ func (m *Model) seedPresence(list []adb.Device) {
 // 单一实现是刻意的：以前 actions.go / model.go 里有四套各拼各的写法，
 // 有的 market 独占、有的会补 brand，导致同一台设备在不同路径下名字不一样，
 // 双端也对不齐。现在所有调用点都走这里。
-// codecLabel 编码档的展示名（2026-12-16：随 scrcpy 5.0.1 增加 VP8 / VP9 两档）。
+// codecLabel 编码档的展示名（2026-12-16 与 mac 对齐）。
 //
-// scrcpy 5.0.1 的 --video-codec 支持 h264 / h265 / av1 / vp8 / vp9。
-// 本 app 只给 h264 / h265 / vp8 / vp9 四档 —— v4.1 官方说明「有些设备不支持
-// H.264 / H.265 / AV1，但支持 VP8 或 VP9」，加这两档正是为了救那批设备（尤其老电视/盒子）。
+// scrcpy 5.0.1 的 --video-codec 支持 h264 / h265 / av1 / vp8 / vp9，本 app 五个都能兜底。
+// ⚠️ 但**界面只给 H.264 / H.265 两档**（用户定：选择过多不是好事），
+// 其余三档只在日志里出现。
 func codecLabel(raw string) string {
 	switch raw {
 	case "h265":
@@ -314,9 +314,24 @@ func codecLabel(raw string) string {
 		return "VP8"
 	case "vp9":
 		return "VP9"
+	case "av1":
+		return "AV1"
 	}
 	return "H.264"
 }
+
+// appCodecs 本 app 提供给 scrcpy 的编码档，按**换档优先级**排列（2026-12-16 用户定，与 mac 逐条对齐）。
+//
+// ⚠️ 界面只给 H.264 / H.265 两档；其余三档**纯后台兜底**，只有前面全都不行时才会用到。
+//
+// 顺序理由：
+//
+//	h265  效率最高，用户偏好里就有它；
+//	h264  兼容性之王，设备端硬编 + 电脑端硬解都有（实测电视上它才是最优解）；
+//	vp8   老设备 / 盒子友好，用户原定顺序里它是第一个兜底；
+//	vp9   效率接近 H.265，但电脑端硬解不如 H.264/H.265 普遍；
+//	av1   效率最好但设备端硬编极罕见、软编极慢 —— 只当最后一道保险。
+var appCodecs = []string{"h265", "h264", "vp8", "vp9", "av1"}
 
 // displayAddr 是界面展示用的地址：只留 IP，去掉冒号和端口。
 // 2026-12-12 用户要求：本 App 给普通人用，端口号看不懂，而且 IP 末位和 5555 连在一起容易看错。
@@ -482,7 +497,24 @@ type Model struct {
 	prevAlias           map[string]string
 	announcedKeys       map[string]bool // 本轮已打过「列表加入」的设备 key
 	dropGraceUntil      time.Time       // 设备栏上屏后的宽限期，这段时间不判掉线
-	codecFallbackTried  bool            // 本次投屏是否已因编码不支持自动降级过
+	// —— 编码兜底（2026-12-16 用户定，与 mac 逐条对齐）——
+	// 本轮投屏（从点「启动投屏」起，含自动换编码重试）里**已经失败过**的编码档。
+	// 换档时排除它们 —— 设备可能「清单里列了但实际不可用」，不排除就会无限重试同一个。
+	failedCodecs map[string]bool
+	// 本轮失败时 scrcpy 打出的「List of video encoders」解析结果（空 = 没解析到 → 退回固定优先级）。
+	listedCodecs map[string]bool
+	// 兜底链给的**一次性**编码覆盖（不落盘）。"" = 按用户偏好 prefs.Codec 投。
+	// ⛔ prefs.Codec 永远只有 h264 / h265（界面只给两档），兜底链一律走这里，绝不写回偏好。
+	codecOverride string
+	// 本轮实际用的编码档 / 设备 SN / 起始时间 —— 收尾时判断「是否真的投成功了」
+	runCodec      string
+	runSN         string
+	runStartedAt  time.Time
+	runFromRecord bool // 本轮是否走了「该设备只能用某兜底编码」的落盘记录（走了就不再往下降）
+	runToken      int  // 每次 startMirror 自增：延迟 1 秒的「✅ 投屏已启动」靠它确认还属于本轮
+	// 落盘记录：**只能用兜底编码的设备**（SN → 编码档）。下次投屏直接用它，不用再白等一次失败。
+	codecPins map[string]string
+
 	lastErrorWasCodec   bool            // 最近一条错误是否来自编码器创建失败
 	pendingPresenceLogs []string        // seedPresence 暂存的日志，解锁后统一输出
 	pendingPickLog      string          // reconcileUserPickLocked 暂存的日志，解锁后统一输出
@@ -680,6 +712,11 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 
 		// 2 号卡开关：默认无线、**不落盘**（2026-12-15 用户定，与 mac 对齐）
 		linkMode: "wifi",
+
+		// 编码兜底（2026-12-16，与 mac 对齐）
+		failedCodecs: map[string]bool{},
+		listedCodecs: map[string]bool{},
+		codecPins:    st.LoadCodecPins(),
 	}
 	exe, err := os.Executable()
 	if err == nil {
@@ -1701,7 +1738,7 @@ func (m *Model) Handle(raw string) string {
 		m.logf("🔄 重新探测（设备 + 局域网 + USB）…")
 		go m.doRedetect()
 	case "start":
-		go m.startMirror()
+		go m.startMirror(false)
 	case "toggleLink":
 		// 用户点 2 号卡开关（2026-12-15 与 mac 对齐）
 		m.toggleLinkMode()
@@ -1910,6 +1947,11 @@ func (m *Model) resetAll() {
 	m.shownTextLocked = false
 	m.scanEpoch++ // 轮次号 +1：上一轮残留的显示计数 ticker 全部作废
 	m.notice = ""
+	// 编码兜底的落盘记录随重置一起清（文件已随 st.Reset 删除，这里清内存里的那份）
+	m.codecPins = map[string]string{}
+	m.failedCodecs = map[string]bool{}
+	m.listedCodecs = map[string]bool{}
+	m.codecOverride = ""
 	m.mu.Unlock()
 
 	if r != nil {

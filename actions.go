@@ -1722,7 +1722,8 @@ func (m *Model) experimentWhitelist() map[string]bool {
 	return out
 }
 
-func (m *Model) startMirror() {
+// startMirror 启动投屏。isRetry = 由编码兜底链自动重投（不是用户点的）。
+func (m *Model) startMirror(isRetry bool) {
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
@@ -1751,7 +1752,40 @@ func (m *Model) startMirror() {
 	prefs := m.prefs
 	noPick := m.userPicked == ""
 	activeSerial := m.active
+
+	// —— 本轮编码档怎么定（2026-12-16 用户定，与 mac 逐条对齐）——
+	// ① 该设备落盘过「只能用某兜底编码」→ 直接用它，不再白等一次失败；
+	// ② 兜底链给过一次性覆盖 → 用它；
+	// ③ 否则按用户偏好（界面只有 H.264 / H.265 两档）。
+	sn := m.snOf(serial)
+	if !isRetry {
+		// 新的投屏链：失败记录与覆盖全部归零
+		m.failedCodecs = map[string]bool{}
+		m.codecOverride = ""
+	}
+	m.listedCodecs = map[string]bool{}
+	m.lastErrorWasCodec = false
+	m.runFromRecord = false
+	m.runToken++
+	m.runStartedAt = time.Now()
+	m.runSN = sn
+	runCodec := prefs.Codec
+	pinned := ""
+	if sn != "" {
+		pinned = m.codecPins[sn]
+	}
+	if pinned != "" {
+		runCodec = pinned
+		m.runFromRecord = true
+	} else if m.codecOverride != "" {
+		runCodec = m.codecOverride
+	}
+	m.runCodec = runCodec
+	retryMode := len(m.failedCodecs) > 0
 	m.mu.Unlock()
+	if pinned != "" {
+		m.logf("该设备仅支持%s编码，已自动切换，可能造成CPU占用较高", codecLabel(pinned))
+	}
 	if serial == "" {
 		if noPick {
 			m.setHint("还没有选定设备，请先点「选用」", "warn")
@@ -1783,16 +1817,13 @@ func (m *Model) startMirror() {
 	if prefs.FPS != "0" {
 		args = append(args, "--max-fps", prefs.FPS)
 	}
-	if prefs.Codec != "h264" {
-		args = append(args, "--video-codec", prefs.Codec)
+	if runCodec != "h264" {
+		args = append(args, "--video-codec", runCodec)
 	}
 	// 编码降级重试时附带（scrcpy v4.1 新增）：忽略设备上报的编码器约束。
 	// 有些设备上报的约束不准，会让投屏「首次就失败」—— 降级重试时多这一层兜底。
 	// ⛔ 只在降级重试时加，不影响正常投屏路径。
-	m.mu.Lock()
-	fallbackTried := m.codecFallbackTried
-	m.mu.Unlock()
-	if fallbackTried {
+	if retryMode {
 		args = append(args, "--ignore-video-encoder-constraints")
 	}
 	if prefs.NoAudio {
@@ -1831,7 +1862,7 @@ func (m *Model) startMirror() {
 		paramParts = append(paramParts, "📐 "+m.prefs.MaxSize)
 	}
 	paramParts = append(paramParts, "📊 "+m.prefs.Bitrate)
-	paramParts = append(paramParts, "🎞 "+codecLabel(m.prefs.Codec))
+	paramParts = append(paramParts, "🎞 "+codecLabel(runCodec))
 	if m.prefs.FPS == "0" {
 		paramParts = append(paramParts, "⚡ 不限帧率")
 	} else {
@@ -1879,10 +1910,45 @@ func (m *Model) startMirror() {
 				m.lastErrorWasCodec = true
 				m.mu.Unlock()
 			}
+			// scrcpy 失败时会打「List of video encoders」，逐行形如：
+			//     --video-codec=h264 --video-encoder=OMX.hisi.video.encoder.avc
+			// 解析出设备**自报**支持哪些编码，换档时直接照着挑，不用瞎试。
+			// ⚠️ 实测这批行和错误行同一秒就到（实时），不是退出时才 flush。
+			if i := strings.Index(line, "--video-codec="); i >= 0 {
+				rest := line[i+len("--video-codec="):]
+				name := rest
+				if j := strings.IndexAny(rest, " \t\r"); j >= 0 {
+					name = rest[:j]
+				}
+				if name != "" {
+					m.mu.Lock()
+					m.listedCodecs[name] = true
+					m.mu.Unlock()
+				}
+			}
 			// scrcpy 原文一律只进技术日志，绝不上界面（2026-12-14 用户定）
 			m.debugf("[scrcpy] %s", line)
 			if friendly, ok := friendlyScrcpyLine(line, pn); ok {
-				m.logf("%s", friendly)
+				if strings.Contains(line, "[server] INFO: Device: ") {
+					// ⏳ 「✅ 投屏已启动」延后 1 秒再打（2026-12-16 用户定，与 mac 对齐）：
+					// 实测编码器错误就在 Device 行后几百毫秒到，立刻打勾会先报「启动成功」
+					// 再报「不支持」，误导用户。真投成功才出这一行，失败则永远不出。
+					m.mu.Lock()
+					token := m.runToken
+					m.mu.Unlock()
+					go func(msg string, tk int) {
+						time.Sleep(time.Second)
+						m.mu.Lock()
+						ok := m.runToken == tk && m.running && !m.lastErrorWasCodec
+						m.mu.Unlock()
+						if ok {
+							m.logf("%s", msg)
+							m.flush()
+						}
+					}(friendly, token)
+				} else {
+					m.logf("%s", friendly)
+				}
 			}
 		},
 		func(code int) { m.onMirrorExit(code) })
@@ -1928,24 +1994,81 @@ func (m *Model) onMirrorExit(code int) {
 	manual := m.stopReq
 	m.stopReq = false
 	codecFailed := m.lastErrorWasCodec
-	fallbackTried := m.codecFallbackTried
 	m.lastErrorWasCodec = false
+	failedCodec := m.runCodec
+	runSN := m.runSN
+	fromRecord := m.runFromRecord
+	ranLongEnough := time.Since(m.runStartedAt) >= 3*time.Second
+	// 候选 = 清单 ∩ appCodecs − 本次已失败，按 appCodecs 顺序（h265 > h264 > vp8 > vp9 > av1）挑第一个。
+	// 走了落盘记录的设备只认那一档，不再往下降（保留记录，等用户重置 App）。
+	var candidates []string
+	if !fromRecord {
+		for _, c := range appCodecs {
+			if m.failedCodecs[c] {
+				continue
+			}
+			if len(m.listedCodecs) > 0 && !m.listedCodecs[c] {
+				continue
+			}
+			candidates = append(candidates, c)
+		}
+	}
+	listed := make([]string, 0, len(m.listedCodecs))
+	for k := range m.listedCodecs {
+		listed = append(listed, k)
+	}
+	sort.Strings(listed)
+	failed := make([]string, 0, len(m.failedCodecs))
+	for k := range m.failedCodecs {
+		failed = append(failed, k)
+	}
+	sort.Strings(failed)
+	token := m.runToken
 	m.mu.Unlock()
 
-	// 编码器创建失败：不是掉线，自动降级到 H.264 重试一次
-	if !manual && code != 0 && codecFailed && !fallbackTried {
+	// ① 编码器创建失败：不是掉线，换一档重试（2026-12-16 用户定的新逻辑，与 mac 对齐）
+	if !manual && code != 0 && codecFailed {
 		m.mu.Lock()
-		failedCodec := m.prefs.Codec // 记下失败的那一档 —— 下面文案要用
-		m.codecFallbackTried = true
-		m.prefs.Codec = "h264"
+		m.failedCodecs[failedCodec] = true
 		m.mu.Unlock()
-		m.debugf("[编码] 检测到编码器不支持（%s），5 秒后自动用 H.264 重试", codecLabel(failedCodec))
+		if len(candidates) > 0 {
+			next := candidates[0]
+			m.debugf("[编码] %s 不被支持 → 3 秒后改用 %s（已失败=%v 清单=%v）",
+				codecLabel(failedCodec), codecLabel(next), failed, listed)
+			m.retryWithCodec(failedCodec, next, 3, token)
+			return
+		}
+		m.debugf("[编码] 已试完 %v 仍失败，清单=%v → 无法投屏", failed, listed)
+		m.logf("⚠️ 这台设备不支持本 app 提供的任何编码方式，无法投屏")
+		m.setHint("该设备不支持本 app 提供的任何编码方式", "warn")
+		m.mu.Lock()
+		m.failedCodecs = map[string]bool{}
+		m.codecOverride = ""
+		m.mu.Unlock()
 		m.flush()
-		go m.startCodecFallbackCountdown(5, failedCodec)
+		go m.refreshDevices(false)
 		return
 	}
+
+	// ② 真的投成功过（跑满 3 秒且全程无编码器错误）→ 最终落在**兜底编码**才落盘。
+	//    ⛔ H.265→H.264 的常态兜底**不记**（几乎所有设备都支持 H.264，记了没意义还污染数据）；
+	//    全不支持也不记（记了也没用）。
+	if !codecFailed && ranLongEnough && failedCodec != "h264" && failedCodec != "h265" && runSN != "" {
+		m.mu.Lock()
+		needPin := m.codecPins[runSN] == ""
+		if needPin {
+			m.codecPins[runSN] = failedCodec
+		}
+		pins := m.codecPins
+		m.mu.Unlock()
+		if needPin {
+			m.st.SaveCodecPins(pins)
+			m.debugf("[编码] 记住 %s 只能用 %s（下次直接用，不再试错）", runSN, codecLabel(failedCodec))
+		}
+	}
 	m.mu.Lock()
-	m.codecFallbackTried = false
+	m.failedCodecs = map[string]bool{}
+	m.codecOverride = ""
 	m.mu.Unlock()
 
 	if manual {
@@ -1961,20 +2084,26 @@ func (m *Model) onMirrorExit(code int) {
 	go m.refreshDevices(false)
 }
 
-// startCodecFallbackCountdown 编码降级倒计时：每秒原地更新一行日志，结束后自动用 H.264 重投
-// ⚠️ failedCodec 必须是**降级前**那一档 —— 调用方已经先把 prefs.Codec 改成 h264 了。
-func (m *Model) startCodecFallbackCountdown(seconds int, failedCodec string) {
-	m.logf("⚠️ 这台设备不支持 %s 编码", codecLabel(failedCodec))
-	msg := fmt.Sprintf("⏳ %d 秒后自动用 H.264 重试…", seconds)
-	m.logf("%s", msg)
-	for i := seconds - 1; i > 0; i-- {
-		time.Sleep(time.Second)
-		m.logf("⏳ %d 秒后自动用 H.264 重试…", i)
-	}
-	time.Sleep(time.Second)
-	m.logf("▶️ 正在用 H.264 重试…")
+// retryWithCodec 换编码重试：**只打一行**，3 秒后自动重投（2026-12-16 用户定，与 mac 对齐）。
+// （原版每秒刷一行 + 等 5 秒，太啰嗦。）
+func (m *Model) retryWithCodec(failed, next string, seconds int, token int) {
+	m.logf("⚠️ 这台设备不支持 %s 编码，%d 秒后改用 %s 重试",
+		codecLabel(failed), seconds, codecLabel(next))
+	m.mu.Lock()
+	m.codecOverride = next
+	m.mu.Unlock()
 	m.flush()
-	m.startMirror()
+	go func() {
+		time.Sleep(time.Duration(seconds) * time.Second)
+		m.mu.Lock()
+		// 期间用户又点了一次投屏 / 已经在投了 → 这次重试作废
+		stale := m.runToken != token || m.running
+		m.mu.Unlock()
+		if stale {
+			return
+		}
+		m.startMirror(true)
+	}()
 }
 
 func (m *Model) serverPath() string {
@@ -2360,7 +2489,7 @@ func friendlyScrcpyLine(raw, preferredName string) (string, bool) {
 		return "✅ 投屏已启动：" + line[i+len("[server] INFO: Device: "):], true
 	}
 	// 其余一律不显示：
-	// - 编码器不支持 → 统一由 startCodecFallbackCountdown 说明
+	// - 编码器不支持 → 统一由 retryWithCodec / onMirrorExit 说明
 	// - 画面尺寸 / 解码器连带报错 / 任何 ERROR → 对用户没有意义，全部丢弃
 	return "", false
 }
