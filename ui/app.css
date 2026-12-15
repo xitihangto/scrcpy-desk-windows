@@ -177,7 +177,10 @@ body::before {
   flex: 0 0 10px; width: 10px; font-style: normal;
   color: rgba(255,255,255,.88);   /* 与文字同色 */
 }
-.about-foot { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 10px; color: rgba(255,255,255,.75); }
+/* font-weight 显式写 400：这一行现在以纯中文「基于开源项目」开头，
+   微软雅黑在继承到任何 >500 的字重时中文笔画会明显比旁边那截英文/数字重
+   （2026-12-16 用户肉眼看出来的，与 1 号卡第 ④ 行同一类问题）—— 钉死常规体。 */
+.about-foot { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 10px; font-weight: 400; color: rgba(255,255,255,.75); }
 
 .pill {
   border: 0; cursor: pointer;
