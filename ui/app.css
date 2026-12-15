@@ -743,9 +743,11 @@ body::before {
   white-space: nowrap; overflow: hidden;
 }
 .link-row .spacer { flex: 1 1 auto; min-width: 0; }
-/* ⚠️ 行距：第一行因为塞了 24px 高的开关，文字垂直居中 → 一、二行之间天然多出约 5px。
-   二、三行都是纯文字，没有这个余量，看起来就窄了。
-   所以给第三行补一个等量的 margin-top，让两处行距一致（用户定：二、三行行距对齐一、二行）。 */
+/* ⚠️ 行距（2026-12-15 用户定）：
+   · 第三行补 5px —— 第一行塞了 24px 高的开关、文字垂直居中 → 一、二行天然多出约 5px，
+     二、三行都是纯文字没这个余量，所以补上让两处行距一致。
+   · 一、二行再**加 3px**（用户定）—— 观感调整，直接视作与 mac 抹平（样式差异不算差异）。 */
+#linkRow2Host { margin-top: 3px; }
 .link-line3 { margin-top: 5px; }
 /* 第二行：有线 = 名字优先 + 序列号先截断；无线 = 见 .link-row-right */
 .link-row2 { display: flex; align-items: center; gap: 4px; min-width: 0; }
