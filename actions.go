@@ -2095,7 +2095,22 @@ func (m *Model) retryWithCodec(failed, next string, seconds int, token int) {
 		codecLabel(failed), seconds, codecLabel(next))
 	m.mu.Lock()
 	m.codecOverride = next
+	// ── 界面自动转移（2026-12-16 用户定，测试报告；与 mac 逐条对齐）──
+	// 兜底落到界面有的那两档（h264 / h265）时，**偏好跟着改过去并落盘**：
+	// 否则界面显示的编码和实际投的不一致，下次启动还要白等一次失败。
+	// vp8 / vp9 / av1 界面没有对应档位，**不动 UI** —— 那三档只走 codecOverride + codecPins。
+	needSave := false
+	if next == "h264" || next == "h265" {
+		if m.prefs.Codec != next {
+			m.prefs.Codec = next
+			needSave = true
+		}
+	}
+	prefs := m.prefs
 	m.mu.Unlock()
+	if needSave {
+		m.st.SaveSettings(prefs)
+	}
 	m.flush()
 	go func() {
 		time.Sleep(time.Duration(seconds) * time.Second)

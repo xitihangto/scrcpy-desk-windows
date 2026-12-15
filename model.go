@@ -505,7 +505,9 @@ type Model struct {
 	// 本轮失败时 scrcpy 打出的「List of video encoders」解析结果（空 = 没解析到 → 退回固定优先级）。
 	listedCodecs map[string]bool
 	// 兜底链给的**一次性**编码覆盖（不落盘）。"" = 按用户偏好 prefs.Codec 投。
-	// ⛔ prefs.Codec 永远只有 h264 / h265（界面只给两档），兜底链一律走这里，绝不写回偏好。
+	// ⚠️ 2026-12-16 用户定（测试报告）：兜底落到 **h264 / h265**（界面有的那两档）时，
+	//    **界面选中态要自动转移过去并落盘** —— 否则界面显示的编码和实际投的不一致。
+	//    vp8 / vp9 / av1 界面没有对应档位，**不写回偏好**，仍然只走这里。
 	codecOverride string
 	// 本轮实际用的编码档 / 设备 SN / 起始时间 —— 收尾时判断「是否真的投成功了」
 	runCodec      string
@@ -799,9 +801,25 @@ func (m *Model) probeScrcpyVersion() {
 	m.flush()
 }
 
+// archLabel 架构的展示名（2026-12-16 用户定）。
+//
+// ⚠️ **amd64 特殊处理成 x64**：`amd64` 和 `arm64` 只差开头一个字母，
+// 日志里一眼扫过去分不清，得凑近仔细看才知道跑的是哪个包 —— 而这恰恰是最需要一眼确认的东西
+// （跑错包 = scrcpy / libusb 架构不匹配，启动即 `0xC0000135`）。
+// arm64 保持原样：本身就够短，也不会和别的撞。
+//
+// 取值仍是 `runtime.GOARCH`（**当前进程自己的架构**，不是机器架构），
+// 所以 ARM 机器上跑 amd64 包（走转译）照样打 `x64` —— 正好暴露「跑错包」。
+func archLabel() string {
+	if runtime.GOARCH == "amd64" {
+		return "x64"
+	}
+	return runtime.GOARCH
+}
+
 // Run 主循环：每 2 秒刷新一次
 func (m *Model) Run() {
-	m.logf("Scrcpy Desk %s 启动（%s）", appVersion, runtime.GOARCH)
+	m.logf("Scrcpy Desk %s 启动（%s）", appVersion, archLabel())
 	m.debugf("[启动] 参数=%v 实验模式=%v", os.Args, netprobe.BypassAllFilters)
 	m.logDiagnostics()
 	go m.probeScrcpyVersion() // 关于卡底部那行用；只探一次
