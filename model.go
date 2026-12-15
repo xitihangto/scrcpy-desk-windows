@@ -1962,7 +1962,7 @@ func (m *Model) snapshot() Snapshot {
 	st := StatusState{
 		OS:      sysinfo.OSVersion(),
 		Server:  m.adbServerStateLocked(),
-		Devices: m.onlineRowCount(),
+		Devices: m.statusDeviceCount(),
 	}
 	st.Label = adbServerLabel(st.Server)
 
@@ -2357,6 +2357,21 @@ func (m *Model) onlineRowCount() int {
 		}
 	}
 	return n
+}
+
+// statusDeviceCount 1 号卡第四行真正显示的数字（2026-12-15 用户定）：
+//   · **识别阶段**（初始化与重新探测**等同对待**）→ 显示扫描的 N；
+//   · **上屏阶段** → 用上屏口径的在线设备数量。
+//
+// N 取 scanShownCount（界面上真正显示的那个计数）而不是 scanDeviceCount（真实值）——
+// 这样它和扫描文案「正在扫描，发现 N 台设备」在屏幕上永远一致。
+// **调用方必须已持有 m.mu。**
+func (m *Model) statusDeviceCount() int {
+	if m.scan.Warmup || m.scan.Running || m.redetecting || m.progressFilling ||
+		m.scanStage == "identifying" {
+		return m.scanShownCount
+	}
+	return m.onlineRowCount()
 }
 
 func qualitySummary(p store.Settings) string {
