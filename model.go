@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -109,6 +110,7 @@ type ScanState struct {
 
 type Snapshot struct {
 	Version  string       `json:"version"`
+	Scrcpy   string       `json:"scrcpy"`   // 内置 scrcpy 的版本号（关于卡底部那行）
 	Status   StatusState  `json:"status"`
 	USB      USBState     `json:"usb"`
 	Link     LinkState    `json:"link"`
@@ -514,6 +516,9 @@ type Model struct {
 	runToken      int  // 每次 startMirror 自增：延迟 1 秒的「✅ 投屏已启动」靠它确认还属于本轮
 	// 落盘记录：**只能用兜底编码的设备**（SN → 编码档）。下次投屏直接用它，不用再白等一次失败。
 	codecPins map[string]string
+	// 内置 scrcpy 的版本号（关于卡底部那行）。启动时探一次、之后只读缓存。
+	// ⚠️ 原来这里是硬编码的「3.3.3」，升到 5.0.1 后就过期了 —— 改成实探。
+	scrcpyVer string
 
 	lastErrorWasCodec   bool            // 最近一条错误是否来自编码器创建失败
 	pendingPresenceLogs []string        // seedPresence 暂存的日志，解锁后统一输出
@@ -774,11 +779,40 @@ func (m *Model) fetchMeta(serial string, timeout time.Duration) adb.Meta {
 	return m.adb.FetchMetaTimeout(serial, timeout)
 }
 
+// probeScrcpyVersion 实探内置 scrcpy 的版本号（与 mac 的 Tools.scrcpyVersion 同一思路）。
+//
+// 跑 `bin\scrcpy.exe --version`：纯打印后退出，**不会起 adb server、不会连设备**。
+// ⚠️ 只在启动时跑一次，结果缓存进 m.scrcpyVer —— 绝不能放进快照路径（那会每 2 秒起一个进程）。
+func (m *Model) probeScrcpyVersion() {
+	out, err := exec.Command(m.scrcpyExe, "--version").Output()
+	if err != nil {
+		m.debugf("[关于] 探测 scrcpy 版本失败：%v", err)
+		return
+	}
+	// 首行形如 "scrcpy 5.0.1 <https://github.com/Genymobile/scrcpy>"
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "scrcpy ") {
+			continue
+		}
+		parts := strings.Fields(line)
+		if len(parts) >= 2 {
+			m.mu.Lock()
+			m.scrcpyVer = parts[1]
+			m.mu.Unlock()
+			m.debugf("[关于] 内置 scrcpy 版本 = %s", parts[1])
+			m.flush()
+			return
+		}
+	}
+}
+
 // Run 主循环：每 2 秒刷新一次
 func (m *Model) Run() {
 	m.logf("Scrcpy Desk %s 启动（%s）", appVersion, runtime.GOARCH)
 	m.debugf("[启动] 参数=%v 实验模式=%v", os.Args, netprobe.BypassAllFilters)
 	m.logDiagnostics()
+	go m.probeScrcpyVersion() // 关于卡底部那行用；只探一次
 	// 复活扫描交上来的地址要跑 adb，必须串行消费 —— 起一个常驻 worker。
 	go m.reviveWorker()
 	m.flush()
@@ -2369,6 +2403,7 @@ func (m *Model) snapshot() Snapshot {
 
 	return Snapshot{
 		Version: appVersion,
+		Scrcpy:  m.scrcpyVer,
 		Status:  st,
 		LanRows: lanRows,
 		USB:     usb,

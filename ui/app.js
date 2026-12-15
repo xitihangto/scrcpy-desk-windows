@@ -205,7 +205,7 @@ function renderAbout(s) {
         <div class="about-bullet"><i>✓</i><span>USB 插线自动打开无线通道，拔线后照常投</span></div>
       </div>
     </div>
-    <div class="about-foot">@xitihangto · scrcpy 3.3.3 · Apache-2.0</div>
+    <div class="about-foot">基于开源项目 · scrcpy ${esc(s.scrcpy || "?")} · Apache-2.0</div>
     <button class="about-github" id="btnRepo">↗ 在 GitHub 上查看</button>`;
   $("btnRepo").onclick = () => send({ cmd: "openRepo" });
 }

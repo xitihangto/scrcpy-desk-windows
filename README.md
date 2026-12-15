@@ -144,7 +144,7 @@ ScrcpyDesk-Windows-amd64\
 
 | 项 | macOS | Windows |
 |---|---|---|
-| 窗口图标 | 可用 `SCRCPY_ICON_PATH` 换 | **scrcpy.exe 内嵌图标，无法替换**，投屏窗口保持 scrcpy 原样 |
+| 窗口图标 | `SCRCPY_ICON_DIR` 指向包内 `Resources/icons/` | `SCRCPY_ICON_DIR` 指向 exe 同级 `Resources/`（两端机制相同，scrcpy 5.0.1 起） |
 | 毛玻璃 | 系统材质 | CSS 近似（无真实 blur） |
 | Dock 图标动画 | 不做 | 无 Dock 概念 |
 | 无线调试开关 | — | 同样需要先插线一次执行 `adb tcpip 5555` |
