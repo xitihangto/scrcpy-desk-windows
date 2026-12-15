@@ -20,7 +20,7 @@ import (
 	"scrcpydesk/internal/sysinfo"
 )
 
-const appVersion = "0.3.1"
+const appVersion = "0.3.2"
 
 // ---------- 发给前端的状态 ----------
 
