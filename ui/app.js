@@ -104,7 +104,7 @@ function renderLink(s) {
         const next = sw.classList.contains("usb") ? "wifi" : "usb";
         sw.classList.remove("usb", "wifi");
         sw.classList.add(next);
-        $("linkModeText").textContent = "当前投屏方式：" + (next === "usb" ? "USB" : "无线");
+        $("linkModeText").textContent = "当前投屏方式：" + (next === "usb" ? "USB（优先）" : "WIFI（无线）");
       }
       send({ cmd: "toggleLink" });
     };
@@ -117,7 +117,7 @@ function renderLink(s) {
     sw.classList.remove("usb", "wifi");
     sw.classList.add(mode);
   }
-  const modeText = "当前投屏方式：" + (mode === "usb" ? "USB" : "无线");
+  const modeText = "当前投屏方式：" + (mode === "usb" ? "USB（优先）" : "WIFI（无线）");
   if ($("linkModeText").textContent !== modeText) $("linkModeText").textContent = modeText;
 
   // 第二行：有线 = 名字优先 + 序列号先截断；无线 = 都左对齐，放不下才 IP 右对齐（见 measureLinkRow2）
