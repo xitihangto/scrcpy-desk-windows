@@ -600,6 +600,10 @@ type Model struct {
 	// linkMode 决定投屏走哪条链路。**默认无线、不落盘**：每次开 app 都从无线起步
 	// （本 app 以无线投屏为初衷）。用户明确要求的，不要加持久化。
 	linkMode string // "usb" / "wifi"
+	// linkEvalKey 已经比对过投屏方式的那台设备身份；"" = 下一次选中算新选择。
+	// 2 号卡开关**只在「设备栏做出新选择」时比对一次**（2026-12-15 用户定）——
+	// 同一台设备之后的链路变化（插线开无线通道、adbd 重启让 USB 短暂消失）一律不再碰开关。
+	linkEvalKey string
 	// 开关「无法切换」时的提示，1 秒后自动消失（与 mac 的 linkTip 同规格）
 	linkTip    string
 	linkTipSeq int // 每次冒提示 +1，前端据此判断是不是新提示（避免重复播放动效）
@@ -1697,8 +1701,9 @@ func (m *Model) Handle(raw string) string {
 		}
 		m.userPicked = key
 		m.active = req.Serial
-		// 选中的设备只支持一种方式时，立刻把开关拨过去（不等下一轮轮询，避免闪一下）
-		// —— 与 mac 的 choose() 里调 syncLinkMode() 同一位置
+		// 用户手动选用 = 一次新选择 → 开关重新比对该设备的支持情况
+		// —— 与 mac 的 choose() 同一位置
+		m.linkEvalKey = ""
 		m.syncLinkModeLocked()
 		// 僵死期间用户自己改选了 → 僵死快照作废，恢复时**不许**拿旧的覆盖回去
 		m.invalidateStuckPickLocked("用户手动改选")
@@ -1718,6 +1723,7 @@ func (m *Model) Handle(raw string) string {
 		}
 		m.userPicked = ""
 		m.active = ""
+		m.linkEvalKey = "" // 取消选择 → 下一次选中算新选择
 		// 僵死期间用户自己取消了 → 僵死快照作废，恢复时**不许**把选择还原回去
 		m.invalidateStuckPickLocked("用户手动取消")
 		m.mu.Unlock()
@@ -1862,6 +1868,7 @@ func (m *Model) resetAll() {
 	m.prefs = store.DefaultSettings()
 	m.active = ""
 	m.userPicked = "" // 「最后选的那台」跟着清：标记已随总参数一起没了
+	m.linkEvalKey = "" // 重置 = 从零开始：下一次选中算新选择
 	// 重置 = 一切归零，僵死快照也作废（2026-12-14 用户定）
 	m.invalidateStuckPickLocked("重置 App")
 	m.devices = nil
@@ -2467,21 +2474,43 @@ func (m *Model) linkSupportLocked() string {
 	return "none"
 }
 
-// syncLinkModeLocked 设备只支持一种方式时，把开关自动拨到那一档。
-// 双在线 / 没选设备时不动 —— 开关听用户的。调用方必须已持有 m.mu。
+// syncLinkModeLocked 2 号卡开关只在「设备栏做出新选择」时比对一次（2026-12-15 用户定）。
+//
+// 规则：**新选择**（用户手选 / 只有一台在线被 app 自动选中）时，拿这台设备的
+// 支持情况对比开关当前值 ——
+//   · 当前值被这台设备支持（双在线、或只支持当前这一种）→ **绝对不动**；
+//   · 当前值不被支持 → 自动拨到它支持的那一档。
+// 同一台设备之后的链路变化一律不再比对。调用方必须已持有 m.mu。
+//
+// ⚠️ 为什么必须按「新选择」而不是每轮轮询都比对（这就是之前那个 bug）：
+//
+//	`adb tcpip` 会让手机调试服务重启一次，USB 那条链路会短暂从 adb 列表消失、
+//	无线地址先出现 —— 这一瞬间支持情况是 wifiOnly，每轮比对就会把开关**永久**拨到无线。
+//	单手机插线开通道时必现。
 func (m *Model) syncLinkModeLocked() {
+	r := m.selectedRowLocked()
+	if r == nil {
+		// 没有生效设备 → 开关不动；也不清比对记录：
+		// 瞬时「无设备」（握手抖动等）之后同一台设备回来，不能被当成新选择重新比对。
+		return
+	}
+	if m.linkEvalKey == r.key {
+		return // 同一台设备，不重复比对
+	}
+	m.linkEvalKey = r.key
 	switch m.linkSupportLocked() {
 	case "usbOnly":
 		if m.linkMode != "usb" {
 			m.linkMode = "usb"
-			m.debugf("[投屏方式] 当前设备仅支持 USB → 开关自动拨到 USB")
+			m.debugf("[投屏方式] 新选择 %s 仅支持 USB → 开关拨到 USB", r.key)
 		}
 	case "wifiOnly":
 		if m.linkMode != "wifi" {
 			m.linkMode = "wifi"
-			m.debugf("[投屏方式] 当前设备仅支持 WiFi → 开关自动拨到无线")
+			m.debugf("[投屏方式] 新选择 %s 仅支持 WiFi → 开关拨到无线", r.key)
 		}
 	}
+	// both → 当前值必然被支持 → 绝对不动；none → 无从判断，不动
 }
 
 // toggleLinkMode 用户点 2 号卡开关。
