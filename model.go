@@ -80,13 +80,19 @@ type RowState struct {
 	Title   string `json:"title"`
 	Sub     string `json:"sub"`
 	Addr    string `json:"addr"`
-	USB     bool   `json:"usb"`
-	WiFi    bool   `json:"wifi"`
-	Online  bool   `json:"online"`
-	State   string `json:"state"`
-	Picked  bool   `json:"picked"`
-	CanPick bool   `json:"canPick"`
-	IsTV    bool   `json:"isTV"` // 电视/显示器等非手机大屏设备
+	// ShowAddr 设备栏**右侧那串显示用的地址**（2026-12-15 用户定）：
+	// 有无线 → 无线 IP（前端去端口）；纯 USB → 空（不显示）。
+	// ⛔ 不能复用 Addr —— Addr 是「选用」按钮要发的 serial，优先级跟着 active 走，
+	//    双在线且 active 是 USB 时它会变成 SN，和第二行的「SN xxx」**自己和自己重复**。
+	//    显示只认无线这条，和 mac 的 mergedRow 同一判据（mac 本来就只在有无线时显示）。
+	ShowAddr string `json:"showAddr"`
+	USB      bool   `json:"usb"`
+	WiFi     bool   `json:"wifi"`
+	Online   bool   `json:"online"`
+	State    string `json:"state"`
+	Picked   bool   `json:"picked"`
+	CanPick  bool   `json:"canPick"`
+	IsTV     bool   `json:"isTV"` // 电视/显示器等非手机大屏设备
 }
 
 type ScanState struct {
@@ -2082,6 +2088,13 @@ func (m *Model) snapshot() Snapshot {
 			row.Addr = r.wifi.Serial
 		case r.usb != nil:
 			row.Addr = r.usb.Serial
+		}
+		// 右侧**显示**用的地址：只认无线这条（IP），纯 USB 不显示。
+		// 2026-12-15 用户定：原来直接把 Addr 拿去显示，双在线且 active 是 USB 时
+		// 右侧会变成 SN，和第二行的「SN xxx」自己和自己重复 —— 最忌讳。
+		// 与 mac 的 mergedRow 同一判据（mac 本来就只在 `if let w = m.wireless` 时显示）。
+		if r.wifi != nil {
+			row.ShowAddr = r.wifi.Serial
 		}
 		sub := []string{}
 		if ps, ok := m.presence[m.snOf(d.Serial)]; ok && ps != nil {

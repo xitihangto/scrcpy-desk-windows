@@ -77,7 +77,7 @@ function renderLink(s) {
   const L = s.link || {};
   const mode = L.mode === "usb" ? "usb" : "wifi";
   const support = L.support || "none";
-  const SUPPORT = { usbOnly: "USB", wifiOnly: "WIFI", both: "USB/WIFI" };
+  const SUPPORT = { usbOnly: "USB", wifiOnly: "WIFI", both: "USB / WIFI" };
 
   // ⚠️ **开关元素必须常驻、不能每帧重建**（2026-12-15 用户定：点击 CD 太长）。
   // 重建 innerHTML 会把圆点换成新元素 → CSS transition 不认新元素 → 圆点直接跳变没有动效，
@@ -517,7 +517,7 @@ function renderRowsDOM(s) {
         <div class="row-sub">${esc(r.sub)}</div>
       </div>
       <div class="row-right">
-        ${r.addr ? `<span class="row-addr">${esc(displayAddr(safeSerial(r.addr)))}</span>` : ""}
+        ${r.showAddr ? `<span class="row-addr">${esc(displayAddr(safeSerial(r.showAddr)))}</span>` : ""}
         ${tags}${pick}
       </div>
     </div>`;
