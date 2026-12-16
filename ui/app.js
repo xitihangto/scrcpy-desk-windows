@@ -905,7 +905,7 @@ function renderStuck(s) {
               : "检测到adb服务端口无响应，程序无法正常运行");
   const sub = recovered
     ? "设备会自动连回来，不用重开本 app。"
-    : "三种办法。从左到右，本 app 介入得越来越深 —— 最右边是唯一会替你动手的一档。";
+    : "共3种方法，任选其中1种。从左到右，本 app 介入得越来越深 —— 最右边是唯一会替你动手的一档。";
   // 2026-12-16 用户定：关闭按钮上方的时间文案（检测于 / 已恢复于）全部去掉，把位置让给按钮。
 
   // ③ 结果态（v0.11）：成功 = 绿底「清理成功」；失败 = 红底不变「清理失败」。
@@ -930,7 +930,6 @@ function renderStuck(s) {
       <span class="stuck-dot" style="background:${recovered ? "var(--ok)" : "var(--bad)"}"></span>
       <div>
         <div class="stuck-title">${esc(title)}</div>
-        <div class="stuck-sub">${esc(sub)}</div>
       </div>
       <div class="stuck-meta">
         <button class="stuck-ghost" id="stuckClose">关闭</button>
@@ -943,6 +942,9 @@ function renderStuck(s) {
       <span class="stuck-chip mono">${st.pid > 0 ? "进程号 " + st.pid : "无进程号"}</span>
       <span class="stuck-chip ${recovered ? "good" : "bad"}">${recovered ? "已恢复端口响应" : "不响应任何请求"}</span>
     </div>
+
+    <!-- 2026-12-16 用户定：副标题与「占用者胶囊」上下换位 —— 胶囊在上、这行在下；整行加粗。 -->
+    <div class="stuck-subline">${esc(sub)}</div>
 
     <div class="stuck-cols">
       <!-- ① 自己清理 -->
@@ -994,7 +996,9 @@ function renderStuck(s) {
           <div class="stuck-muted"><span class="stuck-ico">${STUCK_WIN_LOGO}</span>开始 → <span class="stuck-ico sm">${STUCK_POWER}</span>电源 → 重启</div>
           <div class="stuck-cost">本 app <b>不会</b>替你重启，也<b>不会</b>倒计时自动重启 —— 这一下只能你自己按。</div>
           <div class="stuck-noaction">本 app 不提供重启按钮</div>
-          <div class="stuck-note">这一档人人都会，代价全在「没存盘的东西」上。</div>
+          <!-- 2026-12-16 用户定：换成用户视角的两行文案（原来那句是开发者视角 + 口语化），
+               长度自然折成两行 —— 与 ③ 的说明行等高，三张卡底部的圆角矩形底边才能对齐。 -->
+          <div class="stuck-note">重启会关闭所有正在运行的程序，未保存的文档、表格和编辑中的内容都会丢失，请先保存。</div>
         </div>
       </div>
 
@@ -1017,17 +1021,11 @@ function renderStuck(s) {
             <div class="exec"><span class="k">即将执行</span><span class="v">${esc(usable ? (st.cmd || "") : "（没有进程号可结束）")}</span></div>
           </div>
           <div class="stuck-cost">所有连着的安卓设备都会<b>断开</b>；别的正在用 adb 的程序（Android Studio 等）也会<b>断线</b>。</div>
-          ${usable ? `<label class="stuck-check"><input type="checkbox" id="stuckAgree" ${stuckAgreed ? "checked" : ""} ${dis}><span>我已了解代价，同意结束上面那个进程</span></label>` : ""}
+          ${usable ? `<label class="stuck-check"><input type="checkbox" id="stuckAgree" ${stuckAgreed ? "checked" : ""} ${dis}><span>我已了解代价，同意结束上述进程</span></label>` : ""}
           <button class="${cleanCls}" id="stuckClean" ${cleanDisabled ? "disabled" : ""}>${cleanLabel}</button>
           <div class="stuck-note">${esc(cleanNote)}</div>
         </div>
       </div>
-    </div>
-
-    <div class="stuck-foot">
-      <span>服务一恢复，设备会自动连回来，不用重开本 app。</span>
-      <span class="spacer"></span>
-      <span>关掉这个弹窗后，点 1 号卡右上角的「尝试恢复」可以随时再打开它。</span>
     </div>
   </div>`;
 
