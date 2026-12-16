@@ -804,12 +804,14 @@ func (m *Model) probeNewUSBFn() {
 	}
 	m.mu.Unlock()
 	m.debugf("[USB检测] %s 有可用 WiFi %s，开始 tcpip+connect", target, ip)
-	m.logf("📶 检测到设备已连接 WiFi(%s)，切换到无线…", ip)
-	go m.detectUSBFor(target)
+	// ip 已经在这里读过并比过网段，直接传下去（2026-12-17 与 mac 对齐：删掉第二次读 WifiIPv4）
+	// ⚠️ 2026-12-17 与 mac 对齐：三要素（WiFi 已连路由器 + 同网段）未满足时界面完全静默，
+	//    不打「检测到设备已连接 WiFi…切换到无线…」预日志，结果由 detectUSBFor 打一条。
+	go m.detectUSBFor(target, ip)
 }
 
-// detectUSBFor：从 USB 设备读 Wi-Fi IP → tcpip → connect → 写记录
-func (m *Model) detectUSBFor(serial string) {
+// detectUSBFor：tcpip → connect → 写记录（ip 由 probeNewUSBFn 传入）
+func (m *Model) detectUSBFor(serial, ip string) {
 	m.mu.Lock()
 	if m.busy || m.running {
 		m.mu.Unlock()
@@ -824,45 +826,55 @@ func (m *Model) detectUSBFor(serial string) {
 	m.mu.Unlock()
 	defer m.setBusy(false)
 
-	m.logf("🔌 探测 %s 的 Wi-Fi 地址…", serial)
-	ip := m.adb.WifiIPv4(serial)
 	if ip == "" {
-		// 读不到 Wi-Fi IP 很常见（手机没连 Wi-Fi）：不打日志，避免刷屏。
-		m.setHint("手机未连 Wi-Fi，当前走 USB 有线投屏", "warn")
 		return
 	}
-	m.logf("📝 手机 Wi-Fi IP：%s", ip)
 
-	// 是否和本机同一网段，不同就走有线兜底
+	// 兜底（正常走不到，探测阶段已比过网段）：万一期间网络变了也安静走有线
+	// （2026-12-17 与 mac 对齐：三要素不满足不记日志、不上屏）
 	if !m.sameSubnet(ip) {
-		m.logf("🔌 手机 %s 与本机不在同一网段 → 走 USB 有线投屏", ip)
-		m.setHint("手机与电脑不在同一网段，将走 USB 有线投屏", "warn")
-		m.saveRecord(ip, serial)
-		m.flush()
 		return
 	}
 
-	if out, ok := m.adb.TCPIP(serial, 5555); ok {
-		m.logf("adb tcpip 5555 → %s", strings.TrimSpace(out))
+	// ⚠️ 过程细节只进 debug.log，界面日志只留一条结果（2026-12-17 与 mac 对齐）
+	out, tcpOK := m.adb.TCPIP(serial, 5555)
+	if tcpOK {
+		m.debugf("[连接] adb tcpip 5555 → %s", strings.TrimSpace(out))
 	} else {
-		m.logf("⚠️ adb tcpip 返回异常：%s", strings.TrimSpace(out))
+		m.debugf("[连接] adb tcpip 返回异常：%s", strings.TrimSpace(out))
+	}
+	// ⚠️ 与 mac 对齐：tcpip 会重启手机 adbd，固定 sleep 1.2s 在华为上端口还没就绪，
+	//    connect 被拒；改为等 5555 端口真正就绪再 connect，并核对连接结果。
+	opened := false
+	for i := 0; i < 25; i++ {
+		if netprobe.PortOpen(ip, 5555, 800*time.Millisecond) {
+			opened = true
+			break
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if opened {
+		m.debugf("[连接] 端口 5555 已就绪")
+	} else {
+		m.debugf("[连接] 端口 5555 等待超时，仍尝试连接")
 	}
 	addr := ip + ":5555"
-	time.Sleep(1200 * time.Millisecond)
+	sn := m.snOf(serial)
+	name := m.nameFor(sn, serial)
 	if m.adb.Connect(addr) {
 		m.debugf("[连接] 成功 %s", addr)
 		m.setHint("无线已连接，可以拔线了 · "+displayAddr(addr), "ok")
 		m.debugf("[连接] 已切到无线 %s", addr)
-		m.logf("✅ 已切到无线 %s", displayAddr(addr))
+		m.logf("📶 %s 已切到无线：%s", name, ip)
 		// 2026-12-14 与 mac 对齐：切无线成功后必须固化「地址 → SN」并标在线，
 		// 否则下一轮轮询会用地址当身份新建空记录 → 名字退化成型号代号、多出一行。
 		// SN 用的是这台 USB 设备自己的序列号（serial 参数），不是由 IP 反查。
-		sn := m.snOf(serial)
 		m.pinAlias(sn, addr)
 		m.markWifiOnline(sn, addr)
 	} else {
 		m.setHint("切无线失败，可继续用 USB 投屏", "warn")
-		m.logf("❌ connect %s 失败", displayAddr(addr))
+		m.debugf("[连接] connect %s 失败，保持 USB 有线", addr)
+		m.logf("⚠️ %s 无线连接失败（%s），继续用 USB 有线", name, ip)
 	}
 	m.saveRecord(ip, serial)
 	m.refreshDevices(false)
