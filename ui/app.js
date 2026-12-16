@@ -59,6 +59,13 @@ function renderStatus(s) {
   const stuckActive = !!(s.stuck && s.stuck.active);
   // 投屏中僵死：按钮禁用（沿用「投屏中不弹窗、不让用户误点掐断画面」）
   const stuckLocked = stuckActive && !!s.running;
+  // ⚠️ 2026-12-16 用户定：**僵死期间按钮必须可点**（除非投屏中）。
+  //    僵死时它的唯一作用是重开修复弹窗（stuckReopen），跟扫描忙不忙毫无关系 ——
+  //    原来把 scan.pending / filling / redetect / busy 也算进禁用条件，
+  //    于是「初始化被闸门拦下 → 弹窗 → 直接关掉」这条路上 scanFound 一直是 -1（pending=true），
+  //    按钮就永远灰着，用户再也打不开弹窗。mac 端的禁用条件没有这几项，所以没这个问题。
+  const scanBusy = (!!(s.scan && (s.scan.running || s.scan.filling || s.scan.redetect || s.scan.pending))) || !!s.busy;
+  const btnDisabled = stuckActive ? stuckLocked : scanBusy;
   // 圆点颜色即 adb server 状态：绿 = 正常 / 橙黄 = 真自愈中 / 红 = 失去响应
   const dotColor = st.server === "stuck" ? "#DE5257"
                  : st.server === "healing" ? "#EB9933" : "#2BAD70";
@@ -66,7 +73,7 @@ function renderStatus(s) {
   // 标题行**无圆点**，纯「系统信息」四个字 + 重新探测按钮。
   const html = `
     <div class="sys-head"><span class="sys-title">系统信息</span><span class="spacer"></span>
-      <button class="hero-redetect" id="btnRedetect"${stuckActive ? ' style="color:#FF375F"' : ""} ${(s.scan && (s.scan.running || s.scan.filling || s.scan.redetect || s.scan.pending)) || s.busy || stuckLocked ? "disabled" : ""}>${ICON_REFRESH}${stuckActive ? "尝试恢复" : "重新探测"}</button></div>
+      <button class="hero-redetect" id="btnRedetect"${stuckActive ? ' style="color:#FF375F"' : ""} ${btnDisabled ? "disabled" : ""}>${ICON_REFRESH}${stuckActive ? "尝试恢复" : "重新探测"}</button></div>
     <div class="sys-line">${esc(st.os || "Windows")}</div>
     <div class="sys-row"><span class="sys-dot" style="background:${dotColor}"></span>
       <span class="sys-line">${esc(stuckActive ? "adb server · 无响应，点击按钮解决 ↑" : (st.label || "adb server · 正常"))}</span></div>

@@ -926,6 +926,12 @@ func (m *Model) Run() {
 					m.debugf("[健康] 5037 已释放（占用进程已结束）→ 僵死解除")
 					m.markStuckRecovered(true)
 					m.resumeInitAfterStuck()
+					// ⚠️ 初始化已完成（没被闸门拦下过）时 resumeInitAfterStuck 什么都不做，
+					//    没有任何人会去起 adb server → 5037 一直空着、设备栏永远回不来。
+					//    2026-12-16 用户定：这种情况补一次 start-server（只起服务，不杀进程）。
+					if !blocked {
+						m.ensureServerAfterRelease()
+					}
 				}
 			}
 

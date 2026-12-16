@@ -217,6 +217,17 @@ func (m *Model) markStuckRecovered(releasedOnly bool) {
 	hadRound := m.stuckRoundDone
 	shown := m.stuckDialogShown
 	m.stuckRoundDone = false // 下一轮僵死可以再弹
+	// ⚠️ **僵死标志必须一起复位**（2026-12-16 用户定）：
+	// 原来只有「探到 ServerAlive」那条分支复位 serverStuckNotified，端口释放这条**漏了** ——
+	// 结果 1 号卡红点常驻（读 serverStuckNotified）、但箭头入口和「尝试恢复」已经没了
+	// （读 stuckRoundDone），而且 retryOfflineWireless / reviveOfflineByScan /
+	// 复活 worker 开头都有 `if m.serverStuckNotified { return }`，设备永远回不来。
+	// 这里复位是安全的：调用方只有「探到 alive / 探到端口已释放 / healServer 成功」三种，
+	// 都意味着僵死确实解除了；若之后又僵死，下一轮会重新确诊并弹新一轮弹窗。
+	if hadRound {
+		m.serverStuckNotified = false
+		m.healAttempts = 0
+	}
 	m.mu.Unlock()
 	if !hadRound {
 		return // 本轮没弹过窗（自己的 server 自愈）→ 不出这条
@@ -326,4 +337,21 @@ func (m *Model) resumeInitAfterStuck() {
 		m.debugf("[闸门] 服务已恢复，补做初始化")
 		go m.doInit()
 	})
+}
+
+// ensureServerAfterRelease 端口已释放、但**不需要补做初始化**时（僵死发生在初始化完成之后，
+// initBlockedByForeign = false），没有任何流程会去起 adb server —— 5037 会一直空着，
+// 设备栏永远回不来。2026-12-16 用户定：这里补一次 start-server。
+//
+// ⚠️ 只起服务，**不杀任何进程**（占用进程已经不在了）；失败只写 debug.log，不弹任何东西。
+// ⚠️ 只在「刚收口」那一轮调用一次：收口后 stuckRoundDone / initBlockedByForeign 都已置 false，
+//    下一轮轮询不会再进这个分支，所以不会每 2 秒重复起服务。
+func (m *Model) ensureServerAfterRelease() {
+	go func() {
+		if err := m.adb.StartServerTimeout(12 * time.Second); err != nil {
+			m.debugf("[健康] 端口释放后补起 adb server 失败：%v", err)
+			return
+		}
+		m.debugf("[健康] 端口释放后已补起 adb server")
+	}()
 }
