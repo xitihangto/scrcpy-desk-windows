@@ -41,6 +41,10 @@ func Start(exe string, args []string, env []string, onLine func(string), onExit 
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	// 与 mac 端「父 App 主动失活，让 scrcpy 窗口自然接管前台」对齐：
+	// 父 App 不轮询、不强抬窗口，只把「可切到前台」的许可交给 scrcpy 进程，
+	// 由它自己显示投屏窗口时接管前台（Win32: AllowSetForegroundWindow）。
+	allowChildForeground(cmd.Process.Pid)
 	r := &Runner{cmd: cmd, onLine: onLine}
 	go r.pump(stdout)
 	go r.pump(stderr)
