@@ -591,6 +591,12 @@ type Model struct {
 	stuckCountdown       int
 	stuckCleanedByApp    bool // ③ 是否由 app 代执行过
 	stuckRoundDone       bool // 本轮僵死是否已弹过 / 已被用户关掉（防频繁弹起，恢复后才重置）
+	// 端口释放后补起 adb server 失败、已把僵死标志还原过一次。
+	// ⚠️ 必须有这道闸：还原会把 stuckRoundDone 重新置真，下一轮轮询探到端口还是空的
+	//    就会**再收口一次 → 再补起 → 再失败 → 再还原**，变成每 2 秒一圈的死循环。
+	//    置真后本轮不再自动收口；服务若被别的 adb 客户端拉起来，探到 alive 照常复位。
+	//    新一轮僵死弹窗时也会清掉。
+	stuckReleaseGaveUp   bool
 	initBlockedByForeign bool // 初始化前闸门拦下过 → 恢复后补做初始化
 	// 自愈进行中。期间**拦截功能类按钮的点击，但按钮不禁用** ——
 	// 用户不操作的话界面完全无感地过去；万一点了，日志说一声即可。
@@ -885,10 +891,11 @@ func (m *Model) Run() {
 			switch adb.ProbeServerHealth(1 * time.Second) {
 			case adb.ServerAlive:
 				m.mu.Lock()
-				needReset := m.serverStuckNotified || m.healAttempts > 0
+				needReset := m.serverStuckNotified || m.healAttempts > 0 || m.stuckReleaseGaveUp
 				if needReset {
 					m.serverStuckNotified = false
 					m.healAttempts = 0
+					m.stuckReleaseGaveUp = false
 				}
 				m.mu.Unlock()
 				if needReset {
@@ -918,8 +925,11 @@ func (m *Model) Run() {
 				hadRound := m.stuckRoundDone
 				blocked := m.initBlockedByForeign
 				healingNow := m.healing
+				gaveUp := m.stuckReleaseGaveUp
 				m.mu.Unlock()
-				if hadRound || blocked {
+				// gaveUp：补起服务已失败过一次并还原了僵死标志，本轮**不再自动收口**
+				//（否则会「收口 → 补起 → 失败 → 还原」每 2 秒循环一圈）。
+				if (hadRound || blocked) && !gaveUp {
 					if healingNow {
 						continue // ③ 正在代执行，收口交给 healServer
 					}

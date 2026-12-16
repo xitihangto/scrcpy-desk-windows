@@ -71,6 +71,7 @@ func (m *Model) presentStuckDialogIfNeeded(pid int, path string, ok bool) {
 	}
 	m.mu.Lock()
 	m.stuckRoundDone = true
+	m.stuckReleaseGaveUp = false // 新一轮僵死：允许再次收口
 	m.stuckPID = pid
 	if ok {
 		m.stuckPath = path
@@ -341,17 +342,56 @@ func (m *Model) resumeInitAfterStuck() {
 
 // ensureServerAfterRelease 端口已释放、但**不需要补做初始化**时（僵死发生在初始化完成之后，
 // initBlockedByForeign = false），没有任何流程会去起 adb server —— 5037 会一直空着，
-// 设备栏永远回不来。2026-12-16 用户定：这里补一次 start-server。
+// 设备栏永远回不来。2026-12-16 用户定：这里补 start-server。
 //
-// ⚠️ 只起服务，**不杀任何进程**（占用进程已经不在了）；失败只写 debug.log，不弹任何东西。
+// ⚠️ 2026-12-16 真机踩坑（必须回退）：第一版「只起一次、失败只写日志」是错的 ——
+//    实测 start-server 失败（`could not read ok from ADB Server / failed to start daemon`，
+//    典型是端口在起服务的瞬间又被别的进程占了），而收口时已经把僵死标志复位了，
+//    结果 1 号卡**绿点骗人**、弹窗也没了、设备栏空着，永远没人再管。
+//    所以现在：重试 3 次；每次先看端口是不是又被**别人**占了（是就不越界，直接回退）；
+//    全部失败 → revertStuckAfterRelease 把状态如实还原成僵死。
+//
+// ⚠️ 只起服务，**不杀任何进程**。
 // ⚠️ 只在「刚收口」那一轮调用一次：收口后 stuckRoundDone / initBlockedByForeign 都已置 false，
 //    下一轮轮询不会再进这个分支，所以不会每 2 秒重复起服务。
 func (m *Model) ensureServerAfterRelease() {
 	go func() {
-		if err := m.adb.StartServerTimeout(12 * time.Second); err != nil {
-			m.debugf("[健康] 端口释放后补起 adb server 失败：%v", err)
+		for i := 1; i <= 3; i++ {
+			time.Sleep(1 * time.Second) // 让端口状态稳定一下，别和轮询的 adb 命令抢
+			// 端口又被别人的进程占了 → 不越界碰它，直接回退状态
+			if pid, path, ok := adb.PortServerOwner(); ok && !samePath(path, m.adb.Bin) {
+				m.debugf("[健康] 端口释放后补起 adb server：5037 又被别人的进程占了（pid=%d path=%s）→ 不越界，状态回退为僵死",
+					pid, pathOrUnknown(path, ok))
+				m.revertStuckAfterRelease()
+				return
+			}
+			if err := m.adb.StartServerTimeout(12 * time.Second); err != nil {
+				m.debugf("[健康] 端口释放后补起 adb server 第 %d 次失败：%v", i, err)
+				continue
+			}
+			m.debugf("[健康] 端口释放后已补起 adb server（第 %d 次成功）", i)
 			return
 		}
-		m.debugf("[健康] 端口释放后已补起 adb server")
+		m.debugf("[健康] 端口释放后补起 adb server 三次都失败 → 状态回退为僵死")
+		m.revertStuckAfterRelease()
 	}()
+}
+
+// revertStuckAfterRelease 补起服务失败 → 把收口时复位的僵死标志**如实还原**。
+//
+// 收口（markStuckRecovered）已经复位了 serverStuckNotified / stuckRoundDone，
+// 如果服务最终没起来，界面会停在「绿点 + 无设备 + 弹窗打不开」这种骗人的状态。
+// 这里还原成僵死态：1 号卡红点回来、箭头入口和「尝试恢复」按钮回来，用户能重新打开弹窗。
+//
+// ⚠️ 只还原标志，**不弹窗**（presentStuckDialogIfNeeded 只在确诊僵死时调用，这里不触发）。
+// ⚠️ 之后服务若被别的 adb 客户端拉起来，轮询探到 alive 会照常复位，不会永久卡住。
+func (m *Model) revertStuckAfterRelease() {
+	m.mu.Lock()
+	m.serverStuckNotified = true
+	m.stuckRoundDone = true
+	m.stuckPhase = "stuck"
+	m.stuckReleaseGaveUp = true // 本轮不再自动收口，防死循环
+	m.mu.Unlock()
+	m.debugf("[健康] 服务没起来：僵死标志已还原（1 号卡恢复红色入口，可点「尝试恢复」重开弹窗）")
+	m.flush()
 }
