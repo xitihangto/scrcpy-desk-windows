@@ -880,11 +880,13 @@ body::before {
 .stuck-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex: 0 0 auto; }  /* v0.11：圆点跟着标题一起变小 */
 .stuck-title { font-size: 14px; font-weight: 600; line-height: 1.35; }   /* v0.11：比原来小 3 号 */
 .stuck-sub { font-size: 12px; color: #5b5f6d; margin-top: 3px; }
-.stuck-meta { margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
-.stuck-time { font-size: 11px; color: #8c90a0; }
+.stuck-meta { margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; }
+/* 2026-12-16 用户定：关闭按钮天然带 50% 灰 1px 边，**恒定 1px**（hover 不加粗），原有 hover 底色保留。
+   ⚠️ 用 outline 而不是 border —— outline 不占布局，按钮不会被撑大一圈。 */
 .stuck-ghost {
   height: 26px; padding: 0 12px; border: 0; border-radius: 8px;
   background: #f1f2f6; color: #1d1e24; font: inherit; font-size: 12px; cursor: pointer;
+  outline: 1px solid rgba(128,128,128,.5); outline-offset: -1px;
 }
 .stuck-ghost:hover { background: #e7e9f0; }
 
@@ -1011,7 +1013,11 @@ body::before {
 /* ⚠️ ③ 的「帮我清理」直接是 .stuck-body（纵向 flex）的子元素，
    不加这条会被 flex:1 纵向撑满（实测按钮变成一大块）。 */
 .stuck-body > .stuck-btn { flex: 0 0 auto; }
-.stuck-btn .ico-font { font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets"; font-size: 12px; line-height: 1; }
+/* ⚠️ 图标与「已复制」的勾**占位必须完全一致**（2026-12-16 用户定）：
+   按钮是 inline-flex + gap:6px，子项宽度一变，整行文字就会左右抖一下。
+   两者都固定 14×宽、居中，切换时文字纹丝不动。 */
+.stuck-btn .ico-font { font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets"; font-size: 12px; line-height: 1;
+  display: inline-block; width: 14px; text-align: center; flex: 0 0 auto; }
 
 .stuck-noaction { flex: 0 0 auto;
   height: 32px; display: flex; align-items: center; justify-content: center;
@@ -1030,13 +1036,28 @@ body::before {
 .stuck-ico svg { width: 100%; height: 100%; display: block; }
 .stuck-rowlink { cursor: pointer; }
 
-/* 冒泡提示（「已复制」） */
-.toast {
-  position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
-  z-index: 10001; padding: 8px 14px; border-radius: 999px;
-  background: rgba(0,0,0,.82); color: #fff; font-size: 12px; pointer-events: none;
-}
-.toast-hidden { display: none; }
+/* 「复制命令」点完的绿色勾（2 秒后恢复成图标；2026-12-16 用户定，取代冒泡） */
+.stuck-btn .stuck-copied { color: var(--ok); font-size: 12px; line-height: 1;
+  display: inline-block; width: 14px; text-align: center; flex: 0 0 auto; }
 
 /* 1 号卡第三行：僵死时的常驻入口 */
 .sys-more { color: rgba(255,255,255,.6); font-size: 10.5px; font-weight: 600; margin-top: 8px; }
+
+/* 占用者路径 hover 提示（200ms 后弹出完整路径；2026-12-16 用户定） */
+.path-tip {
+  position: fixed; z-index: 10002; max-width: 560px; padding: 9px 12px; border-radius: 10px;
+  background: #fff; color: #A61818; font-size: 11.5px; line-height: 1.55;
+  font-family: var(--ff-mono, ui-monospace, Menlo, Consolas, monospace);
+  word-break: break-all; pointer-events: none;
+  border: 1px solid rgba(166,24,24,.20);
+  /* 投影晕染（2026-12-16 用户定：灰色系，不要红晕）：
+     用 drop-shadow 而不是 box-shadow —— 前者连朝下的尾巴一起投影，后者只管气泡主体 */
+  filter: drop-shadow(0 8px 20px rgba(0,0,0,.16)) drop-shadow(0 2px 6px rgba(0,0,0,.12));
+}
+/* 朝下的尾巴（气泡在胶囊正上方，尾巴指向胶囊）：::before = 描边色三角，::after = 白三角压住 body 底边那 1px 描边 */
+.path-tip::before, .path-tip::after {
+  content: ""; position: absolute; top: 100%; left: var(--tail-x, 24px); transform: translateX(-50%);
+  border: 7px solid transparent; border-top-color: rgba(166,24,24,.20);
+}
+.path-tip::after { top: calc(100% - 1px); border-top-color: #fff; }
+.path-tip-hidden { display: none; }

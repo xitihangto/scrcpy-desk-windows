@@ -125,7 +125,6 @@ type Snapshot struct {
 	Busy     bool         `json:"busy"`
 	Record   string       `json:"record"`
 	Stuck    StuckState   `json:"stuck"`
-	Toast    string       `json:"toast"`
 	LanRows  []LanRow     `json:"lanRows"` // 局域网分组：纯无线设备列表（在线 + 扫描）
 }
 
@@ -593,7 +592,6 @@ type Model struct {
 	stuckCleanedByApp    bool // ③ 是否由 app 代执行过
 	stuckRoundDone       bool // 本轮僵死是否已弹过 / 已被用户关掉（防频繁弹起，恢复后才重置）
 	initBlockedByForeign bool // 初始化前闸门拦下过 → 恢复后补做初始化
-	toast                string
 	// 自愈进行中。期间**拦截功能类按钮的点击，但按钮不禁用** ——
 	// 用户不操作的话界面完全无感地过去；万一点了，日志说一声即可。
 	// 投屏参数（画质 / 码率 / 帧率）不碰 adb，照常可用。
@@ -2508,7 +2506,6 @@ func (m *Model) snapshot() Snapshot {
 			DetectedAt:   m.stuckDetectedAt.Format("15:04"),
 			RecoveredAt:  m.stuckRecoveredAt.Format("15:04"),
 		},
-		Toast: m.toast,
 	}
 }
 

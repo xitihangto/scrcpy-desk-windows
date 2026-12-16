@@ -126,7 +126,6 @@ func (m *Model) copyStuckCommand() {
 		return
 	}
 	m.debugf("[弹窗] 已复制命令：%s", text)
-	m.showToast("已复制")
 }
 
 // openCommandPrompt 打开一个**新的命令行窗口**，新标签兜底；始终**不送任何字符进去**（不预填、不执行）。
@@ -159,22 +158,6 @@ func (m *Model) openCommandPrompt() {
 	}
 	m.debugf("[弹窗] 已打开命令行新标签（不预填、不执行）")
 	m.flush()
-}
-
-// showToast 冒泡提示（用户 09:27 定：「复制命令」点完要有反馈）
-func (m *Model) showToast(text string) {
-	m.mu.Lock()
-	m.toast = text
-	m.mu.Unlock()
-	m.flush()
-	time.AfterFunc(1800*time.Millisecond, func() {
-		m.mu.Lock()
-		if m.toast == text {
-			m.toast = ""
-		}
-		m.mu.Unlock()
-		m.flush()
-	})
 }
 
 // ── ③ 帮我清理（用户当场授权，app 代执行一次）──

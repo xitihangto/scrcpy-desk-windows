@@ -682,7 +682,6 @@ function render(s) {
   last = s;
   renderHealMask(s);
   renderStuck(s);
-  renderToast(s);
   renderStatus(s);
   renderLink(s);
   renderLinkTip(s);
@@ -833,7 +832,43 @@ const ICO_COPY = `<span class="ico-font">\uE8C8</span>`;
 const ICO_CMD = `<span class="ico-font">\uE756</span>`;
 
 let stuckAgreed = false;     // 勾选框：只存在于弹窗生命周期内，关掉即失效
+let stuckCopiedUntil = 0;  // 「复制命令」点完：图标换绿色勾，直到这个时间戳（2 秒）
 let stuckShownPrev = false;
+
+// 占用者路径 hover 提示：停 200ms 弹出完整路径（2026-12-16 用户定）
+let pathTipTimer = null;
+function showPathTip(anchor) {
+  const tip = $("pathTip");
+  if (!tip || !anchor) return;
+  tip.textContent = anchor.textContent;
+  tip.classList.remove("path-tip-hidden");
+  // 定位基准是**整条占用者胶囊**（.stuck-fact），不是里面那段路径文字 ——
+  // 路径是 flex:1，宽度会随右侧胶囊变化，拿它当基准气泡就会偏。
+  const box = anchor.closest(".stuck-fact") || anchor;
+  const r = box.getBoundingClientRect();
+  const tr = tip.getBoundingClientRect();
+  // 2026-12-16 用户定：气泡在占用者胶囊**正上方**、水平居中，带朝下的尾巴，
+  // **气泡主体底边**距胶囊顶边 4px（纯边到边，不含投影晕染）；
+  // 尾巴尖因此会落进胶囊内部 —— 用户明确接受。
+  const GAP = 4, EDGE = 8;
+  const center = r.left + r.width / 2;
+  let left = center - tr.width / 2;
+  if (left < EDGE) left = EDGE;
+  if (left + tr.width > window.innerWidth - EDGE) left = Math.max(EDGE, window.innerWidth - EDGE - tr.width);
+  let top = r.top - GAP - tr.height;
+  if (top < EDGE) top = EDGE;
+  // 尾巴：正常情况就是气泡正中；被窗口边界挤过之后仍指向胶囊中心，但不许越出圆角
+  let tailX = center - left;
+  tailX = Math.max(18, Math.min(tr.width - 18, tailX));
+  tip.style.left = left + "px";
+  tip.style.top = top + "px";
+  tip.style.setProperty("--tail-x", tailX + "px");
+}
+function hidePathTip() {
+  clearTimeout(pathTipTimer);
+  const tip = $("pathTip");
+  if (tip) tip.classList.add("path-tip-hidden");
+}
 
 function renderStuck(s) {
   const el = $("stuckModal");
@@ -843,6 +878,7 @@ function renderStuck(s) {
     if (!el.classList.contains("stuck-hidden")) el.classList.add("stuck-hidden");
     stuckShownPrev = false;
     stuckAgreed = false;
+    hidePathTip();
     return;
   }
   // 与「快捷操作」互斥（用户定）：僵死弹窗一出，快捷操作直接关掉，不做叠加
@@ -863,7 +899,7 @@ function renderStuck(s) {
   const sub = recovered
     ? "设备会自动连回来，不用重开本 app。"
     : "三种办法。从左到右，本 app 介入得越来越深 —— 最右边是唯一会替你动手的一档。";
-  const timeLabel = recovered ? `已恢复于 ${st.recoveredAt || ""}` : `检测于 ${st.detectedAt || ""}`;
+  // 2026-12-16 用户定：关闭按钮上方的时间文案（检测于 / 已恢复于）全部去掉，把位置让给按钮。
 
   // ③ 结果态（v0.11）：成功 = 绿底「清理成功」；失败 = 红底不变「清理失败」。
   // ⚠️ 结果态禁用但不变灰；执行期间（cleaning）仍照常变灰。
@@ -890,7 +926,6 @@ function renderStuck(s) {
         <div class="stuck-sub">${esc(sub)}</div>
       </div>
       <div class="stuck-meta">
-        <span class="stuck-time">${esc(timeLabel)}</span>
         <button class="stuck-ghost" id="stuckClose">关闭</button>
       </div>
     </div>
@@ -927,7 +962,7 @@ function renderStuck(s) {
           <div class="stuck-step"><span class="n">③</span><span>粘贴（Ctrl+V）后按回车</span></div>
           <div class="stuck-cost good">只影响占用 5037 的<b>这一个进程</b>，别的什么都不动。</div>
           <div class="stuck-actions">
-            <button class="stuck-btn" id="stuckCopy" ${dis}>复制命令${ICO_COPY}</button>
+            <button class="stuck-btn" id="stuckCopy" ${dis}>复制命令${Date.now() < stuckCopiedUntil ? '<span class="stuck-copied">\u2713</span>' : ICO_COPY}</button>
             <button class="stuck-btn" id="stuckOpen" ${dis}>打开命令行${ICO_CMD}</button>
           </div>
           <div class="stuck-note">app 只是帮你把命令摆好、把命令行打开 —— 按不按回车由你决定。</div>
@@ -993,8 +1028,21 @@ function renderStuck(s) {
     el.dataset.html = html;
     el.innerHTML = html;
     $("stuckClose").onclick = () => send({ cmd: "stuckClose" });
-    const cp = $("stuckCopy"); if (cp) cp.onclick = () => send({ cmd: "stuckCopy" });
+    const cp = $("stuckCopy");
+    if (cp) cp.onclick = () => {
+      send({ cmd: "stuckCopy" });
+      // 图标立刻换成绿色勾，2 秒后恢复（2026-12-16 用户定，取代冒泡）
+      stuckCopiedUntil = Date.now() + 2000;
+      if (last) renderStuck(last);
+      setTimeout(() => { if (last) renderStuck(last); }, 2000);
+    };
     const op = $("stuckOpen"); if (op) op.onclick = () => send({ cmd: "stuckOpenCmd" });
+    // 占用者路径：hover 200ms 后弹出完整路径
+    const pp = el.querySelector(".stuck-fact .path");
+    if (pp) {
+      pp.onmouseenter = () => { clearTimeout(pathTipTimer); pathTipTimer = setTimeout(() => showPathTip(pp), 200); };
+      pp.onmouseleave = () => { hidePathTip(); };
+    }
     const ag = $("stuckAgree");
     if (ag) ag.onchange = (e) => { stuckAgreed = e.target.checked; if (last) renderStuck(last); };
     const cl = $("stuckClean");
@@ -1005,27 +1053,3 @@ function renderStuck(s) {
   el.classList.remove("stuck-hidden");
 }
 
-function renderToast(s) {
-  const el = $("toast");
-  if (!el) return;
-  if (s.toast) {
-    el.textContent = s.toast;
-    // 冒泡贴在「复制命令」按钮**正下方、水平居中、间距 4px**（2026-12-16 用户定）
-    // ⚠️ 原来固定在窗口底部居中，离按钮太远，看不出是哪个按钮的反馈。
-    const btn = $("stuckCopy");
-    const r = btn ? btn.getBoundingClientRect() : null;
-    if (r && r.width > 0 && r.height > 0) {
-      el.style.left = (r.left + r.width / 2) + "px";
-      el.style.top = (r.bottom + 4) + "px";
-      el.style.bottom = "auto";   // 顶边定位，废掉 CSS 里的 bottom
-    } else {
-      // 按钮不在屏上（弹窗没开）→ 退回 CSS 默认位置（窗口底部居中）
-      el.style.left = "";
-      el.style.top = "";
-      el.style.bottom = "";
-    }
-    el.classList.remove("toast-hidden");
-  } else {
-    el.classList.add("toast-hidden");
-  }
-}
