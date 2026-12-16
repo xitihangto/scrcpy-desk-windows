@@ -214,9 +214,9 @@ function renderAbout(s) {
     <div class="about-body">
       <div class="about-lines">把 scrcpy 包装成图形界面：插线读 IP、打开无线通道、挑画质、一键投屏。</div>
       <div class="about-bullets">
-        <div class="about-bullet"><i>✓</i><span>局域网探测，没连也能认出是哪台</span></div>
-        <div class="about-bullet"><i>✓</i><span>品牌型号、画质参数、上次 IP 自动记住</span></div>
-        <div class="about-bullet"><i>✓</i><span>USB 插线自动打开无线通道，拔线后照常投</span></div>
+        <div class="about-bullet"><i>✓</i><span>局域网探测，设备在线状态实时更新</span></div>
+        <div class="about-bullet"><i>✓</i><span>品牌型号、画质参数、信息齐全</span></div>
+        <div class="about-bullet"><i>✓</i><span>USB插线主动探测，有线无线投屏均可选</span></div>
       </div>
     </div>
     <div class="about-foot">基于开源项目 · scrcpy ${esc(s.scrcpy || "?")} · Apache-2.0</div>
