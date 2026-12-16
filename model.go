@@ -76,10 +76,10 @@ type LinkState struct {
 }
 
 type RowState struct {
-	Key     string `json:"key"`
-	Title   string `json:"title"`
-	Sub     string `json:"sub"`
-	Addr    string `json:"addr"`
+	Key   string `json:"key"`
+	Title string `json:"title"`
+	Sub   string `json:"sub"`
+	Addr  string `json:"addr"`
 	// ShowAddr 设备栏**右侧那串显示用的地址**（2026-12-15 用户定）：
 	// 有无线 → 无线 IP（前端去端口）；纯 USB → 空（不显示）。
 	// ⛔ 不能复用 Addr —— Addr 是「选用」按钮要发的 serial，优先级跟着 active 走，
@@ -109,7 +109,7 @@ type ScanState struct {
 
 type Snapshot struct {
 	Version  string       `json:"version"`
-	Scrcpy   string       `json:"scrcpy"`   // 内置 scrcpy 的版本号（关于卡底部那行）
+	Scrcpy   string       `json:"scrcpy"` // 内置 scrcpy 的版本号（关于卡底部那行）
 	Status   StatusState  `json:"status"`
 	USB      USBState     `json:"usb"`
 	Link     LinkState    `json:"link"`
@@ -124,6 +124,8 @@ type Snapshot struct {
 	Log      []string     `json:"log"`
 	Busy     bool         `json:"busy"`
 	Record   string       `json:"record"`
+	Stuck    StuckState   `json:"stuck"`
+	Toast    string       `json:"toast"`
 	LanRows  []LanRow     `json:"lanRows"` // 局域网分组：纯无线设备列表（在线 + 扫描）
 }
 
@@ -494,10 +496,10 @@ type Model struct {
 	pendingUnreachable []string
 	// 上一轮的总参数快照（scanLAN 清空 presence / serialAlias 之前留底）。
 	// 只用来把「扫到端口但这一轮读不到 SN」的设备恢复成离线行 —— 见 restoreUnreachablePresence。
-	prevPresence        map[string]*DevicePresence
-	prevAlias           map[string]string
-	announcedKeys       map[string]bool // 本轮已打过「列表加入」的设备 key
-	dropGraceUntil      time.Time       // 设备栏上屏后的宽限期，这段时间不判掉线
+	prevPresence   map[string]*DevicePresence
+	prevAlias      map[string]string
+	announcedKeys  map[string]bool // 本轮已打过「列表加入」的设备 key
+	dropGraceUntil time.Time       // 设备栏上屏后的宽限期，这段时间不判掉线
 	// —— 编码兜底（2026-12-16 用户定，与 mac 逐条对齐）——
 	// 本轮投屏（从点「启动投屏」起，含自动换编码重试）里**已经失败过**的编码档。
 	// 换档时排除它们 —— 设备可能「清单里列了但实际不可用」，不排除就会无限重试同一个。
@@ -521,9 +523,9 @@ type Model struct {
 	// ⚠️ 原来这里是硬编码的「3.3.3」，升到 5.0.1 后就过期了 —— 改成实探。
 	scrcpyVer string
 
-	lastErrorWasCodec   bool            // 最近一条错误是否来自编码器创建失败
-	pendingPresenceLogs []string        // seedPresence 暂存的日志，解锁后统一输出
-	pendingPickLog      string          // reconcileUserPickLocked 暂存的日志，解锁后统一输出
+	lastErrorWasCodec   bool     // 最近一条错误是否来自编码器创建失败
+	pendingPresenceLogs []string // seedPresence 暂存的日志，解锁后统一输出
+	pendingPickLog      string   // reconcileUserPickLocked 暂存的日志，解锁后统一输出
 
 	// ——— 补识别的重试封顶（2026-12-14 与 mac 对齐）———
 	// 判「有没有识别过」只认品牌 / 市场名（⛔ 不能认 Name：seedPresence 会先塞一个退化的型号代号，
@@ -580,6 +582,18 @@ type Model struct {
 	// adb server 僵死的提示已经发过了（避免每 2 秒刷一次屏）。服务恢复后重置，
 	// 下次再僵死还能再提示。
 	serverStuckNotified bool
+	// ——— 僵死修复弹窗（别人的 server，2026-12-16 用户定）———
+	stuckDialogShown     bool
+	stuckPhase           string // stuck / cleaning / failed / recovered
+	stuckPID             int
+	stuckPath            string
+	stuckDetectedAt      time.Time
+	stuckRecoveredAt     time.Time
+	stuckCountdown       int
+	stuckCleanedByApp    bool // ③ 是否由 app 代执行过
+	stuckRoundDone       bool // 本轮僵死是否已弹过 / 已被用户关掉（防频繁弹起，恢复后才重置）
+	initBlockedByForeign bool // 初始化前闸门拦下过 → 恢复后补做初始化
+	toast                string
 	// 自愈进行中。期间**拦截功能类按钮的点击，但按钮不禁用** ——
 	// 用户不操作的话界面完全无感地过去；万一点了，日志说一声即可。
 	// 投屏参数（画质 / 码率 / 帧率）不碰 adb，照常可用。
@@ -808,13 +822,16 @@ func (m *Model) probeScrcpyVersion() {
 // （跑错包 = scrcpy / libusb 架构不匹配，启动即 `0xC0000135`）。
 // arm64 保持原样：本身就够短，也不会和别的撞。
 //
+// ⚠️ **前面带 `windows `**（2026-12-16 用户定）：和 mac 端的 `启动（macOS Apple silicon）` 对齐，
+// 一眼看出是哪个平台的包，而不是只有一个光秃秃的架构代号。
+//
 // 取值仍是 `runtime.GOARCH`（**当前进程自己的架构**，不是机器架构），
 // 所以 ARM 机器上跑 amd64 包（走转译）照样打 `x64` —— 正好暴露「跑错包」。
 func archLabel() string {
 	if runtime.GOARCH == "amd64" {
-		return "x64"
+		return "windows x64"
 	}
-	return runtime.GOARCH
+	return "windows " + runtime.GOARCH
 }
 
 // Run 主循环：每 2 秒刷新一次
@@ -829,63 +846,14 @@ func (m *Model) Run() {
 
 	// 初始化直接复用「重新探测」的流程（与按钮完全一致），不再单独拼一套
 	go func() {
-		// 预热 UI 状态先设好（在 Sleep 之前），保证 WebView 首帧就是"正在预热 + 橙色渐变条"，
-		// 不会先闪 0.5~1 秒的默认蓝底空条。
-		m.mu.Lock()
-		m.scan.Warmup = true
-		m.scan.Phase = "正在预热，请稍后"
-		m.scan.Redetect = true
-		m.scan.Pending = true
-		m.mu.Unlock()
-		m.flush()
-
-		// 先等 1 秒让 WebView 完成首帧渲染，否则 255 个并发探测会和渲染抢 CPU 导致白屏
-		time.Sleep(1000 * time.Millisecond)
-		// 初始化 = 重置：清空 IP 记录与机型缓存（只保留 log）。
-		// 记录文件只应该在"多设备选择"时起作用，单设备时一概不看。
-		m.mu.Lock()
-		m.record = nil
-		m.active = ""
-		m.mu.Unlock()
-		m.st.ClearRecord() // 删磁盘上的记录，避免下次启动又读回来
-		// 初始化时强制重启 adb server：上次退出可能留下卡死的 server，
-		// 实测会导致 disconnect 卡 3 秒、connect 全部失败（两台设备都认不出来）。
-		// 重新探测时 server 是健康的，所以没这问题。
-		m.logf("🚀 启动初始化，正在启动 adb server …")
-		// 预热阶段（固定 3.5 秒）：kill + start server + TCP 扫网段排僵尸。
-		// 全程只动后台，界面就是死的"正在预热，请稍后"（橙色渐变条占位），不参与总参数。
-		warmT0 := time.Now()
-		// 启动时用"重置"：kill-server 偶尔杀不掉僵死的 server，会一直占着 5037
-		// 导致之后所有 connect 都失败（真机上表现为"扫得到却连不上"）。
-		// ⚠️ **顺序必须是「杀 → 查残留 → 强杀 → 最后起服务」**（见 ResetServer 注释）：
-		// 上一版是先起服务再强杀，等于自己把刚起的服务干掉，启动结束时一个服务都没有。
-		for _, line := range m.adb.ResetServer() {
-			m.debugf("[清理] %s", line)
+		// ⚠️ 固定流程之前的**一次性健康闸门**（2026-12-16 用户定）：
+		// 别人的 server 占着 5037 且不回应 → 不开始预热与扫描，直接弹修复弹窗；
+		// 自己的 server 不健康**不拦**（预热里的 kill+start 本来就能治好它）。
+		if m.preflightForeignStuck() {
+			go m.watchBlockedInit()
+			return
 		}
-		ifaces := netprobe.LocalIPv4s()
-		prefixes := make([]string, 0, len(ifaces))
-		for _, ifc := range ifaces {
-			prefixes = append(prefixes, ifc.Prefix)
-		}
-		port := 5555
-		if m.record != nil && m.record.Port != 0 {
-			port = m.record.Port
-		}
-		warmHits := m.warmupScan(prefixes, port, false)
-		m.debugf("[预热] kill+start+TCP 用时 %.2fs，去僵尸后 %d 个候选", time.Since(warmT0).Seconds(), len(warmHits))
-
-		// 补足到 3.5 秒（异步等待，不阻塞）
-		if remain := 3.5 - time.Since(warmT0).Seconds(); remain > 0 {
-			time.Sleep(time.Duration(remain * float64(time.Second)))
-		}
-
-		// 预热 → 扫描：一次性切换
-		m.mu.Lock()
-		m.scan.Warmup = false
-		m.scan.Phase = "正在扫描，发现 0 台设备…"
-		m.mu.Unlock()
-		m.flush()
-		m.scanLAN(warmHits)
+		m.doInit()
 	}()
 	t := time.NewTicker(2 * time.Second)
 	for {
@@ -929,6 +897,8 @@ func (m *Model) Run() {
 					m.debugf("[健康] adb server 已恢复响应")
 					// 服务活了：给一段宽限不判掉线，等设备重连回来（选择不会丢）
 					m.releaseStuckPick()
+					m.markStuckRecovered(false)
+					m.resumeInitAfterStuck()
 				}
 			case adb.ServerUnresponsive:
 				m.debugf("[健康] adb server 僵死（5037 连得上但不回应 host:version）")
@@ -944,6 +914,21 @@ func (m *Model) Run() {
 				continue
 			case adb.ServerNotRunning:
 				// 服务没起不算僵死（启动时本来就会起；扫描 / 重新探测流程自己会处理）
+				// ⚠️ 但「别人的 server 僵死」弹窗期间端口释放 = 占用进程已被结束 → 必须收口。
+				//    原来只认 ServerAlive，用户自己 taskkill 完端口空着，弹窗一直红着、初始化也卡死。
+				m.mu.Lock()
+				hadRound := m.stuckRoundDone
+				blocked := m.initBlockedByForeign
+				healingNow := m.healing
+				m.mu.Unlock()
+				if hadRound || blocked {
+					if healingNow {
+						continue // ③ 正在代执行，收口交给 healServer
+					}
+					m.debugf("[健康] 5037 已释放（占用进程已结束）→ 僵死解除")
+					m.markStuckRecovered(true)
+					m.resumeInitAfterStuck()
+				}
 			}
 
 			// adb 列表里出现**不认识**的无线地址 → 读序列号核对，对得上离线的已知设备就认领
@@ -970,6 +955,68 @@ func (m *Model) Run() {
 			m.flush()
 		}
 	}
+}
+
+// doInit 启动初始化（预热 + 扫描）。闸门拦下时不会进这里，
+// 服务恢复后由 resumeInitAfterStuck 补做。
+func (m *Model) doInit() {
+	// 预热 UI 状态先设好（在 Sleep 之前），保证 WebView 首帧就是"正在预热 + 橙色渐变条"，
+	// 不会先闪 0.5~1 秒的默认蓝底空条。
+	m.mu.Lock()
+	m.scan.Warmup = true
+	m.scan.Phase = "正在预热，请稍后"
+	m.scan.Redetect = true
+	m.scan.Pending = true
+	m.mu.Unlock()
+	m.flush()
+
+	// 先等 1 秒让 WebView 完成首帧渲染，否则 255 个并发探测会和渲染抢 CPU 导致白屏
+	time.Sleep(1000 * time.Millisecond)
+	// 初始化 = 重置：清空 IP 记录与机型缓存（只保留 log）。
+	// 记录文件只应该在"多设备选择"时起作用，单设备时一概不看。
+	m.mu.Lock()
+	m.record = nil
+	m.active = ""
+	m.mu.Unlock()
+	m.st.ClearRecord() // 删磁盘上的记录，避免下次启动又读回来
+	// 初始化时强制重启 adb server：上次退出可能留下卡死的 server，
+	// 实测会导致 disconnect 卡 3 秒、connect 全部失败（两台设备都认不出来）。
+	// 重新探测时 server 是健康的，所以没这问题。
+	m.logf("🚀 启动初始化，正在启动 adb server …")
+	// 预热阶段（固定 3.5 秒）：kill + start server + TCP 扫网段排僵尸。
+	// 全程只动后台，界面就是死的"正在预热，请稍后"（橙色渐变条占位），不参与总参数。
+	warmT0 := time.Now()
+	// 启动时用"重置"：kill-server 偶尔杀不掉僵死的 server，会一直占着 5037
+	// 导致之后所有 connect 都失败（真机上表现为"扫得到却连不上"）。
+	// ⚠️ **顺序必须是「杀 → 查残留 → 强杀 → 最后起服务」**（见 ResetServer 注释）：
+	// 上一版是先起服务再强杀，等于自己把刚起的服务干掉，启动结束时一个服务都没有。
+	for _, line := range m.adb.ResetServer() {
+		m.debugf("[清理] %s", line)
+	}
+	ifaces := netprobe.LocalIPv4s()
+	prefixes := make([]string, 0, len(ifaces))
+	for _, ifc := range ifaces {
+		prefixes = append(prefixes, ifc.Prefix)
+	}
+	port := 5555
+	if m.record != nil && m.record.Port != 0 {
+		port = m.record.Port
+	}
+	warmHits := m.warmupScan(prefixes, port, false)
+	m.debugf("[预热] kill+start+TCP 用时 %.2fs，去僵尸后 %d 个候选", time.Since(warmT0).Seconds(), len(warmHits))
+
+	// 补足到 3.5 秒（异步等待，不阻塞）
+	if remain := 3.5 - time.Since(warmT0).Seconds(); remain > 0 {
+		time.Sleep(time.Duration(remain * float64(time.Second)))
+	}
+
+	// 预热 → 扫描：一次性切换
+	m.mu.Lock()
+	m.scan.Warmup = false
+	m.scan.Phase = "正在扫描，发现 0 台设备…"
+	m.mu.Unlock()
+	m.flush()
+	m.scanLAN(warmHits)
 }
 
 // dropStaleWireless 断开所有非 USB 的 adb 连接（重新探测/启动初始化时"从零开始"）。
@@ -1734,7 +1781,8 @@ func (m *Model) Handle(raw string) string {
 	// 万一有命令绕过前端（比如键盘快捷键），也不会撞上正在重启的 server。
 	// 投屏参数（画质 / 码率 / 帧率 / 静音…）不碰 adb，照常可用。
 	switch req.Cmd {
-	case "snapshot", "jsError", "setPref", "openRepo", "healingBlocked":
+	case "snapshot", "jsError", "setPref", "openRepo", "healingBlocked",
+		"stuckClose", "stuckReopen", "stuckCopy", "stuckOpenCmd", "stuckClean":
 		// 这些不碰 adb，放行（healingBlocked 本身就是「点击被拦下」的回执）
 	default:
 		if m.blockedByHealing() {
@@ -1835,6 +1883,16 @@ func (m *Model) Handle(raw string) string {
 		m.resetAll()
 	case "openRepo":
 		openURL("https://github.com/xitihangto/scrcpy-desk-windows")
+	case "stuckClose":
+		m.closeStuckDialog()
+	case "stuckReopen":
+		m.reopenStuckDialog()
+	case "stuckCopy":
+		m.copyStuckCommand()
+	case "stuckOpenCmd":
+		m.openCommandPrompt()
+	case "stuckClean":
+		m.startAuthorizedClean()
 	case "keyevent":
 		go m.sendKey(req.Key, req.Value)
 	case "rotate":
@@ -2435,6 +2493,22 @@ func (m *Model) snapshot() Snapshot {
 		Log:      append([]string{}, m.log...),
 		Busy:     m.busy,
 		Record:   rec,
+		Stuck: StuckState{
+			Shown:        m.stuckDialogShown,
+			Phase:        m.stuckPhase,
+			PID:          m.stuckPID,
+			Path:         m.stuckPath,
+			Name:         stuckProcessNameLocked(m.stuckPath),
+			Cmd:          stuckCommandLocked(m.stuckPID),
+			CanClean:     m.stuckPID > 0,
+			Countdown:    m.stuckCountdown,
+			CanReopen:    m.stuckRoundDone && !m.running && m.stuckPhase != "recovered",
+			Active:       m.stuckRoundDone && m.stuckPhase != "recovered",
+			CleanedByApp: m.stuckCleanedByApp,
+			DetectedAt:   m.stuckDetectedAt.Format("15:04"),
+			RecoveredAt:  m.stuckRecoveredAt.Format("15:04"),
+		},
+		Toast: m.toast,
 	}
 }
 
@@ -2477,8 +2551,9 @@ func (m *Model) onlineRowCount() int {
 }
 
 // statusDeviceCount 1 号卡第四行真正显示的数字（2026-12-15 用户定）：
-//   · **识别阶段**（初始化与重新探测**等同对待**）→ 显示扫描的 N；
-//   · **上屏阶段** → 用上屏口径的在线设备数量。
+//
+//	· **识别阶段**（初始化与重新探测**等同对待**）→ 显示扫描的 N；
+//	· **上屏阶段** → 用上屏口径的在线设备数量。
 //
 // N 取 scanShownCount（界面上真正显示的那个计数）而不是 scanDeviceCount（真实值）——
 // 这样它和扫描文案「正在扫描，发现 N 台设备」在屏幕上永远一致。
@@ -2639,9 +2714,11 @@ func (m *Model) linkEvalBlockedLocked() bool {
 // syncLinkModeLocked 2 号卡开关：以**肉眼所见的设备栏**为唯一依据（2026-12-15 用户定）。
 //
 // 规则：
-//   · 设备栏这一行画出了哪些图标（USB / WiFi）= 这台设备的支持情况；
-//   · 开关当前值被支持 → **绝对不动**；
-//   · 当前值不被支持 → 拨到它支持的那一档。
+//
+//	· 设备栏这一行画出了哪些图标（USB / WiFi）= 这台设备的支持情况；
+//	· 开关当前值被支持 → **绝对不动**；
+//	· 当前值不被支持 → 拨到它支持的那一档。
+//
 // ⛔ 预填充阶段整轮不判定（见 linkEvalBlockedLocked）。
 // ⛔ 没有任何真实在线链路的行（纯握手占位 / 离线行）也不判定。
 // 调用方必须已持有 m.mu。
@@ -2748,11 +2825,11 @@ func (m *Model) showLinkTipLocked(text string) {
 func adbServerLabel(state string) string {
 	switch state {
 	case "healing":
-		return "adb server 5037 · 恢复中"
+		return "adb server · 恢复中"
 	case "stuck":
-		return "adb server 5037 · 失去响应"
+		return "adb server · 失去响应"
 	}
-	return "adb server 5037 · 正常"
+	return "adb server · 正常"
 }
 
 // adbServerStateLocked 当前 adb server 状态。

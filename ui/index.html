@@ -71,6 +71,10 @@
      不是按钮内部判断后 return —— 而是盖一层透明遮罩，**任何点击根本到不了按钮**，
      所以不会执行任何代码、不会弹窗、不会开面板。只在日志里回一句黄三角提示。 -->
 <div id="healMask" class="heal-mask heal-mask-hidden"></div>
+<!-- 僵死修复弹窗（别人的 server，2026-12-16 用户定）。内容由 app.js 动态生成。
+     ⚠️ 独立弹窗，⛔ 不要复用 #shortcutModal（那是按钮网格，撑不起大字文本）。 -->
+<div id="stuckModal" class="stuck-modal stuck-hidden"></div>
+<div id="toast" class="toast toast-hidden"></div>
 <div id="modal" class="modal modal-hidden">
   <div class="modal-card">
     <div class="modal-title" id="modalTitle">确认</div>

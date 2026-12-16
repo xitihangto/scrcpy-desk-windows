@@ -21,6 +21,12 @@ type knownDev struct{ addr, sn string }
 // 那种情况 app 无权动手、才需要用户开命令行。
 const serverStuckOwnGuide = "❗ adb 服务重启失败，请重启本 app 以恢复正常"
 
+// serverStuckOwnWhileProjecting 投屏进行中 + 自己的 server 僵死：**没有尝试过重启**
+// （投屏中不自愈），所以不能说「重启失败」。投屏结束后下一轮才会尝试自愈。
+//
+// ⚠️ 2026-12-16 用户定：文案必须和实际行为对上。
+const serverStuckOwnWhileProjecting = "❗ adb服务端口无响应，投屏结束后将尝试重启服务"
+
 // serverStuckGuide 僵死的是**别人的** server（或查不到占用者）时的长文案。
 //
 // ⚠️ win 版是按 win 的实际情况重拟的（mac 那段是 pkill + ⌘+空格开终端，
@@ -217,12 +223,14 @@ func (m *Model) handleServerStuck() {
 
 	// 投屏中不自愈（自愈会掐断投屏，用户会以为是 app 抽风）
 	if running {
-		m.notifyStuck(own, "投屏中，不自愈", pid, path)
+		// ⚠️ 投屏中**不弹窗**（会盖住画面），所以文案不能说「已弹出处理窗口」。
+		m.notifyStuck(own, "投屏中，不自愈", pid, path, true)
 		return
 	}
-	// 别人的 server / 查不到 → 不碰，出长文案（文案带上实测到的进程号）
+	// 别人的 server / 查不到 → 不碰，弹修复弹窗（log 只留一行）
 	if !own {
-		m.notifyStuck(false, "别人的 server，不越界", pid, path)
+		m.notifyStuck(false, "别人的 server，不越界", pid, path, false)
+		m.presentStuckDialogIfNeeded(pid, path, ok)
 		return
 	}
 	// 自愈上限 2 次（防止 server 起来又僵死时无限循环重启）
@@ -232,7 +240,7 @@ func (m *Model) handleServerStuck() {
 		m.serverStuckNotified = false
 		m.logMuteUntil = time.Time{}
 		m.mu.Unlock()
-		m.notifyStuck(true, "自愈已试满 2 次，放弃", pid, path)
+		m.notifyStuck(true, "自愈已试满 2 次，放弃", pid, path, false)
 		return
 	}
 
@@ -268,15 +276,19 @@ func (m *Model) handleServerStuck() {
 	}
 	m.mu.Unlock()
 
-	go m.healServer(attempt, pid, known)
+	go m.healServer(attempt, pid, known, false)
 }
 
 // healServer 自动治愈自己的 server（后台跑，不阻塞界面）。
 //
 // 流程：强杀自己的 server → 等端口释放 → 起新 server → 等 USB 重新枚举 → 立即重连设备。
 // **设备栏全程冻结**（轮询已 return），所以用户看不到中间态，界面完全无感。
-func (m *Model) healServer(attempt int, pid int, known []knownDev) {
-	m.debugf("[自愈] 第 %d 次：强杀自己的 server + 重启", attempt)
+func (m *Model) healServer(attempt int, pid int, known []knownDev, authorized bool) {
+	if authorized {
+		m.debugf("[弹窗③] 用户当场授权，代执行一次：强杀占用进程 + 重启服务")
+	} else {
+		m.debugf("[自愈] 第 %d 次：强杀自己的 server + 重启", attempt)
+	}
 
 	// ⚠️ **不能用进程名杀**（会波及 Android Studio 等其它工具）——
 	// 按 netstat 查到的进程号强杀，路径已核对过是我们自己的。
@@ -321,6 +333,13 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev) {
 			m.debugf("[自愈] start-server 失败：%v，复核确认服务确实没起，放弃自愈", r)
 			m.mu.Lock()
 			m.healing = false
+			m.mu.Unlock()
+			if authorized {
+				// ③ 失败：弹窗留着让用户自己关（② 仍可用），不循环重试
+				m.failAuthorizedClean()
+				return
+			}
+			m.mu.Lock()
 			// ⚠️ 必须重置再提示：之前出过的提示是「正在恢复」，
 			// 现在情况变成「自愈失败」，不能因为发过一次就静默（用户会看不到任何说明）。
 			m.serverStuckNotified = false
@@ -328,7 +347,7 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev) {
 			m.mu.Unlock()
 			// ⚠️ 自己的 server 一律短文案 —— 重启 app 时退出流程会把它清掉，
 			// 比让用户开命令行跑命令省事得多。
-			m.notifyStuck(true, "自愈失败", pid, "")
+			m.notifyStuck(true, "自愈失败", pid, "", false)
 			m.flush()
 			return
 		}
@@ -361,7 +380,15 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev) {
 	// 恢复后那 2 秒宽限（轮询跳过、设备栏保持上一帧）负责兜住闪屏，不是靠静默。
 	m.logMuteUntil = time.Time{}
 	m.mu.Unlock()
-	m.logfForce("⚠️ adb server 成功重启，已恢复")
+	// ③（用户授权代执行）的成功提示由 markStuckRecovered 统一出；
+	// 自己的 server 自愈沿用原来那句，一字不动。
+	if !authorized {
+		m.logfForce("⚠️ adb server 成功重启，已恢复")
+	}
+	m.markStuckRecovered(false)
+	if authorized {
+		m.resumeInitAfterStuck()
+	}
 	// ⚠️ **解除 healing 之后必须立刻推一次快照**（2026-12-14 真机实测踩到）：
 	// 前端那层透明遮罩是靠快照里的 `healing` 字段撤掉的。
 	// 原来这里没有立刻 flush，要等下面的 retryOfflineWireless() 跑完才推 ——
@@ -381,7 +408,10 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev) {
 }
 
 // notifyStuck 出僵死提示（每次僵死只出一次，服务恢复后重置）
-func (m *Model) notifyStuck(own bool, reason string, ownerPID int, ownerPath string) {
+//
+// whileProjecting = true 表示**投屏进行中**：这一路既不弹窗也不重启服务，
+// 所以文案必须和实际行为对上（2026-12-16 用户定）。
+func (m *Model) notifyStuck(own bool, reason string, ownerPID int, ownerPath string, whileProjecting bool) {
 	m.mu.Lock()
 	if m.serverStuckNotified {
 		m.mu.Unlock()
@@ -391,9 +421,22 @@ func (m *Model) notifyStuck(own bool, reason string, ownerPID int, ownerPath str
 	m.mu.Unlock()
 	m.debugf("[健康] 出提示（%s）", reason)
 	if own {
-		m.logfForce("%s", serverStuckOwnGuide)
+		if whileProjecting {
+			m.logfForce("%s", serverStuckOwnWhileProjecting)
+		} else {
+			m.logfForce("%s", serverStuckOwnGuide)
+		}
 	} else {
-		m.logfForce("%s", serverStuckGuide(ownerPID, ownerPath))
+		// 2026-12-16 用户定：别人的 server 改成弹窗，log 框只留一行；
+		// 完整长文案只进 debug.log（排查时还能捞到原文）。
+		m.debugf("[健康] 完整长文案（已改为弹窗，仅进 debug.log）：\n%s", serverStuckGuide(ownerPID, ownerPath))
+		// ⚠️ 投屏中**不弹窗**（presentStuckDialogIfNeeded 里有 running 闸门），
+		//    这时绝不能说「已弹出处理窗口」—— 投屏结束后下一轮才会弹。
+		if whileProjecting {
+			m.logfForce("❗ adb服务端口无响应，投屏结束后将弹出处理窗口")
+		} else {
+			m.logfForce("❗ adb服务端口无响应，已弹出处理窗口")
+		}
 	}
 	m.flush()
 }

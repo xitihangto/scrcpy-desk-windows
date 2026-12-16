@@ -53,6 +53,12 @@ function toneClass(tone) {
 // ---------- 左栏 ----------
 function renderStatus(s) {
   const st = s.status || {};
+  // 僵死期间（别人的 server 占着 5037）：第三行换文案 + 「重新探测」临时变「尝试恢复」。
+  // ⚠️ 2026-12-16 用户定：第三行文字太小、不宜加按钮，原来的 `›` 可点入口太难点中，
+  //    改成箭头指向右上角按钮，由按钮来重开弹窗。
+  const stuckActive = !!(s.stuck && s.stuck.active);
+  // 投屏中僵死：按钮禁用（沿用「投屏中不弹窗、不让用户误点掐断画面」）
+  const stuckLocked = stuckActive && !!s.running;
   // 圆点颜色即 adb server 状态：绿 = 正常 / 橙黄 = 真自愈中 / 红 = 失去响应
   const dotColor = st.server === "stuck" ? "#DE5257"
                  : st.server === "healing" ? "#EB9933" : "#2BAD70";
@@ -60,17 +66,18 @@ function renderStatus(s) {
   // 标题行**无圆点**，纯「系统信息」四个字 + 重新探测按钮。
   const html = `
     <div class="sys-head"><span class="sys-title">系统信息</span><span class="spacer"></span>
-      <button class="hero-redetect" id="btnRedetect" ${(s.scan && (s.scan.running || s.scan.filling || s.scan.redetect || s.scan.pending)) || s.busy ? "disabled" : ""}>${ICON_REFRESH}重新探测</button></div>
+      <button class="hero-redetect" id="btnRedetect"${stuckActive ? ' style="color:#FF375F"' : ""} ${(s.scan && (s.scan.running || s.scan.filling || s.scan.redetect || s.scan.pending)) || s.busy || stuckLocked ? "disabled" : ""}>${ICON_REFRESH}${stuckActive ? "尝试恢复" : "重新探测"}</button></div>
     <div class="sys-line">${esc(st.os || "Windows")}</div>
     <div class="sys-row"><span class="sys-dot" style="background:${dotColor}"></span>
-      <span class="sys-line">${esc(st.label || "adb server 5037 · 正常")}</span></div>
+      <span class="sys-line">${esc(stuckActive ? "adb server · 无响应，点击按钮解决 ↑" : (st.label || "adb server · 正常"))}</span></div>
     <div class="sys-line">当前已探测在线设备数量：共 ${st.devices ?? 0} 台</div>`;
   // 内容没变就不重建 DOM：否则每 2 秒重建会把 hover 状态清掉，导致按钮"抽搐"
   const prev = $("cardStatus").dataset.html || "";
   if (prev === html) return;
   $("cardStatus").dataset.html = html;
   $("cardStatus").innerHTML = html;
-  $("btnRedetect").onclick = () => send({ cmd: "redetect" });
+  // 僵死期间「重新探测」必然失败 → 临时变成「尝试恢复」，点了重开修复弹窗；恢复后自动还原。
+  $("btnRedetect").onclick = () => send({ cmd: stuckActive ? "stuckReopen" : "redetect" });
 }
 
 function renderLink(s) {
@@ -674,6 +681,8 @@ function renderHealMask(s) {
 function render(s) {
   last = s;
   renderHealMask(s);
+  renderStuck(s);
+  renderToast(s);
   renderStatus(s);
   renderLink(s);
   renderLinkTip(s);
@@ -806,4 +815,217 @@ function openShortcuts() {
 
 function closeShortcuts() {
   $("shortcutModal").classList.add("modal-hidden");
+}
+
+
+// ---------- 僵死修复弹窗（别人的 server，2026-12-16 用户定，设计稿 v0.10）----------
+//
+// ⛔ 三条红线：绝不无感自发执行 / 授权只对本次生效（勾选不落盘、不记忆）/
+//    先摆事实（进程名 + 进程号 + 路径 + 完整命令）再让用户勾。
+// ⚠️ 独立弹窗，不复用 shortcutModal（那是按钮网格）；z-index 必须高于 .heal-mask。
+
+// Win 徽标 + 电源图标：用户 2026-12-16 提供的现成 SVG，颜色跟随文字
+const STUCK_WIN_LOGO = `<svg fill="currentColor" aria-hidden="true" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg"><path d="M180.532703 507.367493c158.678976-65.355497 235.486292-30.474059 304.269865 16.21838l-79.440283 273.0447c-69.018933-46.431495-144.083559-84.635609-303.396985-18.776645l77.643358-270.088368L180.532703 507.367493z"></path><path d="M526.399965 549.988196c68.989257 46.397726 139.539057 80.43903 301.656341 24.985044l-75.661214 263.243473c-159.14151 65.832358-235.541551 28.585035-304.439734-18.128893L526.399965 549.988196z"></path><path d="M498.022661 474.363821c-41.512463-27.970028-86.198198-54.113455-149.667741-54.582129-41.86448-0.322341-91.709725 11.587919-155.011446 37.731346l78.410837-271.752264c159.198815-65.822125 235.701187-28.520567 304.673048 18.128893L498.022661 474.363821z"></path><path d="M922.033677 249.996774c-158.988014 65.700351-235.394195 28.753881-304.214606-17.613146l-78.428234 271.986601c68.7672 46.62797 151.876036 84.896552 304.315914 16.685008L922.033677 249.996774z"></path></svg>`;
+const STUCK_POWER = `<svg fill="currentColor" aria-hidden="true" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg"><path d="M512.006302 355.409005c24.207151 0 44.294171-20.08702 44.294171-44.295747V44.295747C556.300473 20.08702 536.213454 0 512.006302 0c-24.725516 0-44.295747 19.570231-44.295746 44.295747V311.113258c0 24.725516 19.570231 44.295747 44.295746 44.295747z"></path><path d="M913.776634 276.092928c-53.569588-80.877473-124.996755-141.029817-214.281502-178.227594-15.801453-6.582757-32.44899 1.033578-38.625248 15.966889-6.187287 14.944339 0.55933 32.857064 15.4501 39.153066 78.856009 33.361249 141.129079 85.503364 188.007194 156.073418 46.878116 70.559025 70.570054 148.348368 70.570054 233.334944 0 57.174506-11.340997 112.285007-33.484143 164.315257-22.154176 52.020796-52.537585 97.350121-90.140285 134.95282s-82.932024 67.986109-134.95282 90.140285c-52.03025 22.143147-107.140751 33.482568-164.313682 33.482568-57.176081 0-112.29446-11.339421-164.315256-33.482568-52.020796-22.154176-97.350121-52.537585-134.952821-90.140285-37.602699-37.604275-67.998714-82.9336-90.140285-134.95282-22.1526-52.03025-33.482568-107.140751-33.482568-164.315257 0-83.965602 22.65836-161.227128 68.504474-231.795606 45.846114-70.570054 107.558279-123.337673 184.402277-156.590207 14.835625-6.417321 22.790708-23.460328 15.966888-38.108459-7.09797-15.253152-24.328471-22.450384-39.142037-15.966889-87.702869 38.338493-157.625361 98.382123-210.162946 178.731778S29.873711 447.099657 29.873711 542.393651c0 65.41792 12.659754 127.832792 38.119488 186.973617 25.536938 59.328318 60.394983 110.613321 103.019044 153.503653 42.877728 43.140849 94.217876 77.866547 153.502078 103.019044 59.70173 25.328962 122.074061 38.110035 187.490406 38.110035 65.416344 0 127.700444-12.965416 186.973617-38.110035 59.711183-25.339991 111.128534-59.878194 154.018866-103.019044 42.625636-42.890333 77.040945-94.361253 102.502255-153.503653 25.538513-59.326743 38.626824-121.555697 38.626824-186.973617 0-96.842786-26.780067-185.434279-80.349655-266.300723z"></path></svg>`;
+
+// 按钮图标用**系统图标字体**（Segoe Fluent Icons，Win10 回落 Segoe MDL2 Assets）—— 别自己画
+const ICO_COPY = `<span class="ico-font">\uE8C8</span>`;
+const ICO_CMD = `<span class="ico-font">\uE756</span>`;
+
+let stuckAgreed = false;     // 勾选框：只存在于弹窗生命周期内，关掉即失效
+let stuckShownPrev = false;
+
+function renderStuck(s) {
+  const el = $("stuckModal");
+  if (!el) return;
+  const st = s.stuck || {};
+  if (!st.shown) {
+    if (!el.classList.contains("stuck-hidden")) el.classList.add("stuck-hidden");
+    stuckShownPrev = false;
+    stuckAgreed = false;
+    return;
+  }
+  // 与「快捷操作」互斥（用户定）：僵死弹窗一出，快捷操作直接关掉，不做叠加
+  if (!stuckShownPrev) { closeShortcuts(); stuckAgreed = false; }
+  stuckShownPrev = true;
+
+  const recovered = st.phase === "recovered";
+  const cleaning = st.phase === "cleaning";
+  const failed = st.phase === "failed";
+  const locked = recovered || cleaning;       // 倒计时 / ③ 执行中：全禁用，只留「关闭」
+  const usable = !!st.canClean;
+  const dis = locked ? "disabled" : "";
+
+  const title = recovered
+    ? `adb 服务已恢复，本窗口将在 ${st.countdown} 秒后自动关闭`
+    : (failed ? "清理失败，请尝试重启电脑以恢复正常"
+              : "检测到adb服务端口无响应，程序无法正常运行");
+  const sub = recovered
+    ? "设备会自动连回来，不用重开本 app。"
+    : "三种办法。从左到右，本 app 介入得越来越深 —— 最右边是唯一会替你动手的一档。";
+  const timeLabel = recovered ? `已恢复于 ${st.recoveredAt || ""}` : `检测于 ${st.detectedAt || ""}`;
+
+  // ③ 结果态（v0.11）：成功 = 绿底「清理成功」；失败 = 红底不变「清理失败」。
+  // ⚠️ 结果态禁用但不变灰；执行期间（cleaning）仍照常变灰。
+  const success = recovered && !!st.cleanedByApp;
+  const done = success || failed;
+  const cleanLabel = !usable ? "无法代执行"
+    : (cleaning ? "正在清理…" : (success ? "清理成功" : (failed ? "清理失败" : "帮我清理")));
+  const cleanNote = !usable
+    ? "没查到进程号时这一档不可用 —— 只剩左边两条路。"
+    : (failed ? "结束占用进程后 adb 服务未能恢复。这一档不会自动重试。"
+      : (success ? "清理已完成，本窗口将在 3 秒后自动关闭。"
+        : (recovered ? "服务已恢复，这一档没有执行过。"
+          : (cleaning ? "正在结束占用进程并重启 adb 服务…"
+                      : "勾选后按钮才可点。只对这一次有效，不保存、不记忆。"))));
+  const cleanDisabled = !usable || !stuckAgreed || locked || failed;
+  const cleanCls = success ? "stuck-btn ok result" : (failed ? "stuck-btn danger result" : "stuck-btn danger");
+
+  const html = `
+  <div class="stuck-sheet">
+    <div class="stuck-head">
+      <span class="stuck-dot" style="background:${recovered ? "var(--ok)" : "var(--bad)"}"></span>
+      <div>
+        <div class="stuck-title">${esc(title)}</div>
+        <div class="stuck-sub">${esc(sub)}</div>
+      </div>
+      <div class="stuck-meta">
+        <span class="stuck-time">${esc(timeLabel)}</span>
+        <button class="stuck-ghost" id="stuckClose">关闭</button>
+      </div>
+    </div>
+
+    <div class="stuck-fact">
+      <span class="k">占用者</span>
+      <span class="path">${esc(st.path || "未知程序（拿不到路径）")}</span>
+      <span class="stuck-chip mono">${st.pid > 0 ? "进程号 " + st.pid : "无进程号"}</span>
+      <span class="stuck-chip ${recovered ? "good" : "bad"}">${recovered ? "已恢复端口响应" : "不响应任何请求"}</span>
+    </div>
+
+    <div class="stuck-cols">
+      <!-- ① 自己清理 -->
+      <div class="stuck-card">
+        <div class="stuck-card-head">
+          <span class="stuck-badge" style="background:var(--ok)">1</span>
+          <div>
+            <div class="stuck-card-title">自己清理</div>
+            <div class="stuck-card-sub">你动手，app 不碰任何进程</div>
+            <span class="stuck-tag" style="color:var(--ok);background:rgba(43,173,112,.12)">你执行 · app 不碰进程</span>
+          </div>
+        </div>
+        <div class="stuck-body">
+          <div class="stuck-label">在命令行里执行这一行</div>
+          <div class="stuck-term">
+            <div class="stuck-term-bar">命令提示符</div>
+            <div class="stuck-term-body">
+              <div class="stuck-cmd">${esc(st.cmd || "")}</div>
+              <div class="stuck-hint">回车后没有任何输出 = 已经结束掉了</div>
+            </div>
+          </div>
+          <div class="stuck-step"><span class="n">①</span><span>点下方「复制命令」</span></div>
+          <div class="stuck-step"><span class="n">②</span><span>点「打开命令行」</span></div>
+          <div class="stuck-step"><span class="n">③</span><span>粘贴（Ctrl+V）后按回车</span></div>
+          <div class="stuck-cost good">只影响占用 5037 的<b>这一个进程</b>，别的什么都不动。</div>
+          <div class="stuck-actions">
+            <button class="stuck-btn" id="stuckCopy" ${dis}>复制命令${ICO_COPY}</button>
+            <button class="stuck-btn" id="stuckOpen" ${dis}>打开命令行${ICO_CMD}</button>
+          </div>
+          <div class="stuck-note">app 只是帮你把命令摆好、把命令行打开 —— 按不按回车由你决定。</div>
+        </div>
+      </div>
+
+      <!-- ② 重启电脑 -->
+      <div class="stuck-card">
+        <div class="stuck-card-head">
+          <span class="stuck-badge" style="background:var(--warn)">2</span>
+          <div>
+            <div class="stuck-card-title">重启电脑</div>
+            <div class="stuck-card-sub">不用学命令，但会关掉所有程序</div>
+            <span class="stuck-tag" style="color:var(--warn);background:rgba(235,153,51,.12)">先存盘，再重启</span>
+          </div>
+        </div>
+        <div class="stuck-body">
+          <div class="stuck-big">⚠️ 先把所有没保存的工作存好</div>
+          <div class="stuck-step"><span class="n">·</span><span>重启会关掉所有程序，没保存的内容会丢</span></div>
+          <div class="stuck-step"><span class="n">·</span><span>重启后重新打开本 app，设备会自动连回来</span></div>
+          <div class="stuck-label">怎么重启</div>
+          <div class="stuck-muted"><span class="stuck-ico">${STUCK_WIN_LOGO}</span>开始 → <span class="stuck-ico sm">${STUCK_POWER}</span>电源 → 重启</div>
+          <div class="stuck-cost">本 app <b>不会</b>替你重启，也<b>不会</b>倒计时自动重启 —— 这一下只能你自己按。</div>
+          <div class="stuck-noaction">本 app 不提供重启按钮</div>
+          <div class="stuck-note">这一档人人都会，代价全在「没存盘的东西」上。</div>
+        </div>
+      </div>
+
+      <!-- ③ 帮我清理（终极杀招） -->
+      <div class="stuck-card sensitive${usable ? "" : " dim"}">
+        <div class="stuck-card-head">
+          <span class="stuck-badge" style="background:var(--bad)">3</span>
+          <div>
+            <div class="stuck-card-title">帮我清理${usable ? "" : '<span class="off">（暂不可用）</span>'}</div>
+            <div class="stuck-card-sub">app 替你动手，只此一次</div>
+            <span class="stuck-tag" style="color:var(--bad);background:rgba(222,82,87,.12)">app 替你执行 · 需当场授权</span>
+          </div>
+        </div>
+        <div class="stuck-body">
+          <div class="stuck-muted">本软件原则上不干预其他进程 —— 这是临时例外。</div>
+          <div class="stuck-label">将结束这个进程</div>
+          <div class="stuck-target">
+            <div class="who">${esc(st.name || "未知程序")} · <span class="pid">${st.pid > 0 ? "进程号 " + st.pid : "无进程号"}</span></div>
+            ${st.path ? `<div class="path">${esc(st.path)}</div>` : ""}
+            <div class="exec"><span class="k">即将执行</span><span class="v">${esc(usable ? (st.cmd || "") : "（没有进程号可结束）")}</span></div>
+          </div>
+          <div class="stuck-cost">所有连着的安卓设备都会<b>断开</b>；别的正在用 adb 的程序（Android Studio 等）也会<b>断线</b>。</div>
+          ${usable ? `<label class="stuck-check"><input type="checkbox" id="stuckAgree" ${stuckAgreed ? "checked" : ""} ${dis}><span>我已了解代价，同意结束上面那个进程</span></label>` : ""}
+          <button class="${cleanCls}" id="stuckClean" ${cleanDisabled ? "disabled" : ""}>${cleanLabel}</button>
+          <div class="stuck-note">${esc(cleanNote)}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="stuck-foot">
+      <span>服务一恢复，设备会自动连回来，不用重开本 app。</span>
+      <span class="spacer"></span>
+      <span>关掉这个弹窗后，点 1 号卡右上角的「尝试恢复」可以随时再打开它。</span>
+    </div>
+  </div>`;
+
+  if (el.dataset.html !== html) {
+    el.dataset.html = html;
+    el.innerHTML = html;
+    $("stuckClose").onclick = () => send({ cmd: "stuckClose" });
+    const cp = $("stuckCopy"); if (cp) cp.onclick = () => send({ cmd: "stuckCopy" });
+    const op = $("stuckOpen"); if (op) op.onclick = () => send({ cmd: "stuckOpenCmd" });
+    const ag = $("stuckAgree");
+    if (ag) ag.onchange = (e) => { stuckAgreed = e.target.checked; if (last) renderStuck(last); };
+    const cl = $("stuckClean");
+    // ⚠️ 点完**不要清勾选**（用户 2026-12-16 定）：保持勾选态，只在下次弹窗 / 下次开 app 时才重置。
+    //    勾选只是「这次授权已给」的可见状态，清掉会让人以为没点过。
+    if (cl) cl.onclick = () => { send({ cmd: "stuckClean" }); };
+  }
+  el.classList.remove("stuck-hidden");
+}
+
+function renderToast(s) {
+  const el = $("toast");
+  if (!el) return;
+  if (s.toast) {
+    el.textContent = s.toast;
+    // 冒泡贴在「复制命令」按钮**正下方、水平居中、间距 4px**（2026-12-16 用户定）
+    // ⚠️ 原来固定在窗口底部居中，离按钮太远，看不出是哪个按钮的反馈。
+    const btn = $("stuckCopy");
+    const r = btn ? btn.getBoundingClientRect() : null;
+    if (r && r.width > 0 && r.height > 0) {
+      el.style.left = (r.left + r.width / 2) + "px";
+      el.style.top = (r.bottom + 4) + "px";
+      el.style.bottom = "auto";   // 顶边定位，废掉 CSS 里的 bottom
+    } else {
+      // 按钮不在屏上（弹窗没开）→ 退回 CSS 默认位置（窗口底部居中）
+      el.style.left = "";
+      el.style.top = "";
+      el.style.bottom = "";
+    }
+    el.classList.remove("toast-hidden");
+  } else {
+    el.classList.add("toast-hidden");
+  }
 }

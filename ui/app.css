@@ -853,3 +853,190 @@ body::before {
    原因：微软雅黑不是可变字体，只有常规(400)/粗体(700) 两个字面 —— 600 会被吸到粗体，
    纯中文的第 ④ 行因此比英文/数字的 ②③ 行（Segoe UI 有真 Semibold）肉眼更粗。
    统一 500 后三行都落到常规，**保证完全一致**；字号不动，标题行不参与（13.5px / 600）。 */
+
+
+/* ---------- 僵死修复弹窗（别人的 server，2026-12-16 用户定，设计稿 v0.10）----------
+   ⚠️ z-index 必须高于 .heal-mask 的 9999 —— 否则自愈期间弹窗会被遮罩吞掉、点了没反应，
+   用户会以为 app 卡死（.modal 只有 50，更低）。 */
+.stuck-modal {
+  position: fixed; inset: 0; z-index: 10000;
+  display: flex;
+  padding: 26px 30px;                 /* 四周留白：父窗口模糊可见，表明是 app 内部弹窗 */
+  background: rgba(226, 229, 240, .22);
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  backdrop-filter: blur(18px) saturate(1.3);
+}
+.stuck-hidden { display: none; }
+.stuck-sheet {
+  flex: 1; min-width: 0; min-height: 0;
+  display: flex; flex-direction: column;
+  background: rgba(251, 251, 254, .94);
+  border-radius: 14px;
+  box-shadow: 0 18px 48px rgba(20, 22, 40, .30), 0 0 0 .5px rgba(0, 0, 0, .14);
+  padding: 14px 18px 10px;
+  color: #1d1e24;
+}
+.stuck-head { flex: 0 0 auto; display: flex; align-items: flex-start; gap: 10px; }
+.stuck-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex: 0 0 auto; }  /* v0.11：圆点跟着标题一起变小 */
+.stuck-title { font-size: 14px; font-weight: 600; line-height: 1.35; }   /* v0.11：比原来小 3 号 */
+.stuck-sub { font-size: 12px; color: #5b5f6d; margin-top: 3px; }
+.stuck-meta { margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.stuck-time { font-size: 11px; color: #8c90a0; }
+.stuck-ghost {
+  height: 26px; padding: 0 12px; border: 0; border-radius: 8px;
+  background: #f1f2f6; color: #1d1e24; font: inherit; font-size: 12px; cursor: pointer;
+}
+.stuck-ghost:hover { background: #e7e9f0; }
+
+.stuck-fact {
+  flex: 0 0 auto;
+  margin-top: 9px; display: flex; align-items: center; gap: 10px;
+  padding: 8px 12px; background: #fff; border: .5px solid rgba(20,22,40,.09);
+  border-radius: 10px; font-size: 12.5px;
+}
+.stuck-fact .k { color: #8c90a0; font-size: 11.5px; flex: 0 0 auto; }
+.stuck-fact .path {
+  flex: 1; min-width: 0; font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.stuck-chip {
+  flex: 0 0 auto; font-size: 11px; line-height: 1; padding: 4px 8px; border-radius: 999px;
+  background: #f3f4f8; color: #5b5f6d;
+}
+.stuck-chip.mono { font-family: Consolas, "Cascadia Mono", monospace; }
+.stuck-chip.bad { background: rgba(222,82,87,.12); color: #b93b40; }
+/* v0.12：恢复态胶囊 —— 与 ① 的「你执行 · app 不碰进程」标签同色。恢复后不隐藏，换成这个。 */
+.stuck-chip.good { background: rgba(43,173,112,.12); color: #1d8a57; }
+
+.stuck-cols { flex: 1; min-height: 0; display: flex; gap: 10px; margin-top: 10px; }
+.stuck-card {
+  flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column;
+  padding: 11px; background: #fff; border-radius: 12px;
+  border: .5px solid rgba(20,22,40,.09);
+  /* ⚠️ 必须裁掉溢出：窗口偏窄/偏矮时文案会换行变高，不裁的话会压到底部说明行上（真机踩过）。 */
+  overflow: hidden;
+}
+.stuck-card.sensitive { border-color: rgba(222,82,87,.30); }
+.stuck-card.dim { opacity: .55; }
+.stuck-card-head { flex: 0 0 auto; display: flex; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
+.stuck-badge {
+  width: 20px; height: 20px; border-radius: 50%; flex: 0 0 auto;
+  color: #fff; font-size: 12px; font-weight: 700; line-height: 20px; text-align: center;
+}
+.stuck-card-title { font-size: 13.5px; font-weight: 700; }
+.stuck-card-title .off { font-weight: 500; color: #8c90a0; }
+.stuck-card-sub { font-size: 11.5px; color: #5b5f6d; margin-top: 2px; }
+.stuck-tag {
+  display: inline-block; margin-top: 4px; font-size: 10.5px; font-weight: 500;
+  padding: 3px 7px; border-radius: 999px;
+}
+.stuck-body {
+  flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 7px;
+  /* 兜底：内容比卡片高时在卡片里滚，绝不压到下面的底部说明行 */
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(20,22,40,.18) transparent;
+}
+.stuck-body::-webkit-scrollbar { width: 6px; }
+.stuck-body::-webkit-scrollbar-thumb { background: rgba(20,22,40,.18); border-radius: 3px; }
+.stuck-body::-webkit-scrollbar-track { background: transparent; }
+.stuck-label { font-size: 11.5px; color: #8c90a0; }
+.stuck-muted { font-size: 11.5px; color: #8c90a0; line-height: 1.6; }
+.stuck-big { flex: 0 0 auto; font-size: 16px; font-weight: 600; line-height: 1.5; }
+
+.stuck-term { flex: 0 0 auto; border: .5px solid rgba(20,22,40,.09); border-radius: 8px; overflow: hidden; background: #f8f9fb; }
+.stuck-term-bar {
+  padding: 6px 10px; font-size: 11px; color: #8c90a0;
+  background: #f5f6fa; border-bottom: .5px solid rgba(20,22,40,.09);
+}
+.stuck-term-body { padding: 12px; }
+.stuck-cmd {
+  font-family: Consolas, "Cascadia Mono", monospace; font-size: 15px; color: #1d1e24;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: text;
+}
+.stuck-hint { font-size: 11.5px; color: #8c90a0; margin-top: 6px; }
+
+.stuck-step { flex: 0 0 auto; display: flex; gap: 6px; font-size: 12.5px; color: #5b5f6d; line-height: 1.5; }
+.stuck-step .n { width: 15px; flex: 0 0 auto; color: #8c90a0; font-size: 12px; }
+
+.stuck-cost {
+  flex: 0 0 auto;
+  margin-top: auto; padding: 6px 9px; border-radius: 8px; font-size: 12px; line-height: 1.5;
+  border-left: 2.5px solid var(--bad); background: rgba(222,82,87,.07); color: #8f3237;
+}
+.stuck-cost.good { border-left-color: var(--ok); background: rgba(43,173,112,.07); color: #1d6b48; }
+.stuck-cost b { font-weight: 600; }
+
+.stuck-target { flex: 0 0 auto;
+  padding: 8px 10px; border-radius: 8px; border: .5px solid rgba(20,22,40,.09); background: #f7f8fb;
+}
+.stuck-target .who { font-size: 13px; }
+.stuck-target .who .pid { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; color: #5b5f6d; }
+.stuck-target .path {
+  margin-top: 2px; font-family: Consolas, "Cascadia Mono", monospace; font-size: 11.5px; color: #8c90a0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.stuck-target .exec {
+  margin-top: 8px; padding-top: 8px; border-top: .5px solid rgba(20,22,40,.09);
+  display: flex; align-items: baseline; gap: 8px;
+}
+.stuck-target .exec .k { flex: 0 0 auto; font-size: 11px; color: #8c90a0; }
+.stuck-target .exec .v {
+  flex: 1; min-width: 0; font-family: Consolas, "Cascadia Mono", monospace; font-size: 14px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+.stuck-check { flex: 0 0 auto;
+  display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px;
+  background: #fff; border: .5px solid rgba(222,82,87,.28); border-radius: 8px;
+  font-size: 13px; cursor: pointer; user-select: none;
+}
+.stuck-check input { margin: 2px 0 0; accent-color: #FF4F66; }
+
+.stuck-actions { display: flex; gap: 8px; }
+.stuck-btn {
+  flex: 1; height: 32px; padding: 0 12px; border: 0; border-radius: 8px;
+  background: #f1f2f6; color: #1d1e24; font: inherit; font-size: 12.5px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+}
+.stuck-btn:hover { background: #e7e9f0; }
+.stuck-btn.danger { background: #FF4F66; color: #fff; font-weight: 500; }
+/* v0.11：清理成功 = 绿底。绝对色值 #4FAB8C（用户 2026-12-16 两次定：#30D158 太艳 → #3F9E90 偏青 → #4FAB8C 再往绿偏再淡）
+   ⛔ 不用系统绿 / systemGreen 之类的语义色。 */
+.stuck-btn.ok { background: #4FAB8C; color: #fff; font-weight: 500; }
+/* 结果态（成功 / 失败）禁用但**不变灰** —— 终态必须一眼看得出绿 / 红。
+   ⚠️ 执行期间（cleaning）仍照常变灰。 */
+.stuck-btn.result[disabled] { opacity: 1; cursor: default; }
+.stuck-btn[disabled] { opacity: .42; cursor: not-allowed; }
+/* ⚠️ ③ 的「帮我清理」直接是 .stuck-body（纵向 flex）的子元素，
+   不加这条会被 flex:1 纵向撑满（实测按钮变成一大块）。 */
+.stuck-body > .stuck-btn { flex: 0 0 auto; }
+.stuck-btn .ico-font { font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets"; font-size: 12px; line-height: 1; }
+
+.stuck-noaction { flex: 0 0 auto;
+  height: 32px; display: flex; align-items: center; justify-content: center;
+  border: 1px dashed rgba(140,144,160,.55); border-radius: 8px;
+  font-size: 12px; color: #8c90a0;
+}
+.stuck-note { flex: 0 0 auto; font-size: 11px; color: #8c90a0; line-height: 1.5; }
+.stuck-foot {
+  flex: 0 0 auto; display: flex; gap: 12px; margin-top: 8px;
+  font-size: 11.5px; color: #5b5f6d; white-space: nowrap;
+}
+.stuck-foot span { overflow: hidden; text-overflow: ellipsis; }
+.stuck-foot .spacer { flex: 1; }
+.stuck-ico { display: inline-block; width: 14px; height: 14px; vertical-align: -2px; margin-right: 2px; color: inherit; }
+.stuck-ico.sm { width: 11.2px; height: 11.2px; }
+.stuck-ico svg { width: 100%; height: 100%; display: block; }
+.stuck-rowlink { cursor: pointer; }
+
+/* 冒泡提示（「已复制」） */
+.toast {
+  position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
+  z-index: 10001; padding: 8px 14px; border-radius: 999px;
+  background: rgba(0,0,0,.82); color: #fff; font-size: 12px; pointer-events: none;
+}
+.toast-hidden { display: none; }
+
+/* 1 号卡第三行：僵死时的常驻入口 */
+.sys-more { color: rgba(255,255,255,.6); font-size: 10.5px; font-weight: 600; margin-top: 8px; }
