@@ -279,11 +279,60 @@ func (c Client) Connect(addr string) bool {
 	return c.ConnectTimeout(addr, 10*time.Second)
 }
 
-// ConnectTimeout 指定超时的 connect（识别阶段用短超时，避免 offline 设备卡住）
+// isDeviceOnline 查 adb 列表里该地址是否真的进入 state=device
+func (c Client) isDeviceOnline(addr string) bool {
+	list, err := c.Devices()
+	if err != nil {
+		return false
+	}
+	for _, d := range list {
+		if d.Serial == addr && d.State == "device" {
+			return true
+		}
+	}
+	return false
+}
+
+// waitDeviceOnline 在预算内等该地址真正进入 adb 的 device 状态
+func (c Client) waitDeviceOnline(addr string, budget time.Duration) bool {
+	deadline := time.Now().Add(budget)
+	for {
+		if c.isDeviceOnline(addr) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+// ConnectTimeout 指定超时的 connect（识别阶段用短超时，避免 offline 设备卡住）。
+//
+// 必须确认 adb 列表真的进入 device 才算成功（2026-12-18 与 mac 对齐）：
+// adb 里残留同一地址的 offline 条目时，connect 只回 already connected to ...、列表仍 offline；
+// 这时先 disconnect 清掉失效条目再重连一次 —— 不能误判成功，也不能误判失败去退避。
 func (c Client) ConnectTimeout(addr string, timeout time.Duration) bool {
 	r := c.run(timeout, "connect", addr)
 	out := strings.ToLower(r.Out)
-	return strings.Contains(out, "connected to") && !strings.Contains(out, "failed")
+	saidConnected := strings.Contains(out, "connected to") && !strings.Contains(out, "failed")
+	if !saidConnected {
+		// 输出没报连上时，列表里可能本来就已经是 device（例如重复调用），仍以真实状态为准
+		return c.isDeviceOnline(addr)
+	}
+	if c.waitDeviceOnline(addr, 1200*time.Millisecond) {
+		return true
+	}
+	if strings.Contains(out, "already connected") {
+		c.Disconnect(addr)
+		r2 := c.run(timeout, "connect", addr)
+		out2 := strings.ToLower(r2.Out)
+		if !strings.Contains(out2, "connected to") || strings.Contains(out2, "failed") {
+			return false
+		}
+		return c.waitDeviceOnline(addr, 1200*time.Millisecond)
+	}
+	return false
 }
 
 // Disconnect 断开一台 TCP 设备
