@@ -42,9 +42,8 @@ jobs:
               Expand-Archive -Path $zip -DestinationPath "vendor-bin/$pkg" -Force
             }
           }
-          # adb 保持 36.0.0（3.3.3 自带）；scrcpy 内核按架构取 5.0.1 原生包
+          # scrcpy 与 adb 同取自架构对应的官方 5.0.1 包（adb 自带 37.0.1，不再单独拉 3.3.3）
           $scPkg = if ("${{ matrix.arch }}" -eq "arm64") { "scrcpy-winarm64" } else { "scrcpy-win64" }
-          Get-Scrcpy "scrcpy-win64" "3.3.3"
           Get-Scrcpy $scPkg "5.0.1"
 
       - name: Vet
@@ -68,7 +67,6 @@ jobs:
 
           go build -trimpath -ldflags "-s -w -H=windowsgui -X main.buildChannel=release" -o "$out/ScrcpyDesk.exe" .
 
-          $adbVendor = "vendor-bin/scrcpy-win64/scrcpy-win64-v3.3.3"
           $scPkg = if ("${{ matrix.arch }}" -eq "arm64") { "scrcpy-winarm64" } else { "scrcpy-win64" }
           $scVendor = "vendor-bin/$scPkg/$scPkg-v5.0.1"
           $adbFiles = @("adb.exe","AdbWinApi.dll","AdbWinUsbApi.dll")
@@ -76,7 +74,7 @@ jobs:
                        "avutil-61.dll","swresample-7.dll","libusb-1.0.dll","disconnected.png","scrcpy.png")
           $missing = @()
           foreach ($f in $adbFiles) {
-            $src = Join-Path $adbVendor $f
+            $src = Join-Path $scVendor $f
             if (Test-Path $src) { Copy-Item $src (Join-Path "$out/bin" $f) } else { $missing += "adb/$f" }
           }
           foreach ($f in $scFiles) {

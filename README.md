@@ -164,7 +164,7 @@ ScrcpyDesk-Windows-amd64\
 ## 开发
 
 ```bash
-scripts/fetch-scrcpy.sh      # 拉 scrcpy 5.0.1（win64 / winarm64）与 adb 36.0.0 到 vendor-bin/
+scripts/fetch-scrcpy.sh      # 拉 scrcpy 5.0.1（win64 / winarm64，含官方自带 adb 37.0.1）到 vendor-bin/
 scripts/build.sh 0.3.4       # 交叉编译 amd64 + arm64，产出 dist/*.zip（参数是版本号）
 ```
 
@@ -220,7 +220,7 @@ Apache-2.0。内嵌的 scrcpy / adb 遵循各自上游许可。
 git tag v0.3.4 && git push origin v0.3.4
 ```
 
-CI 会自动编译 amd64 / arm64、打入官方 scrcpy 5.0.1（adb 保持 36.0.0）、创建 Release 并附 `SHA256SUMS.txt`。
+CI 会自动编译 amd64 / arm64、打入官方 scrcpy 5.0.1（含自带 adb 37.0.1）、创建 Release 并附 `SHA256SUMS.txt`。
 
 ---
 

@@ -90,7 +90,7 @@ git push origin v0.2.8
 
 CI（`.github/workflows/build.yml`）会自动：
 1. 编译 amd64 + arm64
-2. 下载官方 scrcpy 3.3.3 二进制打进去
+2. 下载官方 scrcpy 5.0.1 二进制（含自带 adb）打进去
 3. 生成 `ScrcpyDesk-Windows-{amd64,arm64}.zip`
 4. 创建 GitHub Release + `SHA256SUMS.txt`
 

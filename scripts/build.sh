@@ -7,12 +7,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"
 VER="${1:-0.1.0}"
 
-# ---------- 外带二进制：两套分开取，别混 ----------
+# ---------- 外带二进制：scrcpy 与 adb 都用官方 5.0.1 包自带的 ----------
 #
-# ① adb 那套：**保持 app 自带的 36.0.0**（2026-12-16 用户定：只升 scrcpy 内核，不升 adb）。
-#    已实测 scrcpy 5.0.1 + adb 36.0.0 组合正常工作、无版本不匹配警告，
-#    所以 3.3.3 的 adb.exe / AdbWinApi.dll / AdbWinUsbApi.dll 继续用（这三个必须同架构配套）。
-ADB_VENDOR="$ROOT/vendor-bin/scrcpy-win64/scrcpy-win64-v3.3.3"
+# ✅ 2026-12-18 用户定：改用官方包自带的 adb（5.0.1 → 37.0.1），与 scrcpy 同包同构建，
+#    不再去 3.3.3 包单独拉旧版 adb 36.0.0。win64 / winarm64 包里都自带完整的
+#    adb.exe / AdbWinApi.dll / AdbWinUsbApi.dll（两个包里的 adb 字节一致，都是 32 位 x86）。
 ADB_FILES=(adb.exe AdbWinApi.dll AdbWinUsbApi.dll)
 
 # ② scrcpy 那套：**按架构各取原生包**（2026-12-16 用户定）。
@@ -25,7 +24,7 @@ SC_FILES=(scrcpy.exe scrcpy-server SDL3.dll \
           avcodec-63.dll avformat-63.dll avutil-61.dll swresample-7.dll \
           libusb-1.0.dll disconnected.png scrcpy.png)
 
-for d in "$ADB_VENDOR" "$VENDOR_AMD64" "$VENDOR_ARM64"; do
+for d in "$VENDOR_AMD64" "$VENDOR_ARM64"; do
   if [ ! -d "$d" ]; then
     echo "❌ 缺少 $d，先跑 scripts/fetch-scrcpy.sh"
     exit 1
@@ -48,9 +47,9 @@ pack() {
       -ldflags "-s -w -H=windowsgui -X main.buildChannel=${CHANNEL:-dev} -X main.buildStamp=$STAMP" -o "$out/ScrcpyDesk.exe" . )
   mkdir -p "$out/bin" "$out/Resources"
 
-  # adb 那套（app 自带 36.0.0，三个文件必须同架构配套）
+  # adb 那套：与 scrcpy 同取自本架构官方 5.0.1 包
   for f in "${ADB_FILES[@]}"; do
-    if [ -f "$ADB_VENDOR/$f" ]; then cp "$ADB_VENDOR/$f" "$out/bin/"; fi
+    cp "$vendor/$f" "$out/bin/"
   done
   # scrcpy 那套（按架构取原生包）
   for f in "${SC_FILES[@]}"; do

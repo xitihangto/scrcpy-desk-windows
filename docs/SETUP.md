@@ -11,7 +11,7 @@
 |---|---|---|
 | **Go** | **1.22+**（实测 1.27 可用） | 纯 Go 实现，**不需要 cgo / mingw / Visual Studio** |
 | Git | 任意 | |
-| scrcpy 的 Windows 二进制 | 3.3.3 | 用脚本自动下载，不用手动找 |
+| scrcpy 的 Windows 二进制 | 5.0.1（含自带 adb 37.0.1） | 用脚本自动下载，不用手动找 |
 | `go-winres` | 最新 | 只在改了图标 / 清单时需要；脚本会提示 |
 
 **不需要**：Node.js、npm、WebView2 SDK、.NET、Python。

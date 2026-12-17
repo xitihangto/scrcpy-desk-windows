@@ -160,7 +160,7 @@ VID_12D1&PID_107D
 | PnP 能看到 `ADB Interface` | ✅ Status=OK |
 | 接口类 `Class_ff&SubClass_42&Prot_01` | ✅ 标准 ADB 接口 |
 | `AdbWinApi.dll` / `AdbWinUsbApi.dll` | ✅ 齐全 |
-| adb 版本 | ✅ 官方 1.0.41 / 36.0.0 |
+| adb 版本 | ✅ 官方 1.0.41 / 37.0.1（5.0.1 包自带） |
 | adb USB 线程 | ✅ `usb_windows.cpp: Created device thread` |
 | `adb devices -l` | ❌ 永远只有无线 |
 | `DEVPKEY_Device_DriverDesc` | ❗ **WinUsb Device / Microsoft** |

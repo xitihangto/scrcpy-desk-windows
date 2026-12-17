@@ -20,19 +20,20 @@ Write-Host "== 安装 go-winres（改图标/清单时才需要）" -ForegroundCo
 # 版本固定，避免上游变更导致资源格式变化
 & go install github.com/tc-hib/go-winres@latest
 
-Write-Host "== 下载 scrcpy Windows 二进制（3.3.3）" -ForegroundColor Cyan
-$scVer = "3.3.3"
+Write-Host "== 下载 scrcpy Windows 二进制（5.0.1，含官方自带 adb）" -ForegroundColor Cyan
+$scVer = "5.0.1"
+$pkg = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "scrcpy-winarm64" } else { "scrcpy-win64" }
 $vendor = Join-Path $Root "vendor-bin"
-$target = Join-Path $vendor "scrcpy-win64\scrcpy-win64-v$scVer"
+$target = Join-Path $vendor "$pkg\$pkg-v$scVer"
 if (Test-Path $target) {
     Write-Host "   已存在，跳过"
 } else {
-    New-Item -ItemType Directory -Force -Path $vendor | Out-Null
-    $zip = Join-Path $vendor "scrcpy-win64-v$scVer.zip"
+    New-Item -ItemType Directory -Force -Path (Join-Path $vendor $pkg) | Out-Null
+    $zip = Join-Path $vendor "$pkg-v$scVer.zip"
     if (-not (Test-Path $zip)) {
-        Invoke-WebRequest -Uri "https://github.com/Genymobile/scrcpy/releases/download/v$scVer/scrcpy-win64-v$scVer.zip" -OutFile $zip
+        Invoke-WebRequest -Uri "https://github.com/Genymobile/scrcpy/releases/download/v$scVer/$pkg-v$scVer.zip" -OutFile $zip
     }
-    Expand-Archive -Path $zip -DestinationPath (Join-Path $vendor "scrcpy-win64") -Force
+    Expand-Archive -Path $zip -DestinationPath (Join-Path $vendor $pkg) -Force
     Write-Host "   完成"
 }
 
