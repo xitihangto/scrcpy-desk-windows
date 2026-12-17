@@ -1016,7 +1016,7 @@ func (m *Model) scanLAN(warmHits []string) {
 
 	ifaces := netprobe.LocalIPv4s()
 	if len(ifaces) == 0 {
-		m.logf("❌ 没有可扫描的真实局域网网卡")
+		m.debugf("[扫描] 没有可扫描的真实局域网网卡")
 		m.mu.Lock()
 		m.scan = ScanState{Phase: "没有可用的局域网"}
 		m.mu.Unlock()
@@ -1025,13 +1025,13 @@ func (m *Model) scanLAN(warmHits []string) {
 		return
 	}
 	if skipped := netprobe.Skipped(); len(skipped) > 0 {
-		m.logf("🚫 已忽略虚拟网卡：%s", strings.Join(sortStrings(skipped), ", "))
+		m.debugf("[扫描] 已忽略虚拟网卡：%s", strings.Join(sortStrings(skipped), ", "))
 	}
 	labels := make([]string, 0, len(ifaces))
 	for _, i := range ifaces {
 		labels = append(labels, fmt.Sprintf("%s.0/24（%s %s）", i.Prefix, i.Name, i.IP))
 	}
-	m.logf("🌐 网段：%s", strings.Join(labels, "、"))
+	m.debugf("[扫描] 网段：%s", strings.Join(labels, "、"))
 
 	port := 5555
 	if m.record != nil && m.record.Port != 0 {
@@ -1449,14 +1449,13 @@ func (m *Model) scanLAN(warmHits []string) {
 			m.scan.Phase = phase
 			m.mu.Unlock()
 			m.setHint(hint, "warn")
-			m.logf(tip)
-			m.logf("探测结束：0 台（扫到端口但连不上）")
+			m.debugf("[扫描] 探测结束：0 台（扫到端口但连不上）：%s", tip)
 		} else {
 			m.mu.Lock()
 			m.scan.Phase = "没发现设备"
 			m.mu.Unlock()
 			m.setHint("未检测到设备，插线或点「重新探测」", "warn")
-			m.logf("探测结束：0 台")
+			m.debugf("[扫描] 探测结束：0 台")
 		}
 		m.flush()
 		return
@@ -1464,7 +1463,7 @@ func (m *Model) scanLAN(warmHits []string) {
 	// 有 USB 兜底、但无线候选一个都连不上：照样给提示，只是不再判成"没发现设备"
 	if unreach := m.unreachableList(); len(unreach) > 0 && !hasWifi {
 		_, _, tip := m.unreachableTexts(unreach)
-		m.logf(tip)
+		m.debugf("[扫描] %s", tip)
 	}
 	// ⚠️ **按 SN 去重**（2026-12-13）：与 USB 同台的无线地址也进了 found，
 	// 直接取长度会把同一台机器算成 2 台。与 macOS 的 scanResultCount() 同构。
@@ -1504,7 +1503,6 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.mu.Lock()
 	m.devices = devs
 	m.merged = m.buildMerged(devs)
-	m.dropGraceUntil = time.Now().Add(2 * time.Second) // 上屏后 2 秒宽限期，不判掉线
 	m.scanFound = len(foundSNs)
 	m.redetecting = false
 	m.progressFilling = false

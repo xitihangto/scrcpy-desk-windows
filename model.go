@@ -487,9 +487,8 @@ type Model struct {
 	pendingUnreachable []string
 	// 上一轮的总参数快照（scanLAN 清空 presence / serialAlias 之前留底）。
 	// 只用来把「扫到端口但这一轮读不到 SN」的设备恢复成离线行 —— 见 restoreUnreachablePresence。
-	prevPresence   map[string]*DevicePresence
-	prevAlias      map[string]string
-	dropGraceUntil time.Time // 设备栏上屏后的宽限期，这段时间不判掉线
+	prevPresence map[string]*DevicePresence
+	prevAlias    map[string]string
 	// 上一帧设备栏的行状态快照：所有设备栏变化日志只在 snapshot 提交处
 	// 比较「上一帧 vs 本帧」生成，与后台 presence/pending 完全切断。
 	rowLogPrev []rowLogSnap
