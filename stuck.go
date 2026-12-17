@@ -314,7 +314,7 @@ func (m *Model) watchBlockedInit() {
 			return
 		case adb.ServerNotRunning:
 			// ⚠️ 端口已释放 = 占用进程被结束了（用户自己 taskkill，或 ③ 杀掉了）。
-			// 僵死已经解除，必须收口 + 补做初始化 —— doInit 里的 ResetServer 会把服务起起来。
+			// 僵死已经解除，必须收口 + 补做初始化 —— runDetect(true) 里的 ResetServer 会把服务起起来。
 			// （原来只认 ServerAlive，用户自己杀完进程后端口空着，永远等不到恢复，初始化就卡死。）
 			m.debugf("[闸门] 5037 已释放（占用进程已结束）→ 僵死解除，补做初始化")
 			m.markStuckRecovered(true)
@@ -336,7 +336,7 @@ func (m *Model) resumeInitAfterStuck() {
 	}
 	time.AfterFunc(3400*time.Millisecond, func() {
 		m.debugf("[闸门] 服务已恢复，补做初始化")
-		go m.doInit()
+		go m.runDetect(true)
 	})
 }
 

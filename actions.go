@@ -1507,6 +1507,9 @@ func (m *Model) scanLAN(warmHits []string) {
 			m.scan.Phase = "没发现设备"
 			m.mu.Unlock()
 			m.setHint("未检测到设备，插线或点「重新探测」", "warn")
+			// 真·无设备：收尾同一帧补可见终态日志，避免最后一行停在「正在扫描…」；
+			// 与 mac 一致，仅 all.isEmpty && unreachable 为空时输出一次。
+			m.logfForce("😐 暂未探测到设备")
 			m.debugf("[扫描] 探测结束：0 台")
 		}
 		m.flush()

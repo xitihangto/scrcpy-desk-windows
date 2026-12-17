@@ -690,30 +690,6 @@ type Model struct {
 }
 
 // NewModel 创建并加载持久化状态
-// doRedetect 是「重新探测」的唯一实现。启动初始化也直接调它，
-// 保证初始化与重新探测永远不会走成两套逻辑。
-func (m *Model) doRedetect() {
-	// 投屏期间不做重新探测：本函数会先清空 devices / presence，
-	// 而后续 scanLAN 又被 running 拦下 —— 会卡在"探测中却没扫描"的死状态。
-	// UI 已经把它置灰，这里再兜一道，防止将来新增入口时忘了。
-	m.mu.Lock()
-	isRunning := m.running
-	if isRunning {
-		m.redetectRequested = false
-	}
-	m.mu.Unlock()
-	if isRunning {
-		m.logf("⚠️ 投屏中不能重新探测，先点「停止投屏」")
-		m.debugf("[重新探测] 投屏中，忽略本次请求")
-		return
-	}
-	// 从零开始：先断开遗留的无线 adb 连接
-	m.dropStaleWireless("重新探测")
-	m.refreshDevices(false)
-	m.logf("🔍 正在扫描局域网和 USB 设备…")
-	m.scanLAN(nil)
-}
-
 func NewModel(st *store.Store, emit func(string)) *Model {
 	m := &Model{
 		st:        st,
@@ -849,17 +825,9 @@ func (m *Model) Run() {
 	go m.reviveWorker()
 	m.flush()
 
-	// 初始化直接复用「重新探测」的流程（与按钮完全一致），不再单独拼一套
-	go func() {
-		// ⚠️ 固定流程之前的**一次性健康闸门**（2026-12-16 用户定）：
-		// 别人的 server 占着 5037 且不回应 → 不开始预热与扫描，直接弹修复弹窗；
-		// 自己的 server 不健康**不拦**（预热里的 kill+start 本来就能治好它）。
-		if m.preflightForeignStuck() {
-			go m.watchBlockedInit()
-			return
-		}
-		m.doInit()
-	}()
+	// 初始化与「重新探测」统一走唯一总流程 runDetect（2026-12-17 与 mac 对齐）：
+	// 公共健康闸门、扫描入口全部复用，仅初始化预热与重新探测准备通过 initial 分支表达。
+	go m.runDetect(true)
 	t := time.NewTicker(2 * time.Second)
 	for {
 		select {
@@ -975,65 +943,118 @@ func (m *Model) Run() {
 	}
 }
 
-// doInit 启动初始化（预热 + 扫描）。闸门拦下时不会进这里，
-// 服务恢复后由 resumeInitAfterStuck 补做。
-func (m *Model) doInit() {
-	// 预热 UI 状态先设好（在 Sleep 之前），保证 WebView 首帧就是"正在预热 + 橙色渐变条"，
-	// 不会先闪 0.5~1 秒的默认蓝底空条。
+// runDetect 初始化与「重新探测」的唯一总流程入口（2026-12-17 与 mac 对齐，禁止两头各写一套）。
+//
+// 公共顺序：投屏守卫 → 自愈/健康闸门 → 进入扫描（🔍 + scanLAN）。
+// 差异只能通过 initial 分支表达：
+//   - 仅初始化：预热 UI、首帧等待 1s、清记录、ResetServer + TCP 预热排僵尸、补足 3.5s；
+//   - 仅重新探测：unpause、🔄 提示、断开旧无线、刷新设备。
+//
+// 平台固有时长（1s / 3.5s）与并发模型保持不变；任何修复都要同时检查初始化与重新探测两条路径。
+func (m *Model) runDetect(initial bool) {
+	// 投屏期间不做探测：本流程会先清空 devices / presence，
+	// 而后续 scanLAN 又被 running 拦下 —— 会卡在"探测中却没扫描"的死状态。
+	// UI 已经把它置灰，这里再兜一道，防止将来新增入口时忘了。
 	m.mu.Lock()
-	m.scan.Warmup = true
-	m.scan.Phase = "正在预热，请稍后"
-	m.scan.Redetect = true
-	m.scan.Pending = true
+	isRunning := m.running
+	if isRunning {
+		m.redetectRequested = false
+	}
 	m.mu.Unlock()
-	m.flush()
-
-	// 先等 1 秒让 WebView 完成首帧渲染，否则 255 个并发探测会和渲染抢 CPU 导致白屏
-	time.Sleep(1000 * time.Millisecond)
-	// 初始化 = 重置：清空 IP 记录与机型缓存（只保留 log）。
-	// 记录文件只应该在"多设备选择"时起作用，单设备时一概不看。
-	m.mu.Lock()
-	m.record = nil
-	m.active = ""
-	m.mu.Unlock()
-	m.st.ClearRecord() // 删磁盘上的记录，避免下次启动又读回来
-	// 初始化时强制重启 adb server：上次退出可能留下卡死的 server，
-	// 实测会导致 disconnect 卡 3 秒、connect 全部失败（两台设备都认不出来）。
-	// 重新探测时 server 是健康的，所以没这问题。
-	m.logf("🚀 启动初始化，正在启动 adb server …")
-	// 预热阶段（固定 3.5 秒）：kill + start server + TCP 扫网段排僵尸。
-	// 全程只动后台，界面就是死的"正在预热，请稍后"（橙色渐变条占位），不参与总参数。
-	warmT0 := time.Now()
-	// 启动时用"重置"：kill-server 偶尔杀不掉僵死的 server，会一直占着 5037
-	// 导致之后所有 connect 都失败（真机上表现为"扫得到却连不上"）。
-	// ⚠️ **顺序必须是「杀 → 查残留 → 强杀 → 最后起服务」**（见 ResetServer 注释）：
-	// 上一版是先起服务再强杀，等于自己把刚起的服务干掉，启动结束时一个服务都没有。
-	for _, line := range m.adb.ResetServer() {
-		m.debugf("[清理] %s", line)
-	}
-	ifaces := netprobe.LocalIPv4s()
-	prefixes := make([]string, 0, len(ifaces))
-	for _, ifc := range ifaces {
-		prefixes = append(prefixes, ifc.Prefix)
-	}
-	port := 5555
-	if m.record != nil && m.record.Port != 0 {
-		port = m.record.Port
-	}
-	warmHits := m.warmupScan(prefixes, port, false)
-	m.debugf("[预热] kill+start+TCP 用时 %.2fs，去僵尸后 %d 个候选", time.Since(warmT0).Seconds(), len(warmHits))
-
-	// 补足到 3.5 秒（异步等待，不阻塞）
-	if remain := 3.5 - time.Since(warmT0).Seconds(); remain > 0 {
-		time.Sleep(time.Duration(remain * float64(time.Second)))
+	if isRunning {
+		m.logf("⚠️ 投屏中不能重新探测，先点「停止投屏」")
+		m.debugf("[重新探测] 投屏中，忽略本次请求")
+		m.setHint("投屏中不能重新探测，先停止投屏", "warn")
+		m.flush()
+		return
 	}
 
-	// 预热 → 扫描：一次性切换
-	m.mu.Lock()
-	m.scan.Warmup = false
-	m.scan.Phase = "正在扫描，发现 0 台设备…"
-	m.mu.Unlock()
-	m.flush()
+	// ⚠️ 固定流程之前的**一次性健康闸门**（2026-12-16 用户定）：
+	// 别人的 server 占着 5037 且不回应 → 不开始预热与扫描，直接弹修复弹窗；
+	// 自己的 server 不健康**不拦**（预热里的 kill+start 本来就能治好它）。
+	// 必须放在任何 🔄/🔍 日志与状态变更之前：闸门拦下时不误报"正在扫描"。
+	if m.healingNow() {
+		m.mu.Lock()
+		m.redetectRequested = false
+		m.mu.Unlock()
+		return
+	}
+	if m.preflightForeignStuck() {
+		m.mu.Lock()
+		m.redetectRequested = false // 闸门拦下：恢复自动重连守卫，等修复后再补做
+		m.mu.Unlock()
+		go m.watchBlockedInit()
+		return
+	}
+
+	var warmHits []string
+	if initial {
+		// 预热 UI 状态先设好（在 Sleep 之前），保证 WebView 首帧就是"正在预热 + 橙色渐变条"，
+		// 不会先闪 0.5~1 秒的默认蓝底空条。
+		m.mu.Lock()
+		m.scan.Warmup = true
+		m.scan.Phase = "正在预热，请稍后"
+		m.scan.Redetect = true
+		m.scan.Pending = true
+		m.mu.Unlock()
+		m.flush()
+
+		// 先等 1 秒让 WebView 完成首帧渲染，否则 255 个并发探测会和渲染抢 CPU 导致白屏
+		time.Sleep(1000 * time.Millisecond)
+		// 初始化 = 重置：清空 IP 记录与机型缓存（只保留 log）。
+		// 记录文件只应该在"多设备选择"时起作用，单设备时一概不看。
+		m.mu.Lock()
+		m.record = nil
+		m.active = ""
+		m.mu.Unlock()
+		m.st.ClearRecord() // 删磁盘上的记录，避免下次启动又读回来
+		// 初始化时强制重启 adb server：上次退出可能留下卡死的 server，
+		// 实测会导致 disconnect 卡 3 秒、connect 全部失败（两台设备都认不出来）。
+		// 重新探测时 server 是健康的，所以没这问题。
+		m.logf("🚀 启动初始化，正在启动 adb server …")
+		// 预热阶段（固定 3.5 秒）：kill + start server + TCP 扫网段排僵尸。
+		// 全程只动后台，界面就是死的"正在预热，请稍后"（橙色渐变条占位），不参与总参数。
+		warmT0 := time.Now()
+		// 启动时用"重置"：kill-server 偶尔杀不掉僵死的 server，会一直占着 5037
+		// 导致之后所有 connect 都失败（真机上表现为"扫得到却连不上"）。
+		// ⚠️ **顺序必须是「杀 → 查残留 → 强杀 → 最后起服务」**（见 ResetServer 注释）：
+		// 上一版是先起服务再强杀，等于自己把刚起的服务干掉，启动结束时一个服务都没有。
+		for _, line := range m.adb.ResetServer() {
+			m.debugf("[清理] %s", line)
+		}
+		ifaces := netprobe.LocalIPv4s()
+		prefixes := make([]string, 0, len(ifaces))
+		for _, ifc := range ifaces {
+			prefixes = append(prefixes, ifc.Prefix)
+		}
+		port := 5555
+		if m.record != nil && m.record.Port != 0 {
+			port = m.record.Port
+		}
+		warmHits = m.warmupScan(prefixes, port, false)
+		m.debugf("[预热] kill+start+TCP 用时 %.2fs，去僵尸后 %d 个候选", time.Since(warmT0).Seconds(), len(warmHits))
+
+		// 补足到 3.5 秒（异步等待，不阻塞）
+		if remain := 3.5 - time.Since(warmT0).Seconds(); remain > 0 {
+			time.Sleep(time.Duration(remain * float64(time.Second)))
+		}
+
+		// 预热 → 扫描：一次性切换
+		m.mu.Lock()
+		m.scan.Warmup = false
+		m.scan.Phase = "正在扫描，发现 0 台设备…"
+		m.mu.Unlock()
+		m.flush()
+	} else {
+		// 仅重新探测：恢复自动探测 + 断开旧的无线连接 + 先刷新一次设备
+		m.unpause()
+		m.logf("🔄 重新探测（设备 + 局域网 + USB）…")
+		m.dropStaleWireless("重新探测")
+		m.refreshDevices(false)
+	}
+
+	// 公共扫描入口：初始化和重新探测共用 scanLAN（唯一差异是初始化复用预热候选 warmHits）
+	m.logf("🔍 正在扫描局域网和 USB 设备…")
 	m.scanLAN(warmHits)
 }
 
@@ -2144,9 +2165,9 @@ func (m *Model) Handle(raw string) string {
 			break
 		}
 		// 三合一总探测：刷新设备 + 扫描局域网（1 号卡「重新探测」按钮）
-		m.unpause()
-		m.logf("🔄 重新探测（设备 + 局域网 + USB）…")
-		go m.doRedetect()
+		// 提示日志、unpause、健康闸门都收进唯一总流程 runDetect；
+		// 闸门拦下时不误打 🔄 / 🔍，只弹修复弹窗。
+		go m.runDetect(false)
 	case "start":
 		go m.startMirror(false)
 	case "toggleLink":
