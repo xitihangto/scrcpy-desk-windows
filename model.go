@@ -18,6 +18,7 @@ import (
 	"scrcpydesk/internal/scrcpy"
 	"scrcpydesk/internal/store"
 	"scrcpydesk/internal/sysinfo"
+	"scrcpydesk/internal/usbprobe"
 )
 
 const appVersion = "0.3.3"
@@ -167,9 +168,17 @@ type DevicePresence struct {
 	Name    string
 	IsTV    bool
 
+	// ——— 两拍确认（2026-12-17 总原则 3）———
+	// USB 与 WiFi 分开 pending；第一次异常只挂起并保持在线，下一轮仍异常才提交掉线。
+	OfflinePending  bool // 整台设备本轮两条链路都没观察到，等下一轮确认
+	UsbDropPending  bool // USB 本轮不满足「总线 + adb 可见」双条件，等下一轮确认
+	WifiDropPending bool // WiFi 本轮未观察到，等下一轮确认
+
 	// ——— 交互/流程状态 ———
-	Probed   bool // 这一轮插着期间是否已探测过 WiFi
-	IsPicked bool // 用户是否已选定这台（选中状态也属于总参数）
+	Probed            bool      // 这一轮插着期间是否已探测过 WiFi
+	ProbeFailCount    int       // USB→WiFi 探测连续失败次数（2/5/10/20 秒退避用）
+	ProbeBlockedUntil time.Time // 探测失败退避截止时刻
+	IsPicked          bool      // 用户是否已选定这台（选中状态也属于总参数）
 }
 
 // seedPresence 用当前设备列表把总参数建起来（链路状态 + 已知参数），
@@ -252,6 +261,11 @@ func (m *Model) seedPresence(list []adb.Device) {
 		st.HasUSB = usbKeys[key]
 		st.HasWifi = wifiKeys[key]
 		st.IsOnline = true
+		st.OfflinePending = false
+		st.UsbDropPending = false
+		st.WifiDropPending = false
+		st.ProbeFailCount = 0
+		st.ProbeBlockedUntil = time.Time{}
 		if ip := ipByKey[key]; ip != "" {
 			st.LastIP = ip
 		}
@@ -291,6 +305,11 @@ func (m *Model) seedPresence(list []adb.Device) {
 			st.IsOnline = false
 			st.HasUSB = false
 			st.HasWifi = false
+			st.OfflinePending = false
+			st.UsbDropPending = false
+			st.WifiDropPending = false
+			st.ProbeFailCount = 0
+			st.ProbeBlockedUntil = time.Time{}
 		}
 	}
 }
@@ -582,15 +601,15 @@ type Model struct {
 	// 下次再僵死还能再提示。
 	serverStuckNotified bool
 	// ——— 僵死修复弹窗（别人的 server，2026-12-16 用户定）———
-	stuckDialogShown     bool
-	stuckPhase           string // stuck / cleaning / failed / recovered
-	stuckPID             int
-	stuckPath            string
-	stuckDetectedAt      time.Time
-	stuckRecoveredAt     time.Time
-	stuckCountdown       int
-	stuckCleanedByApp    bool // ③ 是否由 app 代执行过
-	stuckRoundDone       bool // 本轮僵死是否已弹过 / 已被用户关掉（防频繁弹起，恢复后才重置）
+	stuckDialogShown  bool
+	stuckPhase        string // stuck / cleaning / failed / recovered
+	stuckPID          int
+	stuckPath         string
+	stuckDetectedAt   time.Time
+	stuckRecoveredAt  time.Time
+	stuckCountdown    int
+	stuckCleanedByApp bool // ③ 是否由 app 代执行过
+	stuckRoundDone    bool // 本轮僵死是否已弹过 / 已被用户关掉（防频繁弹起，恢复后才重置）
 	// 端口释放后补起 adb server 失败、已把僵死标志还原过一次。
 	// ⚠️ 必须有这道闸：还原会把 stuckRoundDone 重新置真，下一轮轮询探到端口还是空的
 	//    就会**再收口一次 → 再补起 → 再失败 → 再还原**，变成每 2 秒一圈的死循环。
@@ -945,13 +964,6 @@ func (m *Model) Run() {
 				}
 			}
 
-			// adb 列表里出现**不认识**的无线地址 → 读序列号核对，对得上离线的已知设备就认领
-			//（2026-12-14 与 mac 对齐）。必须在 refreshDevices 的 C 规则过滤**之前**跑，
-			// 否则那个地址会被当成「不认识的新设备」丢掉。
-			if list, err := m.adb.Devices(); err == nil {
-				m.adoptWirelessBySN(list)
-			}
-
 			// 自愈成功后的宽限：这段时间不轮询，等无线连接重建完，避免设备栏闪「全离线」
 			m.mu.Lock()
 			inGrace := time.Now().Before(m.healGraceUntil)
@@ -960,9 +972,19 @@ func (m *Model) Run() {
 				continue
 			}
 
-			m.refreshDevices(false)
-			m.probeNewUSBFn()        // 新插的 USB：探测一次 Wi-Fi，不重试
-			m.retryOfflineWireless() // 掉线的无线设备：每轮自动重连一次
+			// 总原则 1：同一 tick 内所有 adb 子查询只算一次观察。
+			// 本周期只读一次 adb devices，adopt / 状态机 / USB 探测全部消费这一份列表，
+			// 不再各自重复调用 adb devices 形成多个观察拍。
+			list, listErr := m.adb.Devices()
+			if listErr == nil {
+				// adb 列表里出现**不认识**的无线地址 → 读序列号核对，对得上离线的已知设备就认领
+				//（2026-12-14 与 mac 对齐）。必须在 refreshDevices 的 C 规则过滤**之前**跑，
+				// 否则那个地址会被当成「不认识的新设备」丢掉。
+				m.adoptWirelessBySN(list)
+			}
+			observed := m.refreshDevicesObserved(false, list, listErr)
+			m.probeNewUSBFn(observed) // 新插的 USB：探测一次 Wi-Fi，不重试
+			m.retryOfflineWireless()  // 掉线的无线设备：每轮自动重连一次
 			// 纯 USB 设备掉线后主动扫网段找它（adb 不会凭空去连一台设备，必须有人发 connect）。
 			// 2 秒一轮、流式处理；都在线时零开销。
 			m.reviveOfflineByScan()
@@ -1153,6 +1175,382 @@ func (m *Model) isKnownSerialLocked(serial string, usb bool) bool {
 	return false
 }
 
+// applyPresenceObservationLocked 用**同一份** adb 观察列表更新总参数（总原则 1~4）。
+//
+// 规则：
+//   - 已上屏链路本轮绝不被旁路踢掉；USB 与 WiFi 分开两拍确认，首次异常只挂 pending 并保持；
+//   - 本轮新出现/恢复的链路且关键字段齐（SN + 品牌/型号/market 任一）→ 本轮锁定并清旧 pending；
+//   - USB 必须同时满足「系统 USB 总线查到 SN」+「adb 列表可见该 USB serial」才持续在线；
+//     adb 在线直接视为总线成立，握手中才补一次总线查询；adb 不可见时不再用总线单独续命；
+//   - 保持期为 UI 生成 Placeholder 记录，避免 snapshot 的离线行补齐把界面闪成离线。
+//
+// 调用方必须已持有 m.mu，且传入的 clean 已过滤模拟器并按 C 规则筛过。
+// 返回：(带占位后的设备显示列表, 需要解锁后输出的日志)。
+func (m *Model) applyPresenceObservationLocked(clean []adb.Device, inGrace bool) ([]adb.Device, []string) {
+	if m.presence == nil {
+		m.presence = map[string]*DevicePresence{}
+	}
+	if m.announcedKeys == nil {
+		m.announcedKeys = map[string]bool{}
+	}
+	oldPresence := map[string]DevicePresence{}
+	for k, v := range m.presence {
+		if v != nil {
+			oldPresence[k] = *v
+		}
+	}
+
+	type rawLink struct {
+		usb       *adb.Device
+		usbOnline bool
+		wifi      *adb.Device
+		wifiIP    string
+	}
+	rawByKey := map[string]*rawLink{}
+	seen := map[string]bool{}
+	for i := range clean {
+		d := clean[i]
+		key := m.snOf(d.Serial)
+		r := rawByKey[key]
+		if r == nil {
+			r = &rawLink{}
+			rawByKey[key] = r
+		}
+		if d.IsUSB {
+			// 总原则 4：只要 adb devices -l 能看到这个 USB serial（device / offline /
+			// authorizing / unauthorized 等）就满足「adb 可见」这一半条件。
+			cp := d
+			r.usb = &cp
+			if d.Online() {
+				r.usbOnline = true
+			}
+			seen[key] = true
+		} else if d.Online() {
+			cp := d
+			r.wifi = &cp
+			if ip := strings.SplitN(d.Serial, ":", 2)[0]; ip != "" {
+				r.wifiIP = ip
+			}
+			seen[key] = true
+		}
+	}
+
+	usbBusCache := map[string]bool{}
+	onUsbBusOnce := func(sn string) bool {
+		if sn == "" || strings.Contains(sn, ":") {
+			return false
+		}
+		if v, ok := usbBusCache[sn]; ok {
+			return v
+		}
+		v := usbprobe.HasSerial(sn)
+		usbBusCache[sn] = v
+		return v
+	}
+	dispatch := func(notices *[]string, s string) { *notices = append(*notices, s) }
+	applyUsbMiss := func(st *DevicePresence, key, reason string) {
+		if !st.HasUSB {
+			st.UsbDropPending = false
+			return
+		}
+		if st.UsbDropPending {
+			st.HasUSB = false
+			st.UsbDropPending = false
+			m.debugf("[USB状态] %s USB 连续两轮不满足在线条件（%s）→ 确认断开", key, reason)
+		} else {
+			st.UsbDropPending = true
+			m.debugf("[USB状态] %s USB 本轮不满足在线条件（%s，第 1/2 轮）→ 暂保持 USB 状态", key, reason)
+		}
+	}
+	applyWifiMiss := func(st *DevicePresence, key, reason string) {
+		if !st.HasWifi {
+			st.WifiDropPending = false
+			return
+		}
+		if st.WifiDropPending {
+			st.HasWifi = false
+			st.WifiDropPending = false
+			// 与 mac 对齐：确认无线掉线时把探测失败次数/退避一并归零，
+			// 否则下一次重新开 WiFi 探测会直接继承旧的 20 秒长退避。
+			st.Probed = false
+			st.ProbeFailCount = 0
+			st.ProbeBlockedUntil = time.Time{}
+			m.debugf("[WIFI状态] %s WiFi 连续两轮不在线（%s）→ 确认断开", key, reason)
+		} else {
+			st.WifiDropPending = true
+			m.debugf("[WIFI状态] %s WiFi 本轮不在线（%s，第 1/2 轮）→ 暂保持 WiFi 状态", key, reason)
+		}
+	}
+	identityReady := func(st *DevicePresence, key string) bool {
+		sn := st.Serial
+		if sn == "" && !strings.Contains(key, ":") {
+			sn = key
+		}
+		return sn != "" && (st.Model != "" || st.Brand != "" || st.Market != "")
+	}
+
+	for key := range seen {
+		r := rawByKey[key]
+		if r == nil {
+			continue
+		}
+		st := m.presence[key]
+		if st == nil {
+			st = &DevicePresence{}
+			m.presence[key] = st
+		}
+		if st.Serial == "" && !strings.Contains(key, ":") {
+			st.Serial = key
+		}
+		// 新出现且还没识别过：挂待识别，识别完再和设备行同帧上屏（保留既有体验）。
+		if _, existed := oldPresence[key]; !existed && st.Brand == "" && st.Market == "" {
+			if m.pendingIdentify == nil {
+				m.pendingIdentify = map[string]bool{}
+			}
+			m.pendingIdentify[key] = true
+		}
+		hadUSB, hadWifi := st.HasUSB, st.HasWifi
+		usbRaw := r.usb != nil
+		usbRawOnline := r.usbOnline
+		wifiRaw := r.wifi != nil
+		if r.wifiIP != "" {
+			st.LastIP = r.wifiIP
+		}
+		// 总原则 2：本轮新增/恢复任一路且关键字段基本齐全 → 本轮锁定，清旧 pending。
+		lockNewState := ((usbRaw && !hadUSB) || (wifiRaw && !hadWifi)) && identityReady(st, key)
+		if lockNewState {
+			st.OfflinePending = false
+			st.UsbDropPending = false
+			st.WifiDropPending = false
+		}
+
+		// ---- USB：adb 可见 AND USB 总线可见 ----
+		usbKeep := false
+		usbReason := "adb 列表无该 USB serial"
+		if usbRaw {
+			if usbRawOnline {
+				// adb 已经 state=device：直接视为总线条件成立（与 mac 对齐）
+				usbKeep = true
+			} else {
+				sn := st.Serial
+				if sn == "" && !strings.Contains(key, ":") {
+					sn = key
+				}
+				if onUsbBusOnce(sn) {
+					usbKeep = true
+				} else {
+					usbReason = "adb 握手可见但 USB 总线不在"
+				}
+			}
+		}
+		if usbKeep {
+			st.HasUSB = true
+			st.UsbDropPending = false
+		} else if st.HasUSB {
+			if lockNewState {
+				st.UsbDropPending = false
+			} else {
+				applyUsbMiss(st, key, usbReason)
+			}
+		} else {
+			st.UsbDropPending = false
+		}
+
+		// ---- WiFi：出现第一拍立即生效；消失走两拍 ----
+		if wifiRaw {
+			// 无线链路本轮在 adb 里：恢复第一拍立即生效，并清掉探测失败退避。
+			st.ProbeFailCount = 0
+			st.ProbeBlockedUntil = time.Time{}
+			st.HasWifi = true
+			st.WifiDropPending = false
+		} else if st.HasWifi {
+			if lockNewState {
+				st.WifiDropPending = false
+			} else {
+				applyWifiMiss(st, key, "adb 列表无该无线地址")
+			}
+		} else {
+			st.WifiDropPending = false
+		}
+
+		if hadWifi && !st.HasWifi {
+			st.Probed = false
+			m.debugf("[USB状态] %s 无线掉线，允许重新探测", key)
+		}
+		st.IsOnline = st.HasUSB || st.HasWifi
+		st.OfflinePending = false
+	}
+
+	// ip → SN 对照：用来把"没学到 SN 的旧 ip 记录"并到"已知 SN 的记录"上。
+	ipToSN := map[string]string{}
+	for _, st := range m.presence {
+		if st != nil && st.Serial != "" && st.LastIP != "" {
+			ipToSN[st.LastIP] = st.Serial
+		}
+	}
+	droppedDup := map[string]bool{}
+	for key, st := range m.presence {
+		if seen[key] || st == nil {
+			continue
+		}
+		// 同一台设备的「旧 ip:port key」：它的 SN 已经作为新 key 在场了 → 重复记录直接删
+		if st.Serial != "" && seen[st.Serial] {
+			delete(m.presence, key)
+			droppedDup[key] = true
+			m.debugf("[总参数] %s 是 %s 的旧地址记录，已合并删除", key, st.Serial)
+			continue
+		}
+		// 没学到 SN 但同 IP 已有已知 SN 记录 → 同一台设备，删掉旧地址记录
+		if st.Serial == "" {
+			ip := st.LastIP
+			if ip == "" && strings.Contains(key, ":") {
+				ip = strings.SplitN(key, ":", 2)[0]
+			}
+			if ip != "" {
+				if sn, ok := ipToSN[ip]; ok && sn != key {
+					delete(m.presence, key)
+					droppedDup[key] = true
+					m.debugf("[总参数] %s 与 %s 同 IP，旧地址记录已合并删除", key, sn)
+					continue
+				}
+			}
+		}
+		if !(st.IsOnline || st.HasUSB || st.HasWifi || st.OfflinePending) {
+			continue
+		}
+		// 总原则 3：整台设备本轮两条链路都没观察到（或 adb 原列表没有它）→ 也走两拍确认。
+		// 这里不再立即清在线，第一次只挂 pending + 保持状态，下一轮仍异常才提交离线。
+		if st.HasUSB {
+			applyUsbMiss(st, key, "本轮未观察到该设备")
+		}
+		if st.HasWifi {
+			applyWifiMiss(st, key, "本轮未观察到该设备")
+		}
+		st.IsOnline = st.HasUSB || st.HasWifi
+		if st.IsOnline {
+			st.OfflinePending = true
+		} else {
+			st.OfflinePending = false
+			st.Probed = false
+			delete(m.pendingIdentify, key) // 真掉线了就别再等识别，让离线行正常显示
+			m.debugf("[总参数] %s 离线 serial=%q lastIP=%q name=%q（保留行）", key, st.Serial, st.LastIP, st.Name)
+		}
+	}
+
+	// ---- 用「状态机结果」而不是原始 adb 列表生成显示层，保持期补占位 ----
+	shown := make([]adb.Device, 0, len(clean))
+	added := map[string]bool{}
+	linkTag := func(key, kind string) string { return key + "\x00" + kind }
+	for _, d := range clean {
+		key := m.snOf(d.Serial)
+		st := m.presence[key]
+		if st == nil || m.pendingIdentify[key] {
+			continue
+		}
+		if d.IsUSB {
+			if st.HasUSB && !added[linkTag(key, "usb")] {
+				shown = append(shown, d)
+				added[linkTag(key, "usb")] = true
+			}
+			continue
+		}
+		if !d.Online() {
+			continue
+		}
+		if st.HasWifi && !added[linkTag(key, "wifi")] {
+			shown = append(shown, d)
+			added[linkTag(key, "wifi")] = true
+		}
+	}
+	presenceKeys := make([]string, 0, len(m.presence))
+	for key := range m.presence {
+		presenceKeys = append(presenceKeys, key)
+	}
+	sort.Strings(presenceKeys)
+	for _, key := range presenceKeys {
+		st := m.presence[key]
+		if st == nil || m.pendingIdentify[key] {
+			continue
+		}
+		if st.HasUSB && !added[linkTag(key, "usb")] {
+			shown = append(shown, adb.Device{
+				Serial: key, State: "device", IsUSB: true, Placeholder: true,
+			})
+			added[linkTag(key, "usb")] = true
+		}
+		if st.HasWifi && !added[linkTag(key, "wifi")] {
+			serial := key
+			if !strings.Contains(key, ":") && st.LastIP != "" {
+				addr := st.LastIP + ":5555"
+				m.pinAliasLocked(key, addr)
+				if m.snOf(addr) == key {
+					serial = addr
+				}
+			}
+			shown = append(shown, adb.Device{
+				Serial: serial, State: "device", IsUSB: false, Placeholder: true,
+			})
+			added[linkTag(key, "wifi")] = true
+		}
+	}
+
+	// ---- 日志：掉线 / 切链路 / 列表加入 ----
+	var notices []string
+	for key, old := range oldPresence {
+		now := m.presence[key]
+		if now == nil {
+			// 旧地址重复记录被合并删除不是真掉线：同一台设备的 SN 可能正以别的 key 在线，
+			// 或者是本轮刚清理掉的旧 ip:port 记录，都不能报「掉线了」。
+			if droppedDup[key] {
+				continue
+			}
+			stillOnline := false
+			if old.Serial != "" {
+				for _, st := range m.presence {
+					if st != nil && st.Serial == old.Serial && st.IsOnline {
+						stillOnline = true
+						break
+					}
+				}
+			}
+			if stillOnline {
+				continue
+			}
+			if !inGrace {
+				dispatch(&notices, "📴 "+m.nameFor(key, old.Name)+" 掉线了")
+			}
+			continue
+		}
+		if old.IsOnline && !now.IsOnline {
+			if !inGrace {
+				dispatch(&notices, "📴 "+m.nameFor(key, old.Name)+" 掉线了")
+			}
+			continue
+		}
+		if old.HasWifi && !now.HasWifi && now.HasUSB {
+			dispatch(&notices, "📴 "+m.nameFor(key, now.Name)+" 的无线连接断开，已切换为 USB 有线连接")
+		} else if old.HasUSB && !now.HasUSB && now.HasWifi {
+			dispatch(&notices, "🔌 "+m.nameFor(key, now.Name)+" 的 USB 已断开，已切换为无线连接")
+		}
+	}
+	for key, now := range m.presence {
+		if now == nil || (!now.HasUSB && !now.HasWifi) || m.pendingIdentify[key] {
+			continue
+		}
+		if !m.announcedKeys[key] {
+			m.announcedKeys[key] = true
+			icon := "[[PHONE]]"
+			kind := "手机/平板"
+			if now.IsTV {
+				icon = "[[TV]]"
+				kind = "电视/盒子"
+			}
+			dispatch(&notices, icon+" 列表加入已识别设备（"+kind+"）："+m.nameFor(key, now.Name))
+		}
+	}
+	return shown, notices
+}
+
 func (m *Model) refreshDevices(first bool) {
 	m.mu.Lock()
 	paused := m.paused
@@ -1168,9 +1566,26 @@ func (m *Model) refreshDevices(first bool) {
 		return
 	}
 	list, err := m.adb.Devices()
+	m.refreshDevicesObserved(first, list, err)
+}
+
+// refreshDevicesObserved 用一份已经读到的 adb 原始列表完成一次观察周期。
+// 返回过滤后的有效观察列表（供同周期的 USB→WiFi 探测复用，保证同一 tick 只观察一次）。
+func (m *Model) refreshDevicesObserved(first bool, list []adb.Device, err error) []adb.Device {
+	m.mu.Lock()
+	paused := m.paused
+	m.mu.Unlock()
+	if paused {
+		return nil
+	}
+	if m.healingNow() {
+		m.debugf("[设备] 自愈进行中，跳过本次刷新")
+		return nil
+	}
 	if err != nil {
+		// 总原则 3：adb 读取失败不算有效观察，不计确认拍、不改任何 pending。
 		m.setHint("adb 调用失败："+err.Error(), "bad")
-		return
+		return nil
 	}
 	// 过滤模拟器 / 回环 / QEMU 用户态
 	var clean []adb.Device
@@ -1205,7 +1620,7 @@ func (m *Model) refreshDevices(first bool) {
 	// 「读的时候正常、写的时候自愈已经开始」这种在途情况的。
 	if healing, inGrace := m.healingOrGrace(); healing || inGrace {
 		m.debugf("[轮询] 自愈宽限内，丢弃本轮结果（不写设备栏）")
-		return
+		return nil
 	}
 
 	// 掉线快速探测（与 macOS 一致）：无线设备直接 TCP 探一下端口。
@@ -1349,7 +1764,6 @@ func (m *Model) refreshDevices(first bool) {
 			}
 		}
 		st.apply(kd, dn)
-		st.IsOnline = true
 		changed = true
 		// ⚠️ 识别结果**只进隐式日志**（2026-12-14 与 mac 对齐）：
 		// 判据收紧后补识别会重试，写进界面日志区就是刷屏；信息本身由「列表加入已识别设备」那一行体现。
@@ -1363,11 +1777,6 @@ func (m *Model) refreshDevices(first bool) {
 	}
 
 	m.mu.Lock()
-	// 对比旧列表：按 SN 归并后判断，避免"双在线设备重连 WiFi"被误报成发现新设备
-	beforeSNs := map[string]bool{}
-	for _, d := range m.devices {
-		beforeSNs[m.snOf(d.Serial)] = true
-	}
 	if m.debugfOn {
 		var b []string
 		for _, d := range clean {
@@ -1378,36 +1787,18 @@ func (m *Model) refreshDevices(first bool) {
 	// ⚠️ **新设备先识别、拿全信息再一起上屏**（2026-12-14 与 mac 对齐）：
 	// 识别完成前不放进设备列表，否则会先闪一个退化的型号代号、识别完再变成真名字。
 	m.releasePendingIdentifyLocked(clean)
-	shown := make([]adb.Device, 0, len(clean))
-	for _, d := range clean {
-		if m.pendingIdentify[m.snOf(d.Serial)] {
-			continue
-		}
-		shown = append(shown, d)
-	}
+	// 总原则 1~4：先按本轮唯一一份 adb 观察统一更新 presence（含两拍确认 / 新增状态锁定 /
+	// USB 双条件），再按 presence + 占位生成显示层；不再用原始列表直接覆盖。
+	inGrace := time.Now().Before(m.dropGraceUntil)
+	shown, notices := m.applyPresenceObservationLocked(clean, inGrace)
 	m.devices = m.keepRowOrder(shown)
 	m.merged = m.buildMerged(shown)
 	m.logRowSnapshotLocked()
 	// 投屏中 adb 设备列表突然变空：如实告诉用户「不是 app 主动断的，是设备那边掉了」
 	// （2026-12-14 与 mac 对齐，mac 在轮询主线程块里打这条）。
-	// ⚠️ 判据用**这一轮 adb 原始列表**（clean），不是 shown —— 待识别的设备不算在场。
+	// ⚠️ 判据用**这一轮 adb 原始列表**（clean），不是 shown —— 待识别/占位都不算真实观察。
 	if m.running && len(clean) == 0 {
-		m.logf("⚠️ 投屏中 adb 设备列表变空（USB 也掉了）—— 此时不是 app 主动断开")
-	}
-	// 目标选择：**无线优先，USB 兜底**
-	// 只要有任何一台无线在线，就把 active 指向它；
-	// 只有完全没有无线时，才用 USB 的序列号。
-	var wifiSerial, usbSerial string
-	for _, d := range clean {
-		if !d.Online() {
-			continue
-		}
-		if !d.IsUSB && wifiSerial == "" {
-			wifiSerial = d.Serial
-		}
-		if d.IsUSB && usbSerial == "" {
-			usbSerial = d.Serial
-		}
+		notices = append(notices, "⚠️ 投屏中 adb 设备列表变空（USB 也掉了）—— 此时不是 app 主动断开")
 	}
 	// 选中规则（2026-12-14 与 mac 对齐）：
 	//   ① 只认「用户最后选的那台」（userPicked，按 SN 记）+ 标记 + 在线 → 就是它，**绝不换人**
@@ -1415,15 +1806,6 @@ func (m *Model) refreshDevices(first bool) {
 	//   ③ 其余一律清空（界面显示「请选择」，启动投屏被拒）
 	//
 	// ⛔ 没有任何「找不到就退回第一台带标记的 / 退回 USB」的兜底 —— 选 A 投 B 就是这么来的。
-	// 先按 presence 刷新在线状态（原始 adb 记录）
-	// ⚠️ **握手中的 USB 设备也算在场**（2026-12-14 与 mac 对齐）：持续握手就持续在线，
-	//    不然插线那几秒会被判掉线、选择还会被取消。
-	for _, d := range m.devices {
-		key := m.snOf(d.Serial)
-		if st := m.presence[key]; st != nil {
-			st.IsOnline = d.Online() || d.Handshaking()
-		}
-	}
 	// 关键：按**合并后的设备行**统计在线数，而不是原始 adb 记录。
 	// 双在线（USB+WiFi 同一台机器）在 devices 里是两条，若按条数算会误判成"多台"，
 	// 导致唯一一台机器也不自动选中。
@@ -1498,6 +1880,9 @@ func (m *Model) refreshDevices(first bool) {
 	pickLog := m.pendingPickLog
 	m.pendingPickLog = ""
 	m.mu.Unlock()
+	for _, n := range notices {
+		m.logf("%s", n)
+	}
 	if pickLog != "" {
 		m.logf("%s", pickLog)
 	}
@@ -1522,6 +1907,7 @@ func (m *Model) refreshDevices(first bool) {
 	if first {
 		m.setHint("已就绪 · 可投屏", "ok")
 	}
+	return clean
 }
 
 // 探测期守卫（2026-12-14）：**严格照 macOS 的基准逐条对应**。

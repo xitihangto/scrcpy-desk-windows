@@ -29,6 +29,10 @@ type Device struct {
 	Model   string // adb 报的机型（ABR_AL00）
 	Product string // ABR-AL00
 	Device  string // HWABR-Q
+	// Placeholder 仅用于界面显示占位：本轮 adb 观察里暂时没有这条链路，
+	// 但设备栏处于总原则的「两拍待确认」保持期。
+	// ⛔ 任何 adb 观察 / 扫描 / 探测目标选择都必须跳过 Placeholder 记录。
+	Placeholder bool
 }
 
 // Online 是否可用
@@ -41,9 +45,9 @@ func (d Device) Online() bool { return d.State == "device" }
 // 这期间**不当掉线处理** —— 用户定：持续握手就持续在线，不做任何掉线判定。
 // ⛔ 只对 USB 生效：无线设备掉线有端口探测兜底，不能套这条。
 //
-// ⚠️ 与 macOS 的差别（2026-12-14 用户拍板）：mac 判「真拔线」靠问系统 USB 总线，
-// Windows 这一轮**先只做 adb 状态握手**，不做总线探测 —— 重新枚举那一瞬间
-// 设备整条从 adb 里消失时，win 仍会按现状判掉线。
+// 2026-12-17 总原则 4 对齐：Windows 也加入 USB 总线条件（internal/usbprobe），
+// 只有「系统 USB 总线能查到 SN」AND「adb devices -l 能看到该 USB serial」同时成立才持续在线；
+// Handshaking 只描述 adb 侧握手状态，是否保留由 model 轮询结合总线结果按两拍确认决定。
 func (d Device) Handshaking() bool {
 	return d.IsUSB && (d.State == "offline" || d.State == "authorizing" || d.State == "unauthorized")
 }
