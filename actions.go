@@ -810,6 +810,57 @@ func (m *Model) probeNewUSBFn() {
 	go m.detectUSBFor(target, ip)
 }
 
+// prefetchProbeMeta：切无线探测前若这台设备还没识别过，先用 USB 读一次机型并记入总参数。
+//
+// ⚠️ 2026-12-17 与 mac 对齐：极端时序（重新探测拿到空列表后插线瞬间开 WiFi）下，
+// 探测可能跑在识别之前，presence 里只有型号代号（ABR-AL00），
+// 结果日志会打出型号代号。tcpip 会重启手机 adbd，之后就读不到了，
+// 所以必须赶在 tcpip 之前、USB 还稳定在线时补识别。
+func (m *Model) prefetchProbeMeta(serial, ip string) {
+	oldKey := m.snOf(serial)
+	m.mu.Lock()
+	st := m.presence[oldKey]
+	need := st == nil || (st.Brand == "" && st.Market == "")
+	m.mu.Unlock()
+	if !need {
+		return
+	}
+	meta := m.fetchMeta(serial, 2*time.Second)
+	if meta.Brand == "" && meta.Model == "" && meta.Market == "" {
+		return
+	}
+	kd := store.KnownDevice{Serial: meta.SN, Brand: meta.Brand, Model: meta.Model,
+		Market: meta.Market, Android: meta.Android}
+	dn := composeDisplayName(meta.Brand, meta.Model, meta.Market, "")
+	key := oldKey
+	if meta.SNReal && meta.SN != "" {
+		m.rememberAlias(meta.SN, serial, ip)
+		key = meta.SN
+	}
+	m.mu.Lock()
+	if m.presence == nil {
+		m.presence = map[string]*DevicePresence{}
+	}
+	st = m.presence[key]
+	if st == nil {
+		st = &DevicePresence{}
+		m.presence[key] = st
+	}
+	if key != oldKey {
+		if old, ok := m.presence[oldKey]; ok && old != nil {
+			st.mergeFrom(old)
+			delete(m.presence, oldKey)
+		}
+	}
+	st.apply(kd, dn)
+	st.IsOnline = true
+	if st.LastIP == "" {
+		st.LastIP = ip
+	}
+	m.mu.Unlock()
+	m.debugf("[USB检测] %s 探测前补识别 → %s", serial, dn)
+}
+
 // detectUSBFor：tcpip → connect → 写记录（ip 由 probeNewUSBFn 传入）
 func (m *Model) detectUSBFor(serial, ip string) {
 	m.mu.Lock()
@@ -835,6 +886,9 @@ func (m *Model) detectUSBFor(serial, ip string) {
 	if !m.sameSubnet(ip) {
 		return
 	}
+
+	// 极端时序下探测可能跑在识别前：tcpip 前先补识别，结果日志才用真名
+	m.prefetchProbeMeta(serial, ip)
 
 	// ⚠️ 过程细节只进 debug.log，界面日志只留一条结果（2026-12-17 与 mac 对齐）
 	out, tcpOK := m.adb.TCPIP(serial, 5555)
