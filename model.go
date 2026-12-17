@@ -650,6 +650,12 @@ type Model struct {
 	debugfOn        bool   // 临时详细 debug
 	scanStage       string // 扫描阶段：scanning / finishing / identifying / ""（完成）
 	redetecting     bool   // 扫描期间：不 prune、不显示缓存设备、不自动重连
+	// 自动重连闸门（2026-12-17 与 mac 对齐）：
+	// 重新探测递增 reconnectEpoch 并清空 reconnectInFlight，旧重连 goroutine 每步校验代次，
+	// 代次不符立即退出；同地址在途去重，避免 2 秒轮询叠出多个 connect。
+	reconnectEpoch    uint64
+	reconnectInFlight map[string]uint64 // addr → 入队时的 epoch
+	redetectRequested bool              // 点下重新探测到 scanLAN 接管之间，禁止再排自动重连
 
 	// 「发现 N 台设备」的 N：真实计数与显示计数分离（与 macOS 一致）。
 	// 真实计数 scanDeviceCount 只增不减；显示计数 scanShownCount 按半秒一拍追上去，
@@ -692,6 +698,9 @@ func (m *Model) doRedetect() {
 	// UI 已经把它置灰，这里再兜一道，防止将来新增入口时忘了。
 	m.mu.Lock()
 	isRunning := m.running
+	if isRunning {
+		m.redetectRequested = false
+	}
 	m.mu.Unlock()
 	if isRunning {
 		m.logf("⚠️ 投屏中不能重新探测，先点「停止投屏」")
@@ -2120,6 +2129,13 @@ func (m *Model) Handle(raw string) string {
 		// 结果卡在"探测中却没有扫描"的死状态（界面 0% 不动、发现不了设备）。
 		m.mu.Lock()
 		busyRunning := m.running
+		if !busyRunning {
+			// 用户点了重新探测：立刻作废在途/待跑的自动重连（epoch 递增 + 清在途表），
+			// 到 scanLAN 接管前不再排新的重连任务（2026-12-17 与 mac 对齐）。
+			m.reconnectEpoch++
+			m.reconnectInFlight = nil
+			m.redetectRequested = true
+		}
 		m.mu.Unlock()
 		if busyRunning {
 			m.logf("⚠️ 投屏中不能重新探测，先点「停止投屏」")

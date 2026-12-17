@@ -210,7 +210,7 @@ func (m *Model) markWifiOnline(sn, addr string) {
 func (m *Model) retryOfflineWireless() {
 	m.mu.Lock()
 	if m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
-		m.scan.Running || m.scanStage == "identifying" {
+		m.scan.Running || m.scanStage == "identifying" || m.redetectRequested {
 		m.mu.Unlock()
 		return
 	}
@@ -228,23 +228,53 @@ func (m *Model) retryOfflineWireless() {
 	}
 	type target struct{ addr, sn string }
 	var addrs []target
+	epoch := m.reconnectEpoch
+	if m.reconnectInFlight == nil {
+		m.reconnectInFlight = map[string]uint64{}
+	}
 	for key, st := range m.presence {
 		// 与 mac 对齐：离线待确认期间（OfflinePending）也尝试重连，
 		// 下一轮若恢复就能第一时间把状态保持回来。
 		if st != nil && (!st.IsOnline || st.OfflinePending) && st.LastIP != "" {
+			addr := st.LastIP + ":5555"
+			// 同地址在途去重：2 秒轮询 × 1.5 秒 connect 超时不再叠出一堆 goroutine。
+			// 用户点重新探测会递增 epoch 并清空在途表。
+			if prev, ok := m.reconnectInFlight[addr]; ok && prev == epoch {
+				continue
+			}
 			sn := st.Serial
 			if sn == "" {
 				sn = key
 			}
-			addrs = append(addrs, target{st.LastIP + ":5555", sn})
+			addrs = append(addrs, target{addr, sn})
 		}
+	}
+	for _, t := range addrs {
+		m.reconnectInFlight[t.addr] = epoch
 	}
 	m.mu.Unlock()
 	for _, t := range addrs {
 		m.debugf("[自动重连] 尝试 %s（期望 SN %s）", t.addr, t.sn)
-		go func(a, expected string) {
+		go func(a, expected string, ep uint64) {
+			defer func() {
+				m.mu.Lock()
+				if cur, ok := m.reconnectInFlight[a]; ok && cur == ep {
+					delete(m.reconnectInFlight, a)
+				}
+				m.mu.Unlock()
+			}()
+			// 已点重新探测（epoch 变了）：旧任务直接作废，不跑任何 adb 命令/状态变更。
+			if !m.reconnectEpochValid(ep) {
+				return
+			}
 			if !m.adb.ConnectTimeout(a, 1500*time.Millisecond) {
+				if !m.reconnectEpochValid(ep) {
+					return
+				}
 				m.debugf("[自动重连] %s 失败", a)
+				return
+			}
+			if !m.reconnectEpochValid(ep) {
 				return
 			}
 			// 连上了先核对 SN：对不上说明这个 IP 已经归别的设备，必须忽略它。
@@ -254,11 +284,17 @@ func (m *Model) retryOfflineWireless() {
 			// 电视/盒子的 adb 时好时坏（connect 成功但 getprop 返回空），
 			// 实测被这一条连续误判 12 次、反复踢下线 —— 越帮越忙。
 			meta := m.adb.FetchMetaTimeout(a, 1800*time.Millisecond)
+			if !m.reconnectEpochValid(ep) {
+				return
+			}
 			if !meta.SNReal {
 				m.debugf("[自动重连] %s 连上了但读不到 SN，本轮不核对（保留原映射，不断开）", a)
 				return
 			}
 			if meta.SN != expected {
+				if !m.reconnectEpochValid(ep) {
+					return
+				}
 				m.debugf("[自动重连] %s 的 SN 变成了 %s（原为 %s），IP 已被别的设备占用，忽略", a, meta.SN, expected)
 				m.mu.Lock()
 				delete(m.serialAlias, a)
@@ -266,14 +302,27 @@ func (m *Model) retryOfflineWireless() {
 				m.adb.Disconnect(a)
 				return
 			}
+			if !m.reconnectEpochValid(ep) {
+				return
+			}
 			m.debugf("[自动重连] %s 成功，SN 核对通过", a)
 			// 2026-12-14 与 mac 对齐：连上并核对通过后**当场**固化映射 + 标回在线，
 			// 不能再干等下一轮轮询 —— 映射没固化时下一轮认的是地址，序列号那条永远离线，
 			// 结果就是每秒重连一次空转。
 			m.pinAlias(meta.SN, a)
+			if !m.reconnectEpochValid(ep) {
+				return
+			}
 			m.markWifiOnline(meta.SN, a)
-		}(t.addr, t.sn)
+		}(t.addr, t.sn, epoch)
 	}
+}
+
+// reconnectEpochValid 自动重连任务代次校验（与 mac 对齐）。
+func (m *Model) reconnectEpochValid(epoch uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.reconnectEpoch == epoch
 }
 
 // adoptWirelessBySN adb 列表里出现**不认识**的无线地址 → 读一次序列号核对，
@@ -956,12 +1005,14 @@ func (m *Model) warmupScan(prefixes []string, port int, report bool) []string {
 func (m *Model) scanLAN(warmHits []string) {
 	m.mu.Lock()
 	if m.running {
+		m.redetectRequested = false
 		m.mu.Unlock()
 		m.logf("⏸ 投屏进行中，禁止扫描（会干扰正在用的传输）")
 		m.flush()
 		return
 	}
 	if m.scan.Running {
+		m.redetectRequested = false
 		m.mu.Unlock()
 		return
 	}
@@ -971,6 +1022,7 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.scanStartAt = time.Now()
 	// 进探测态：清空设备列表、禁止 prune/自动重连（与 macOS 一致）
 	m.redetecting = true
+	m.redetectRequested = false // scanLAN 已接管：此后由 redetecting 挡住自动重连
 	m.progressFilling = false
 	m.devices = nil
 	// 清空之前先留个底：识别失败的地址（扫到端口但读不到 SN）不能因此从设备栏消失，
