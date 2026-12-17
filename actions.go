@@ -759,9 +759,8 @@ func (m *Model) usbProbeFailed(serial, name, ip, reason string, notify bool) {
 		return
 	}
 	if notify && first {
-		m.setHint("切无线失败，可继续用 USB 投屏", "warn")
 		m.debugf("[连接] connect %s 失败（%s），保持 USB 有线", ip, reason)
-		m.logf("⚠️ %s 无线连接失败（%s），继续用 USB 有线", name, ip)
+		// 探测失败告警也只进 debug.log，不进显式日志（显式日志只认设备栏上屏变化）
 		return
 	}
 	m.debugf("[USB检测] %s 探测失败（%s，连续第 %d 次），%.0fs 后重试", key, reason, count, wait.Seconds())
