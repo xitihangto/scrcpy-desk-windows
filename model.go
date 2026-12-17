@@ -224,9 +224,6 @@ func (m *Model) seedPresence(list []adb.Device) {
 	if m.presence == nil {
 		m.presence = map[string]*DevicePresence{}
 	}
-	if m.announcedKeys == nil {
-		m.announcedKeys = map[string]bool{}
-	}
 	usbKeys := map[string]bool{}
 	wifiKeys := map[string]bool{}
 	ipByKey := map[string]string{}
@@ -252,7 +249,6 @@ func (m *Model) seedPresence(list []adb.Device) {
 		seen[key] = true
 	}
 	for key := range seen {
-		isNew := !m.announcedKeys[key] // 只看"这一轮报过没"，与 presence 是否存在无关
 		st := m.presence[key]
 		if st == nil {
 			st = &DevicePresence{}
@@ -285,18 +281,6 @@ func (m *Model) seedPresence(list []adb.Device) {
 			if !named {
 				st.Name = m.displayNameFromKey(key, store.KnownDevice{})
 			}
-		}
-		if isNew {
-			m.announcedKeys[key] = true
-			icon := "[[PHONE]]"
-			kind := "手机/平板"
-			if st.IsTV {
-				icon = "[[TV]]"
-				kind = "电视/盒子"
-			}
-			// 先暂存，调用方解锁后统一输出（logf 不能持锁调用）
-			m.pendingPresenceLogs = append(m.pendingPresenceLogs,
-				icon+" 列表加入已识别设备（"+kind+"）："+st.Name)
 		}
 	}
 	// 掉线的不删行，只标离线（设备栏只增不减）
@@ -403,17 +387,6 @@ func (m *Model) displayNameFromKey(key string, kd store.KnownDevice) string {
 	return composeDisplayName(kd.Brand, kd.Model, kd.Market, key)
 }
 
-// flushPresenceLogs 把 seedPresence 暂存的日志输出（必须在释放锁之后调用）
-func (m *Model) flushPresenceLogs() {
-	m.mu.Lock()
-	logs := m.pendingPresenceLogs
-	m.pendingPresenceLogs = nil
-	m.mu.Unlock()
-	for _, l := range logs {
-		m.logf("%s", l)
-	}
-}
-
 // apply 把一份识别结果整块灌进来（一次性写完，避免"分批写入→界面先看到半截"）
 func (st *DevicePresence) apply(kd store.KnownDevice, displayName string) {
 	if kd.Serial != "" {
@@ -516,8 +489,10 @@ type Model struct {
 	// 只用来把「扫到端口但这一轮读不到 SN」的设备恢复成离线行 —— 见 restoreUnreachablePresence。
 	prevPresence   map[string]*DevicePresence
 	prevAlias      map[string]string
-	announcedKeys  map[string]bool // 本轮已打过「列表加入」的设备 key
-	dropGraceUntil time.Time       // 设备栏上屏后的宽限期，这段时间不判掉线
+	dropGraceUntil time.Time // 设备栏上屏后的宽限期，这段时间不判掉线
+	// 上一帧设备栏的行状态快照：所有设备栏变化日志只在 snapshot 提交处
+	// 比较「上一帧 vs 本帧」生成，与后台 presence/pending 完全切断。
+	rowLogPrev []rowLogSnap
 	// —— 编码兜底（2026-12-16 用户定，与 mac 逐条对齐）——
 	// 本轮投屏（从点「启动投屏」起，含自动换编码重试）里**已经失败过**的编码档。
 	// 换档时排除它们 —— 设备可能「清单里列了但实际不可用」，不排除就会无限重试同一个。
@@ -541,9 +516,8 @@ type Model struct {
 	// ⚠️ 原来这里是硬编码的「3.3.3」，升到 5.0.1 后就过期了 —— 改成实探。
 	scrcpyVer string
 
-	lastErrorWasCodec   bool     // 最近一条错误是否来自编码器创建失败
-	pendingPresenceLogs []string // seedPresence 暂存的日志，解锁后统一输出
-	pendingPickLog      string   // reconcileUserPickLocked 暂存的日志，解锁后统一输出
+	lastErrorWasCodec bool   // 最近一条错误是否来自编码器创建失败
+	pendingPickLog    string // reconcileUserPickLocked 暂存的日志，解锁后统一输出
 
 	// ——— 补识别的重试封顶（2026-12-14 与 mac 对齐）———
 	// 判「有没有识别过」只认品牌 / 市场名（⛔ 不能认 Name：seedPresence 会先塞一个退化的型号代号，
@@ -1185,13 +1159,10 @@ func (m *Model) isKnownSerialLocked(serial string, usb bool) bool {
 //   - 保持期为 UI 生成 Placeholder 记录，避免 snapshot 的离线行补齐把界面闪成离线。
 //
 // 调用方必须已持有 m.mu，且传入的 clean 已过滤模拟器并按 C 规则筛过。
-// 返回：(带占位后的设备显示列表, 需要解锁后输出的日志)。
-func (m *Model) applyPresenceObservationLocked(clean []adb.Device, inGrace bool) ([]adb.Device, []string) {
+// 返回带占位后的设备显示列表（设备栏日志统一在 snapshot 处按上屏行差异生成）。
+func (m *Model) applyPresenceObservationLocked(clean []adb.Device) []adb.Device {
 	if m.presence == nil {
 		m.presence = map[string]*DevicePresence{}
-	}
-	if m.announcedKeys == nil {
-		m.announcedKeys = map[string]bool{}
 	}
 	oldPresence := map[string]DevicePresence{}
 	for k, v := range m.presence {
@@ -1247,7 +1218,6 @@ func (m *Model) applyPresenceObservationLocked(clean []adb.Device, inGrace bool)
 		usbBusCache[sn] = v
 		return v
 	}
-	dispatch := func(notices *[]string, s string) { *notices = append(*notices, s) }
 	applyUsbMiss := func(st *DevicePresence, key, reason string) {
 		if !st.HasUSB {
 			st.UsbDropPending = false
@@ -1388,7 +1358,6 @@ func (m *Model) applyPresenceObservationLocked(clean []adb.Device, inGrace bool)
 			ipToSN[st.LastIP] = st.Serial
 		}
 	}
-	droppedDup := map[string]bool{}
 	for key, st := range m.presence {
 		if seen[key] || st == nil {
 			continue
@@ -1396,7 +1365,6 @@ func (m *Model) applyPresenceObservationLocked(clean []adb.Device, inGrace bool)
 		// 同一台设备的「旧 ip:port key」：它的 SN 已经作为新 key 在场了 → 重复记录直接删
 		if st.Serial != "" && seen[st.Serial] {
 			delete(m.presence, key)
-			droppedDup[key] = true
 			m.debugf("[总参数] %s 是 %s 的旧地址记录，已合并删除", key, st.Serial)
 			continue
 		}
@@ -1409,7 +1377,6 @@ func (m *Model) applyPresenceObservationLocked(clean []adb.Device, inGrace bool)
 			if ip != "" {
 				if sn, ok := ipToSN[ip]; ok && sn != key {
 					delete(m.presence, key)
-					droppedDup[key] = true
 					m.debugf("[总参数] %s 与 %s 同 IP，旧地址记录已合并删除", key, sn)
 					continue
 				}
@@ -1494,61 +1461,9 @@ func (m *Model) applyPresenceObservationLocked(clean []adb.Device, inGrace bool)
 		}
 	}
 
-	// ---- 日志：掉线 / 切链路 / 列表加入 ----
-	var notices []string
-	for key, old := range oldPresence {
-		now := m.presence[key]
-		if now == nil {
-			// 旧地址重复记录被合并删除不是真掉线：同一台设备的 SN 可能正以别的 key 在线，
-			// 或者是本轮刚清理掉的旧 ip:port 记录，都不能报「掉线了」。
-			if droppedDup[key] {
-				continue
-			}
-			stillOnline := false
-			if old.Serial != "" {
-				for _, st := range m.presence {
-					if st != nil && st.Serial == old.Serial && st.IsOnline {
-						stillOnline = true
-						break
-					}
-				}
-			}
-			if stillOnline {
-				continue
-			}
-			if !inGrace {
-				dispatch(&notices, "📴 "+m.nameFor(key, old.Name)+" 掉线了")
-			}
-			continue
-		}
-		if old.IsOnline && !now.IsOnline {
-			if !inGrace {
-				dispatch(&notices, "📴 "+m.nameFor(key, old.Name)+" 掉线了")
-			}
-			continue
-		}
-		if old.HasWifi && !now.HasWifi && now.HasUSB {
-			dispatch(&notices, "📴 "+m.nameFor(key, now.Name)+" 的无线连接断开，已切换为 USB 有线连接")
-		} else if old.HasUSB && !now.HasUSB && now.HasWifi {
-			dispatch(&notices, "🔌 "+m.nameFor(key, now.Name)+" 的 USB 已断开，已切换为无线连接")
-		}
-	}
-	for key, now := range m.presence {
-		if now == nil || (!now.HasUSB && !now.HasWifi) || m.pendingIdentify[key] {
-			continue
-		}
-		if !m.announcedKeys[key] {
-			m.announcedKeys[key] = true
-			icon := "[[PHONE]]"
-			kind := "手机/平板"
-			if now.IsTV {
-				icon = "[[TV]]"
-				kind = "电视/盒子"
-			}
-			dispatch(&notices, icon+" 列表加入已识别设备（"+kind+"）："+m.nameFor(key, now.Name))
-		}
-	}
-	return shown, notices
+	// 设备栏变化日志不在这里生成：统一由 snapshot 比较上一帧/本帧设备行产生，
+	// 保证日志只认上屏状态并与设备栏严格同帧。
+	return shown
 }
 
 func (m *Model) refreshDevices(first bool) {
@@ -1789,17 +1704,10 @@ func (m *Model) refreshDevicesObserved(first bool, list []adb.Device, err error)
 	m.releasePendingIdentifyLocked(clean)
 	// 总原则 1~4：先按本轮唯一一份 adb 观察统一更新 presence（含两拍确认 / 新增状态锁定 /
 	// USB 双条件），再按 presence + 占位生成显示层；不再用原始列表直接覆盖。
-	inGrace := time.Now().Before(m.dropGraceUntil)
-	shown, notices := m.applyPresenceObservationLocked(clean, inGrace)
+	shown := m.applyPresenceObservationLocked(clean)
 	m.devices = m.keepRowOrder(shown)
 	m.merged = m.buildMerged(shown)
 	m.logRowSnapshotLocked()
-	// 投屏中 adb 设备列表突然变空：如实告诉用户「不是 app 主动断的，是设备那边掉了」
-	// （2026-12-14 与 mac 对齐，mac 在轮询主线程块里打这条）。
-	// ⚠️ 判据用**这一轮 adb 原始列表**（clean），不是 shown —— 待识别/占位都不算真实观察。
-	if m.running && len(clean) == 0 {
-		notices = append(notices, "⚠️ 投屏中 adb 设备列表变空（USB 也掉了）—— 此时不是 app 主动断开")
-	}
 	// 选中规则（2026-12-14 与 mac 对齐）：
 	//   ① 只认「用户最后选的那台」（userPicked，按 SN 记）+ 标记 + 在线 → 就是它，**绝不换人**
 	//   ② 没有手选、且只有一台在线 → 自动选它（不写标记，只顺手清残留）
@@ -1880,14 +1788,9 @@ func (m *Model) refreshDevicesObserved(first bool, list []adb.Device, err error)
 	pickLog := m.pendingPickLog
 	m.pendingPickLog = ""
 	m.mu.Unlock()
-	for _, n := range notices {
-		m.logf("%s", n)
-	}
 	if pickLog != "" {
 		m.logf("%s", pickLog)
 	}
-	// 放行上屏时暂存的「列表加入」日志（与设备行同一帧出）
-	m.flushPresenceLogs()
 	_ = running
 
 	// ⛔ 2026-12-14 用户定：**投屏中链路变化不再自动重启投屏**（原为旧 agent 残留）。
@@ -2427,6 +2330,7 @@ func (m *Model) resetAll() {
 	// 重置 = 一切归零，僵死快照也作废（2026-12-14 用户定）
 	m.invalidateStuckPickLocked("重置 App")
 	m.devices = nil
+	m.rowLogPrev = nil                        // 设备栏变化日志基线归零：重置清屏不算离线
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空，否则新设备会被当成"已存在"
 	m.rowOrder = map[string]int{}             // 行序记忆也归零（重置 = 从零开始）
 	m.rowOrderNext = 0
@@ -2522,7 +2426,6 @@ func (m *Model) setHWND(h unsafe.Pointer) {
 
 func (m *Model) snapshot() Snapshot {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	// ---- 1 号卡：系统信息（2026-12-15 用户定的文案大洗盘，与 mac 对齐）----
 	// 四行恒定，不随选没选设备跳变。
@@ -2838,6 +2741,10 @@ func (m *Model) snapshot() Snapshot {
 		})
 	}
 
+	// ---- 设备栏变化日志：只认上屏行差异，与设备栏严格同帧 ----
+	// 在最终 rows 排序后、构造 Snapshot 前生成，日志直接进同一帧 Snapshot.Log。
+	rowLogs := m.syncDeviceRowLogsLocked(rows)
+
 	// ---- 局域网分组：纯无线设备列表（在线优先） ----
 	var lanRows []LanRow
 	for _, r := range m.merged {
@@ -2869,7 +2776,7 @@ func (m *Model) snapshot() Snapshot {
 		lanRows = append(lanRows, lr)
 	}
 
-	return Snapshot{
+	snap := Snapshot{
 		Version: appVersion,
 		Scrcpy:  m.scrcpyVer,
 		Status:  st,
@@ -2909,6 +2816,12 @@ func (m *Model) snapshot() Snapshot {
 			RecoveredAt:  m.stuckRecoveredAt.Format("15:04"),
 		},
 	}
+	m.mu.Unlock()
+	// 持久化放到锁外，避免持锁去拿文件锁
+	for _, line := range rowLogs {
+		m.st.Log(line)
+	}
+	return snap
 }
 
 // wifiCount 在线无线设备数（=有 wifi 且 online 的行数）

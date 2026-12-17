@@ -25,10 +25,10 @@ import (
 // nameFor 按 SN 实时取显示名：优先总参数 presence 里的 market，其次 brand+model。
 // 结果会剔除方括号——前端用 [[TV]] / [[PHONE]] 做图标占位，名字里带方括号会被误判。
 // releasePendingIdentifyLocked 放行「待识别」的新设备：识别完（或识别失败）就和设备行
-// **同一帧**一起上屏，并把「列表加入已识别设备」日志排进同一帧（2026-12-14 与 mac 对齐）。
+// **同一帧**一起上屏（「列表加入」日志统一由 snapshot 的上屏行差异生成，不在这里打）。
 // 这一轮不在线（还在握手）的先不放，等它真正在线、被识别过再说。
 //
-// 调用方必须已持有 m.mu；日志暂存进 pendingPresenceLogs，解锁后由 flushPresenceLogs 输出。
+// 调用方必须已持有 m.mu。
 func (m *Model) releasePendingIdentifyLocked(list []adb.Device) {
 	if len(m.pendingIdentify) == 0 {
 		return
@@ -44,24 +44,12 @@ func (m *Model) releasePendingIdentifyLocked(list []adb.Device) {
 			continue
 		}
 		delete(m.pendingIdentify, key)
-		if m.announcedKeys == nil {
-			m.announcedKeys = map[string]bool{}
-		}
-		m.announcedKeys[key] = true
 		st := m.presence[key]
-		icon := "[[PHONE]]"
-		kind := "手机/平板"
 		fallback := key
 		if st != nil {
-			if st.IsTV {
-				icon = "[[TV]]"
-				kind = "电视/盒子"
-			}
 			fallback = st.Name
 		}
 		name := m.nameFor(key, fallback)
-		m.pendingPresenceLogs = append(m.pendingPresenceLogs,
-			icon+" 列表加入已识别设备（"+kind+"）："+name)
 		m.debugf("[上屏] %s 识别完成，放行上屏：%s", key, name)
 	}
 }
@@ -844,8 +832,8 @@ func (m *Model) detectUSBFor(serial, ip string) {
 			m.debugf("[连接] %s connect 成功但 adb 尚未进入 device，仍标无线已连接", addr)
 		}
 		m.setHint("无线已连接，可以拔线了 · "+displayAddr(addr), "ok")
-		m.debugf("[连接] 已切到无线 %s", addr)
-		m.logf("📶 %s 已切到无线：%s", name, ip)
+		m.debugf("[连接] 无线已连接 %s", addr)
+		// 可见日志不在这里直接打：设备栏行变化后由 snapshot 同帧输出「检测到 ... 的 Wi-Fi 已连接」
 		// 2026-12-14 与 mac 对齐：切无线成功后必须固化「地址 → SN」并标在线，
 		// 否则下一轮轮询会用地址当身份新建空记录 → 名字退化成型号代号、多出一行。
 		// SN 用的是这台 USB 设备自己的序列号（serial 参数），不是由 IP 反查。
@@ -1004,10 +992,10 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.pendingIdentify = map[string]bool{} // 待识别的新设备也归零：重新探测 = 一切重来
 	m.lastReviveScanAt = time.Time{}
 	m.lastReviveOrphanKey = ""
-	m.pendingUnreachable = nil          // 本轮「扫到端口但连不上」的地址重新收集
-	m.announcedKeys = map[string]bool{} // 本轮已报集合一起清空
-	m.active = ""                       // 1 号卡也清空，扫描期间显示默认状态
-	m.userPicked = ""                   // 「最后选的那台」跟着清：标记已随总参数一起没了
+	m.pendingUnreachable = nil // 本轮「扫到端口但连不上」的地址重新收集
+	m.rowLogPrev = nil         // 设备栏变化日志基线归零：探测阶段视作 0 行
+	m.active = ""              // 1 号卡也清空，扫描期间显示默认状态
+	m.userPicked = ""          // 「最后选的那台」跟着清：标记已随总参数一起没了
 	// 重新探测 = 一切重来，僵死快照也作废（2026-12-14 用户定）
 	m.invalidateStuckPickLocked("重新探测")
 	m.merged = nil
@@ -1221,7 +1209,8 @@ func (m *Model) scanLAN(warmHits []string) {
 			lived = append(lived, devInfo{serial: addr, isUSB: false, meta: store.KnownDevice{
 				Serial: sn, Brand: meta.Brand, Model: meta.Model, Market: meta.Market,
 				Android: meta.Android, LastIP: ip, IsTV: meta.IsTV}})
-			m.logf("🔗 %s 与 USB 是同一台设备（SN %s），已合并", displayAddr(addr), sn)
+			// 「与 USB 是同一台设备，已合并」不进显式日志（已有 debugf 记录），
+			// 显式日志只认设备栏上屏变化。
 		case sn != "" && wifiSNs[sn]:
 			m.debugf("[识别] %s 的 SN %s 在扫描阶段已确认过，跳过", addr, sn)
 		default:
@@ -1351,14 +1340,7 @@ func (m *Model) scanLAN(warmHits []string) {
 		m.flush()
 	}
 	identifyStart := time.Now()
-	for _, addr := range targets {
-		found = append(found, addr)
-		kind := "device"
-		if !strings.Contains(addr, ":") {
-			kind = "usb"
-		}
-		m.logf("→ %s（%s）", m.displayName(adb.Device{Serial: addr, State: "device"}), kind)
-	}
+	found = append(found, targets...)
 
 	// 快判据没认出电视的，趁"正在识别"这段补查一次 features（命中任一条即判定电视）
 	tvStart := time.Now()
@@ -1529,7 +1511,6 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.progressFilling = false
 	m.scanStage = ""
 	m.mu.Unlock()
-	m.flushPresenceLogs()
 	// 扫描结果为准：不再 refreshDevices，否则 adb 里的残留 transport 会把
 	// 刚扫描为空的结果又填回来（"幽灵设备"）。设备列表已由识别阶段写入。
 	m.flush()
