@@ -33,6 +33,9 @@ const ICON_USB = `<svg width="12" height="12" viewBox="0 0 88.784 88.784" fill="
 const ICON_WIFI = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#5C6BF2" stroke-width="2.2" stroke-linecap="round"><path d="M3 9a16 16 0 0 1 18 0"/><path d="M6.5 12.5a11 11 0 0 1 11 0"/><path d="M10 16a6 6 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1.2" fill="#5C6BF2" stroke="none"/></svg>`;
 const ICON_WIFI_WHITE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"><path d="M3 9a16 16 0 0 1 18 0"/><path d="M6.5 12.5a11 11 0 0 1 11 0"/><path d="M10 16a6 6 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1.2" fill="#FFFFFF" stroke="none"/></svg>`;
 // 透明占位图标：与 ICON_WIFI 同尺寸，用来撑住行高（不可见）
+// 投屏方式开关专用（currentColor：选中侧保留原色，未选中侧由 CSS 置 85% 白 —— 2026-12-18 与 mac 对齐）
+const ICON_USB_SW = ICON_USB.replace('fill="#EB9933"', 'fill="currentColor"');
+const ICON_WIFI_SW = ICON_WIFI.split('#5C6BF2').join('currentColor');
 const ICON_WIFI_TRANSPARENT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="transparent" stroke-width="2.2" style="visibility:hidden"><path d="M3 9a16 16 0 0 1 18 0"/><path d="M6.5 12.5a11 11 0 0 1 11 0"/><path d="M10 16a6 6 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1.2" fill="transparent" stroke="none"/></svg>`;
 const ICON_USB_LIGHT = `<svg width="12" height="12" viewBox="0 0 88.784 88.784" fill="#FFFFFF" xmlns="http://www.w3.org/2000/svg" style="flex:0 0 auto"><path d="M58.74,0H30.027v26.033H58.74C58.74,26.033,58.74,0,58.74,0z M40.173,17.497h-6.281v-6.281h6.281 V17.497z M54.875,17.497h-6.277v-6.281h6.277V17.497z M65.436,28.931c-0.204,0.612-1.027,1.045-2.434,1.045H25.846c-1.525,0-2.412-0.497-2.498-1.199 c-0.104,0.39-0.168,0.841-0.168,1.396v28.684c0,4.556,3.819,8.285,8.482,8.285h25.442c4.663,0,8.478-3.729,8.478-8.285V30.173 C65.59,29.679,65.518,29.293,65.436,28.931z M47.108,74.182h5.075c1.432,0,2.609-1.17,2.609-2.605v-1.843c0-0.136-0.064-0.251-0.075-0.379 h-20.65c-0.025,0.129-0.075,0.247-0.075,0.379v1.843c0,1.428,1.163,2.605,2.602,2.605h5.264c0.161,1.406,0.784,4.32,3.189,7.233 c4.03,4.885,10.944,7.369,20.557,7.369v-5.2C50.372,83.58,47.602,76.659,47.108,74.182z"/></svg>`;
 // 设备类别小图标：显示器（电视） / 手机（其余）
@@ -103,8 +106,8 @@ function renderLink(s) {
         <span class="spacer"></span>
         <div class="link-switch" id="linkSwitch">
           <div class="link-knob"></div>
-          <span class="link-ico usb">${ICON_USB}</span>
-          <span class="link-ico wifi">${ICON_WIFI}</span>
+          <span class="link-ico usb">${ICON_USB_SW}</span>
+          <span class="link-ico wifi">${ICON_WIFI_SW}</span>
         </div></div>
       <div id="linkRow2Host"></div>
       <div id="linkRow3Host"></div>`;

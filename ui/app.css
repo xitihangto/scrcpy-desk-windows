@@ -809,6 +809,12 @@ body::before {
 }
 .link-ico.usb  { left: 50%; margin-left: -18px; }   /* 圆心 -12 再减半个图标 6 */
 .link-ico.wifi { left: 50%; margin-left: 6px; }     /* 圆心 +12 再减半个图标 6 */
+/* 2026-12-18 用户定（与 mac 对齐）：选中侧图标保留原色，未选中侧用 85% 白 */
+.link-ico { transition: color .2s ease, opacity .2s ease; }
+.link-ico.usb  { color: #EB9933; }
+.link-ico.wifi { color: #5C6BF2; }
+.link-switch.usb  .link-ico.wifi { color: #fff; opacity: .85; }
+.link-switch.wifi .link-ico.usb  { color: #fff; opacity: .85; }
 
 /* 「无法切换」提示条：贴在**右侧吸顶栏的左侧**、上下居中、左边距 12px
    （2026-12-15 用户定）。⛔ 别放到整个 app 顶部 —— 那样会压住标题栏。 */
