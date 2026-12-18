@@ -11,6 +11,52 @@ import (
 
 func joinPath(parts ...string) string { return filepath.Join(parts...) }
 
+// ---- 单实例（与 macOS 对齐：macOS 的 app 天然只能跑一个）----
+//
+// 用会话级命名互斥量：同一登录会话里只允许一个 ScrcpyDesk 实例。
+// 已有实例在跑时不弹任何窗，直接把它的窗口提到前台然后退出。
+// 失败（比如 CreateMutex 本身出错）时放行，宁可多开也别让人打不开。
+var singleInstanceMutex syscall.Handle
+
+func ensureSingleInstance() bool {
+	kernel32 := syscall.NewLazyDLL("kernel32.dll")
+	createMutex := kernel32.NewProc("CreateMutexW")
+	const ERROR_ALREADY_EXISTS = 183
+	name, _ := syscall.UTF16PtrFromString(`Local\ScrcpyDesk-SingleInstance`)
+	h, _, err := createMutex.Call(0, 0, uintptr(unsafe.Pointer(name)))
+	if h == 0 {
+		return true
+	}
+	// 句柄要一直留着（进程活着互斥量就存在），所以存到包级变量
+	singleInstanceMutex = syscall.Handle(h)
+	if errno, ok := err.(syscall.Errno); ok && errno == ERROR_ALREADY_EXISTS {
+		bringExistingWindowToFront()
+		return false
+	}
+	return true
+}
+
+// bringExistingWindowToFront 找到已有实例的主窗口（标题固定为 "Scrcpy Desk"）：
+// 最小化先还原，再提到前台。找不到（比如浏览器兜底模式）就什么都不做。
+func bringExistingWindowToFront() {
+	user32 := syscall.NewLazyDLL("user32.dll")
+	findWindow := user32.NewProc("FindWindowW")
+	isIconic := user32.NewProc("IsIconic")
+	showWindow := user32.NewProc("ShowWindow")
+	setForeground := user32.NewProc("SetForegroundWindow")
+
+	title, _ := syscall.UTF16PtrFromString("Scrcpy Desk")
+	hwnd, _, _ := findWindow.Call(0, uintptr(unsafe.Pointer(title)))
+	if hwnd == 0 {
+		return
+	}
+	const SW_RESTORE = 9
+	if v, _, _ := isIconic.Call(hwnd); v != 0 {
+		showWindow.Call(hwnd, SW_RESTORE)
+	}
+	setForeground.Call(hwnd)
+}
+
 func openURL(url string) { _ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start() }
 
 // scaledWindowSize 把"逻辑尺寸"换算成当前系统 DPI 下的物理像素，

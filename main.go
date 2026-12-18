@@ -42,6 +42,13 @@ func main() {
 	fakeUSB := flag.Bool("fake-usb-six", false, "仅验证：扫描阶段额外注入 6 台假 USB 设备（与 macOS 同名同用法），正式使用不要带")
 	flag.Parse()
 
+	// 单实例：与 macOS 对齐（macOS 从 Finder/open 打开 app 只会激活已有实例）。
+	// 已有实例在跑时，把它的窗口提到前台并退出本进程，
+	// 避免两个实例抢同一个 adb server / 同一份 records 状态。
+	if !ensureSingleInstance() {
+		return
+	}
+
 	netprobe.AllowVirtual = *allowVirtual
 	netprobe.BypassAllFilters = *bypassAll
 	netprobe.SlowScanSeconds = *slowScan
