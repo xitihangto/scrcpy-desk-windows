@@ -2179,8 +2179,11 @@ func (m *Model) serverPath() string {
 // ⚠️ 3.3.3 用的是 SCRCPY_ICON_PATH（单个 PNG）；**5.0.1 改成 SCRCPY_ICON_DIR（目录）**，
 // 目录里按约定放 scrcpy.png（程序图标）+ disconnected.png（断线时显示的图标）。
 // 不改这个变量名的话，图标会**静默失效**、退回 scrcpy 自带的安卓机器人。
+//
+// 2026-12-18：指向 bin/ —— Windows 实测投屏窗口取的是 scrcpy.exe 同目录的 scrcpy.png；
+// 打包时 bin/scrcpy.png 统一用 app 图标覆盖官方包自带的安卓机器人，不再另外维护一份 Resources。
 func (m *Model) iconDir() string {
-	return joinPath(m.exeDir, "Resources")
+	return joinPath(m.exeDir, "bin")
 }
 
 // ---------- 快捷操作（主窗口内，发送按键给手机） ----------

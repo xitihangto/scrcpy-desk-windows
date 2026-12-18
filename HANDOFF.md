@@ -90,7 +90,7 @@ ScrcpyDesk-Windows/
 │   └── store/store.go       # %APPDATA%\ScrcpyDesk 下的设置/记录/缓存/日志
 ├── ui/                      # index.html + app.css + app.js（go:embed）
 ├── winres/                  # go-winres 清单与图标源（DPI 声明在这里）
-├── Resources/               # icon.ico（app 图标）、icon.png（投屏窗口图标）
+├── Resources/               # 构建素材（不进发布包）：icon.ico（exe 窗口图标）、icon.png（投屏图标源）
 ├── scripts/
 │   ├── fetch-scrcpy.sh      # 下载官方 scrcpy win64 到 vendor-bin/
 │   └── build.sh             # 交叉编译 amd64 + arm64 并打包 zip

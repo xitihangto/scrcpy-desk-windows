@@ -69,8 +69,8 @@ scripts/build.sh 0.2.8           # 产出 dist/ScrcpyDesk-Windows-{amd64,arm64}.
 ```
 ScrcpyDesk-Windows-amd64/
 ├── ScrcpyDesk.exe        主程序
-├── bin/                  adb.exe / scrcpy.exe / scrcpy-server / DLL
-└── Resources/            icon.ico / icon.png
+├── icon.ico              应用窗口图标
+└── bin/                  adb.exe / scrcpy.exe / scrcpy-server / DLL / scrcpy.png / disconnected.png
 ```
 
 > ⚠️ 必须整目录使用。只拷 exe 会找不到 `bin/`，日志里会写「⚠️ 缺少 scrcpy」。

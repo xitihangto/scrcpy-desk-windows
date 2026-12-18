@@ -45,7 +45,7 @@ pack() {
   ( cd "$ROOT" && STAMP=$(date +%y%m%d-%H%M)
     GOOS=windows GOARCH="$goarch" go build -trimpath \
       -ldflags "-s -w -H=windowsgui -X main.buildChannel=${CHANNEL:-dev} -X main.buildStamp=$STAMP" -o "$out/ScrcpyDesk.exe" . )
-  mkdir -p "$out/bin" "$out/Resources"
+  mkdir -p "$out/bin"
 
   # adb 那套：与 scrcpy 同取自本架构官方 5.0.1 包
   for f in "${ADB_FILES[@]}"; do
@@ -69,15 +69,10 @@ pack() {
     exit 1
   fi
 
-  cp "$ROOT/Resources/icon.ico" "$out/Resources/"
-  cp "$ROOT/Resources/icon.png" "$out/Resources/"
-  # 5.0.1 的 SCRCPY_ICON_DIR 约定：目录里要有 scrcpy.png（程序图标）+ disconnected.png（断开图标）
-  # ⚠️ bin/ 里也要放一份 app 图标：官方包自带 scrcpy.png 是**安卓机器人**（2026-12-18 win 用户真机发现），
-  #    别把官方包里的 scrcpy.png 原样拷进 bin/，两处统一用 app 自己的图标。
-  cp "$ROOT/Resources/icon.png" "$out/Resources/scrcpy.png"
+  # 投屏窗口图标（scrcpy 5.0.1 SCRCPY_ICON_DIR=bin/）：scrcpy.png + disconnected.png 都在 bin/
+  # ⚠️ 官方包自带 scrcpy.png 是**安卓机器人**（2026-12-18 win 用户真机发现），已不在 SC_FILES 里，
+  #    这里用 app 自己的图标覆盖；不再往 Resources/ 复制任何图标（app 图标只留根目录 icon.ico）。
   cp "$ROOT/Resources/icon.png" "$out/bin/scrcpy.png"
-  cp "$vendor/disconnected.png" "$out/Resources/" 2>/dev/null || true
-  # 根目录也放一份图标，方便用户直接看到
   cp "$ROOT/Resources/icon.ico" "$out/"
   ( cd "$DIST" && zip -qr "ScrcpyDesk-Windows-$arch.zip" "ScrcpyDesk-Windows-$arch" )
   echo "   → dist/ScrcpyDesk-Windows-$arch.zip"

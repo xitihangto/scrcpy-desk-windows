@@ -120,7 +120,7 @@ ADB 接口不会出现。
 ## 快速开始（在 Windows 上测）
 
 1. 解压 `dist/ScrcpyDesk-Windows-amd64.zip`（或 `-arm64.zip`）到任意目录，**不要只复制 exe**
-   —— 它依赖同目录下的 `bin\` 和 `Resources\`
+   —— 它依赖同目录下的 `bin\` 和 `icon.ico`
 2. 双击 `ScrcpyDesk.exe`
 3. 插上手机（数据线），手机通知栏把 USB 用途改成 **「传照片」或「传文件」**
    （实测「仅充电」模式 5 分钟内必断，详见下方）
@@ -132,21 +132,21 @@ ADB 接口不会出现。
 ```
 ScrcpyDesk-Windows-amd64\
 ├── ScrcpyDesk.exe         主程序（Go + WebView2）
-├── bin\
-│   ├── adb.exe            内嵌 adb
-│   ├── scrcpy.exe         内嵌 scrcpy（官方 win64 构建）
-│   ├── scrcpy-server
-│   └── *.dll              SDL2 / ffmpeg / libusb 等运行库
-└── Resources\
-    ├── icon.ico
-    └── icon.png
+├── icon.ico               应用窗口图标
+└── bin\
+    ├── adb.exe            内嵌 adb
+    ├── scrcpy.exe         内嵌 scrcpy（官方 win64 构建）
+    ├── scrcpy-server
+    ├── scrcpy.png         投屏窗口图标（app 图标，替换官方包自带的安卓机器人）
+    ├── disconnected.png   投屏断线时的窗口图标
+    └── *.dll              SDL3 / ffmpeg / libusb 等运行库
 ```
 
 ## 已知差异（相对 macOS 版）
 
 | 项 | macOS | Windows |
 |---|---|---|
-| 窗口图标 | `SCRCPY_ICON_DIR` 指向包内 `Resources/icons/` | `SCRCPY_ICON_DIR` 指向 exe 同级 `Resources/`（两端机制相同，scrcpy 5.0.1 起） |
+| 窗口图标 | `SCRCPY_ICON_DIR` 指向包内 `Resources/icons/` | `SCRCPY_ICON_DIR` 指向 exe 同级 `bin/`（scrcpy 5.0.1 起） |
 | 毛玻璃 | 系统材质 | CSS 近似（无真实 blur） |
 | Dock 图标动画 | 不做 | 无 Dock 概念 |
 | 无线调试开关 | — | 同样需要先插线一次执行 `adb tcpip 5555` |

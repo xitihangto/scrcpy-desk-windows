@@ -91,7 +91,7 @@ func main() {
 
 	// 窗口图标（和 macOS 版同一张图）
 	if hwnd := w.Window(); hwnd != nil {
-		setWindowIcon(hwnd, joinPath(exeDir(), "Resources", "icon.ico"))
+		setWindowIcon(hwnd, joinPath(exeDir(), "icon.ico"))
 		model.setHWND(hwnd)
 		// 窗口外框固定（不再按设备行数增高）；布局稳定后把当前总尺寸锁成最小尺寸，
 		// 防止用户把窗口缩到比默认更小

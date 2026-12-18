@@ -15,7 +15,7 @@ if (-not (Test-Path $vendor)) {
 
 $out = Join-Path $Root "dist\run"
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
-New-Item -ItemType Directory -Force -Path (Join-Path $out "bin"), (Join-Path $out "Resources") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $out "bin") | Out-Null
 
 Write-Host "== 编译 ScrcpyDesk.exe" -ForegroundColor Cyan
 & go build -trimpath -ldflags "-s -w -H=windowsgui" -o (Join-Path $out "ScrcpyDesk.exe") .
@@ -28,11 +28,8 @@ foreach ($f in $files) {
     $src = Join-Path $vendor $f
     if (Test-Path $src) { Copy-Item $src (Join-Path $out "bin") }
 }
-Copy-Item "Resources\icon.ico" (Join-Path $out "Resources")
-Copy-Item "Resources\icon.png" (Join-Path $out "Resources")
-Copy-Item "Resources\icon.png" (Join-Path $out "Resources\scrcpy.png")
 Copy-Item "Resources\icon.png" (Join-Path $out "bin\scrcpy.png")
-Copy-Item (Join-Path $vendor "disconnected.png") (Join-Path $out "Resources")
+Copy-Item "Resources\icon.ico" (Join-Path $out "icon.ico")
 
 Write-Host ""
 Write-Host "✅ 完成：$out\ScrcpyDesk.exe" -ForegroundColor Green
