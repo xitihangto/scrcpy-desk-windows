@@ -1,5 +1,21 @@
 # 更新日志
 
+## v0.6.0
+
+**adb connect 核验真实 online 修复假连接；adb 与 scrcpy 同包（5.0.1 自带 37.0.1）；投屏方式开关图标配色（与 macOS 端对齐）**
+
+修复
+
+- **already connected 假连接**：`ConnectTimeout` 改为以 `adb devices` 真的进入 `device` 为准，不再只看 `connect` 输出字符串；若回 `already connected` 但列表仍是 `offline`，先 `disconnect` 清掉失效条目再重连一次并等待 `device`，避免误判成功或误判失败进退避。
+- **投屏期间在线状态照常刷新**：`refreshDevicesObserved` 的 presence 两拍确认在投屏期间照常运行，仅破坏性主动操作保留 running 守卫（与 macOS 端对齐）。
+
+变更
+
+- **adb 改用官方 scrcpy 5.0.1 包自带 37.0.1**：`fetch-scrcpy.sh` / `build.sh` / `build-native.ps1` / `setup.ps1` / CI 全部按架构取同一个 5.0.1 包内 adb 三件套（`adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`），去掉 3.3.3 包 36.0.0 的混搭逻辑，scrcpy 与 adb 同包同构建。
+- **投屏方式开关图标配色**：选中侧保留原色（USB 琥珀 #EB9933 / Wi-Fi 蓝紫 #5C6BF2），未选中侧白色 85%，切换带 0.2s 颜色/透明度过渡。
+- 文档（README / START-HERE / docs/SETUP / docs/STATUS）同步 adb 37.0.1 与 5.0.1 文件表。
+- 版本号 0.3.4 → 0.6.0（本次为跳跃号，后续恢复常规）。
+
 ## v0.3.4
 
 **在线状态两拍确认、设备栏日志按「上屏行差异」输出；初始化与重新探测合并为唯一总流程（与 macOS 端对齐）**
