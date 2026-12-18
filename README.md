@@ -5,7 +5,7 @@
 把 scrcpy 的日常操作（插线读 IP → 切无线 → 调画质 → 投屏）包成图形界面。
 真正的投屏能力全部来自 [scrcpy](https://github.com/Genymobile/scrcpy)（Apache-2.0）。
 
-![Scrcpy Desk 主界面](docs/ui-preview.png)
+![Scrcpy Desk 主界面](docs/ui-preview.png?v=0.6.0)
 
 ## 接手开发
 
