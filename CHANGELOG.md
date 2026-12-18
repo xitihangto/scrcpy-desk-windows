@@ -1,5 +1,18 @@
 # 更新日志
 
+## v0.6.1
+
+**修复 scrcpy 投屏窗口图标回退成安卓机器人；精简正式版目录（去掉 Resources 冗余图标）**
+
+修复
+
+- **投屏窗口图标回退成安卓机器人**：之前 `bin/` 原样拷贝了官方 scrcpy 5.0.1 包里的 `scrcpy.png`（安卓机器人），scrcpy 启动时从 exe 同级 `bin/` 读到它、窗口图标又变回机器人。现在 `scripts/build.sh` / `scripts/build-native.ps1` / CI 都不再拷官方 `scrcpy.png`，统一由 `Resources/icon.png`（app 图标）生成 `bin/scrcpy.png`。
+
+变更
+
+- **正式版目录精简**：Windows 上 scrcpy 投屏窗口实际取 exe 同级 `bin/scrcpy.png`，`Resources/` 整个目录都是冗余 —— `actions.go` 的图标目录改指向 `bin/`，app 窗口图标改用 exe 根目录 `icon.ico`（`main.go`），打包脚本与 CI 不再创建/复制 `Resources/`。发布包只剩 `ScrcpyDesk.exe` + `icon.ico` + `bin/`（`bin/` 内含 `scrcpy.png`、`disconnected.png`、scrcpy / adb / DLL）。
+- 文档（README / docs/SETUP / HANDOFF）同步新目录结构与网段说明；主图换为 v0.6.0 真机截图并改用带版本文件名（`docs/ui-preview-v0.6.0.png`，绕开 GitHub 图片缓存）。
+
 ## v0.6.0
 
 **adb connect 核验真实 online 修复假连接；adb 与 scrcpy 同包（5.0.1 自带 37.0.1）；投屏方式开关图标配色（与 macOS 端对齐）**
