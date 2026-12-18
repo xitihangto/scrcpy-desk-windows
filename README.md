@@ -5,7 +5,7 @@
 把 scrcpy 的日常操作（插线读 IP → 切无线 → 调画质 → 投屏）包成图形界面。
 真正的投屏能力全部来自 [scrcpy](https://github.com/Genymobile/scrcpy)（Apache-2.0）。
 
-![Scrcpy Desk 主界面](docs/ui-preview.png?v=0.6.0)
+![Scrcpy Desk 主界面](docs/ui-preview-v0.6.0.png)
 
 ## 接手开发
 
@@ -213,7 +213,7 @@ Apache-2.0。内嵌的 scrcpy / adb 遵循各自上游许可。
 
 1. 把 `model.go` 里的 `appVersion` 改成新版本号（当前 `0.6.0`）
 2. 通读 README，按上面的清单核对一遍
-3. 更新 `docs/ui-preview.png`（界面有变化时用真实截图）
+3. 更新 `docs/ui-preview-v0.6.0.png`（界面有变化时用真实截图）
 4. 提交并打 tag：
 
 ```bash

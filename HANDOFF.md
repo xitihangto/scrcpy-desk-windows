@@ -148,7 +148,7 @@ go build -trimpath -ldflags "-s -w -H=windowsgui" -o dist\ScrcpyDesk.exe .
 | 左栏 | 250px，卡片内边距 10~11px；「关于」卡片 flex 撑满剩余高度 |
 | 字体 | `"Segoe UI", "Microsoft YaHei UI"` |
 
-界面预览：`docs/ui-preview.png`（用无头 Chrome 渲染同名页面得到，与 WebView2 同内核）。
+界面预览：`docs/ui-preview-v0.6.0.png`（用无头 Chrome 渲染同名页面得到，与 WebView2 同内核）。
 
 ---
 
