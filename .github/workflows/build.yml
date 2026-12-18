@@ -71,7 +71,7 @@ jobs:
           $scVendor = "vendor-bin/$scPkg/$scPkg-v5.0.1"
           $adbFiles = @("adb.exe","AdbWinApi.dll","AdbWinUsbApi.dll")
           $scFiles = @("scrcpy.exe","scrcpy-server","SDL3.dll","avcodec-63.dll","avformat-63.dll",
-                       "avutil-61.dll","swresample-7.dll","libusb-1.0.dll","disconnected.png","scrcpy.png")
+                       "avutil-61.dll","swresample-7.dll","libusb-1.0.dll","disconnected.png")
           $missing = @()
           foreach ($f in $adbFiles) {
             $src = Join-Path $scVendor $f
@@ -85,6 +85,7 @@ jobs:
           Copy-Item "Resources/icon.ico" "$out/Resources/"
           Copy-Item "Resources/icon.png" "$out/Resources/"
           Copy-Item "Resources/icon.png" "$out/Resources/scrcpy.png"
+          Copy-Item "Resources/icon.png" "$out/bin/scrcpy.png"
           Copy-Item (Join-Path $scVendor "disconnected.png") "$out/Resources/"
           Copy-Item "Resources/icon.ico" "$out/"
 

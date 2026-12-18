@@ -23,7 +23,7 @@ Write-Host "== 编译 ScrcpyDesk.exe" -ForegroundColor Cyan
 Write-Host "== 复制 scrcpy 运行库" -ForegroundColor Cyan
 $files = @("adb.exe","AdbWinApi.dll","AdbWinUsbApi.dll","scrcpy.exe","scrcpy-server","SDL3.dll",
            "avcodec-63.dll","avformat-63.dll","avutil-61.dll","swresample-7.dll",
-           "libusb-1.0.dll","disconnected.png","scrcpy.png")
+           "libusb-1.0.dll","disconnected.png")
 foreach ($f in $files) {
     $src = Join-Path $vendor $f
     if (Test-Path $src) { Copy-Item $src (Join-Path $out "bin") }
@@ -31,6 +31,7 @@ foreach ($f in $files) {
 Copy-Item "Resources\icon.ico" (Join-Path $out "Resources")
 Copy-Item "Resources\icon.png" (Join-Path $out "Resources")
 Copy-Item "Resources\icon.png" (Join-Path $out "Resources\scrcpy.png")
+Copy-Item "Resources\icon.png" (Join-Path $out "bin\scrcpy.png")
 Copy-Item (Join-Path $vendor "disconnected.png") (Join-Path $out "Resources")
 
 Write-Host ""

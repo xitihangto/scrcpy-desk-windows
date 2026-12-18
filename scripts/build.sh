@@ -22,7 +22,7 @@ VENDOR_AMD64="$ROOT/vendor-bin/scrcpy-win64/scrcpy-win64-v5.0.1"
 VENDOR_ARM64="$ROOT/vendor-bin/scrcpy-winarm64/scrcpy-winarm64-v5.0.1"
 SC_FILES=(scrcpy.exe scrcpy-server SDL3.dll \
           avcodec-63.dll avformat-63.dll avutil-61.dll swresample-7.dll \
-          libusb-1.0.dll disconnected.png scrcpy.png)
+          libusb-1.0.dll disconnected.png)
 
 for d in "$VENDOR_AMD64" "$VENDOR_ARM64"; do
   if [ ! -d "$d" ]; then
@@ -72,7 +72,10 @@ pack() {
   cp "$ROOT/Resources/icon.ico" "$out/Resources/"
   cp "$ROOT/Resources/icon.png" "$out/Resources/"
   # 5.0.1 的 SCRCPY_ICON_DIR 约定：目录里要有 scrcpy.png（程序图标）+ disconnected.png（断开图标）
+  # ⚠️ bin/ 里也要放一份 app 图标：官方包自带 scrcpy.png 是**安卓机器人**（2026-12-18 win 用户真机发现），
+  #    别把官方包里的 scrcpy.png 原样拷进 bin/，两处统一用 app 自己的图标。
   cp "$ROOT/Resources/icon.png" "$out/Resources/scrcpy.png"
+  cp "$ROOT/Resources/icon.png" "$out/bin/scrcpy.png"
   cp "$vendor/disconnected.png" "$out/Resources/" 2>/dev/null || true
   # 根目录也放一份图标，方便用户直接看到
   cp "$ROOT/Resources/icon.ico" "$out/"
