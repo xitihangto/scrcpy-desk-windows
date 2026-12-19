@@ -1194,41 +1194,72 @@ func (m *Model) scanLAN(warmHits []string) {
 	n := len(lived)
 	// 本轮「端口通但 adb 连不上 / 读不到 SN」的地址：不算一台，收尾时给一句按设备类型说的提示。
 	var unreachable []string
+	// 毫秒耗时换算（2026-12-19 与 mac 对齐：connect/等online/getprop 分步写到 debug.log）
+	ms := func(t time.Time) float64 { return float64(time.Since(t).Microseconds()) / 1000 }
 	for _, ip := range preHits {
 		countMu.Lock()
 		addr := fmt.Sprintf("%s:%d", ip, port)
-		connected := m.adb.ConnectTimeout(addr, 1500*time.Millisecond)
+		t0 := time.Now()
+		tc := time.Now()
+		connected := m.adb.ConnectTimeout(addr, 2000*time.Millisecond)
+		connectMs := ms(tc)
 		var meta adb.Meta
+		var waitMs, metaMs float64
 		if connected {
 			// 与 mac 第 11 节对齐：connect 成功 ≠ 已可读，先等 adb 列表进入 device 再 getprop
+			tw := time.Now()
 			if !m.waitAdbOnline(addr, 1200*time.Millisecond) {
-				m.debugf("[识别] %s connect 成功但 adb 尚未进入 device，仍尝试读取", addr)
+				m.debugf("[识别] %s connect 成功但 adb 尚未进入 device，仍尝试读取（connect %.0fms、等online %.0fms）", addr, connectMs, ms(tw))
 			}
+			waitMs = ms(tw)
+			tm := time.Now()
 			meta = m.adb.FetchMetaTimeout(addr, 1800*time.Millisecond)
+			metaMs = ms(tm)
+		}
+		if meta.SN != "" && meta.SN != addr {
+			m.debugf("[扫描确认] %s 第 1 次成功：connect %.0fms、等online %.0fms、getprop %.0fms，合计 %.0fms（SN=%s model=%s market=%s android=%s isTV=%v）",
+				addr, connectMs, waitMs, metaMs, ms(t0), meta.SN, meta.Model, meta.Market, meta.Android, meta.IsTV)
+		} else if !connected {
+			m.debugf("[识别] %s 第 1 次未进入 device 状态（connect %.0fms，connected=false）", addr, connectMs)
+		} else {
+			m.debugf("[识别] %s 第 1 次已在线但读不到 SN（connect %.0fms、等online %.0fms、getprop %.0fms）", addr, connectMs, waitMs, metaMs)
 		}
 		// SN 必然存在。没读到真实 SN 时会被默认成 serial(ip:port) 本身，
 		// 所以要判断"SN 仍然等于地址"（而不是空）—— 等价于 !meta.SNReal。
 		// adbd 刚连上时 getprop 常常返回空，要耐心多试几次（递增等待）。
 		if meta.SN == "" || meta.SN == addr {
 			// 实测：第一次 connect 常失败，第二次就 already connected。
-			// 扫描期是唯一机会（识别阶段不再兜底），所以这里最多**再试 2 次**（共 3 次尝试，
-			// 与 macOS 一致）；真锁屏/休眠时连多少次都没用，多试只是白等。
-			for attempt := 1; attempt <= 2; attempt++ {
+			// 扫描期是唯一机会（识别阶段不再兜底），所以这里最多**再试 1 次**（共 2 次尝试，
+			// 与 macOS 一致，2026-12-19 用户定：重试 3→2 次、每次 3→2 秒）；
+			// 真锁屏/休眠时连多少次都没用，多试只是白等。
+			for attempt := 1; attempt <= 1; attempt++ {
+				tc := time.Now()
 				ok := m.adb.ConnectTimeout(addr, 2000*time.Millisecond)
-				m.debugf("[识别] %s 第 %d 次 connect=%v", addr, attempt, ok)
+				connectMs = ms(tc)
+				m.debugf("[识别] %s 第 %d 次 connect=%v（%.0fms）", addr, attempt, ok, connectMs)
+				waitMs, metaMs = 0, 0
 				if ok {
+					tw := time.Now()
 					if !m.waitAdbOnline(addr, 1200*time.Millisecond) {
-						m.debugf("[识别] %s 第 %d 次 connect 后 adb 尚未进入 device，仍尝试读取", addr, attempt)
+						m.debugf("[识别] %s 第 %d 次 connect 后 adb 尚未进入 device，仍尝试读取（connect %.0fms、等online %.0fms）", addr, attempt, connectMs, ms(tw))
 					}
+					waitMs = ms(tw)
+					tm := time.Now()
 					meta = m.adb.FetchMetaTimeout(addr, 2500*time.Millisecond)
-					m.debugf("[识别] %s 第 %d 次读到 SN=%q model=%q", addr, attempt, meta.SN, meta.Model)
+					metaMs = ms(tm)
+					m.debugf("[识别] %s 第 %d 次读到 SN=%q model=%q（connect %.0fms、等online %.0fms、getprop %.0fms）", addr, attempt, meta.SN, meta.Model, connectMs, waitMs, metaMs)
 					if meta.SN != "" && meta.SN != addr {
+						m.debugf("[扫描确认] %s 第 2 次成功：connect %.0fms、等online %.0fms、getprop %.0fms，合计 %.0fms（SN=%s model=%s market=%s android=%s isTV=%v）",
+							addr, connectMs, waitMs, metaMs, ms(t0), meta.SN, meta.Model, meta.Market, meta.Android, meta.IsTV)
 						break
 					}
 					// 连上了但 getprop 还空：断开清一下再试
+					td := time.Now()
 					m.adb.Disconnect(addr)
+					m.debugf("[扫描清理] %s disconnect %.0fms", addr, ms(td))
 					time.Sleep(300 * time.Millisecond)
 				} else {
+					m.debugf("[识别] %s 第 %d 次未进入 device 状态（connect %.0fms，connected=false）", addr, attempt, connectMs)
 					time.Sleep(300 * time.Millisecond)
 				}
 			}
@@ -1414,15 +1445,15 @@ func (m *Model) scanLAN(warmHits []string) {
 		}
 		if ps, ok := m.presence[sn]; ok && ps != nil && ps.IsTV {
 			// 快判据（getprop 里的 hdmi/characteristics）已经认出来了，不用补查
-			m.debugf("[电视判定] %s 快判据命中 → TV（无需 features）", d.serial)
+			m.debugf("[电视判定] %s 快判据命中 → TV（无需 features，0ms）", d.serial)
 			tvChecked[sn] = true
 			continue
 		}
 		tvChecked[sn] = true
 		t0 := time.Now()
 		out := m.adb.Shell(d.serial, "pm list features | grep -E 'leanback|live_tv|television'", 3*time.Second)
-		cost := time.Since(t0).Seconds()
-		m.debugf("[电视判定] %s features 补查耗时 %.3fs → %s", d.serial, cost,
+		costMs := float64(time.Since(t0).Microseconds()) / 1000
+		m.debugf("[电视判定] %s features 补查耗时 %.0fms → %s", d.serial, costMs,
 			strings.TrimSpace(strings.ReplaceAll(out, "\n", " ")))
 		if strings.TrimSpace(out) == "" {
 			continue
@@ -1434,7 +1465,7 @@ func (m *Model) scanLAN(warmHits []string) {
 		}
 	}
 
-	m.debugf("[电视判定] 全部完成，共耗时 %.3fs", time.Since(tvStart).Seconds())
+	m.debugf("[电视判定] 全部完成，共耗时 %.0fms", float64(time.Since(tvStart).Microseconds())/1000)
 
 	// 【预填充】假识别阶段就把设备栏该有的内容全部准备好，
 	// 这样停留结束时那一帧直接呈现最终状态，不会再出现"识别完先闪一下无设备"。
