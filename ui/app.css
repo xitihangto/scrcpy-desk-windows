@@ -367,7 +367,7 @@ body::before {
 }
 .param:last-child { border-bottom: 0; }
 .param-ico { width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
-.param-ico svg { display: block; }
+.param-ico svg { display: block; width: 16px; height: 16px; }
 .param-label { width: 41px; font-size: 11.5px; color: var(--text-2); }
 .seg {
   flex: 1; display: flex; gap: 2px;
@@ -802,15 +802,15 @@ body::before {
   transition: transform .26s cubic-bezier(.3,1.3,.5,1);
   z-index: 1;               /* 圆在图标下方 */
 }
-.link-switch.usb  .link-knob { transform: translateX(-12px); }   /* travel = 46/2 - 20/2 - 1 = 12 */
-.link-switch.wifi .link-knob { transform: translateX(12px); }
+.link-switch.usb  .link-knob { transform: translateX(-11px); }   /* 左右边距与上下同为 2px：travel = 46/2 - 20/2 - 2 = 11 */
+.link-switch.wifi .link-knob { transform: translateX(11px); }
 /* 两侧图标：在上层，位置与圆心同一个偏移量 → 图标正好在圆内居中 */
 .link-ico {
   position: absolute; top: 50%; margin-top: -6px;
   width: 12px; height: 12px; z-index: 2; pointer-events: none;
 }
-.link-ico.usb  { left: 50%; margin-left: -18px; }   /* 圆心 -12 再减半个图标 6 */
-.link-ico.wifi { left: 50%; margin-left: 6px; }     /* 圆心 +12 再减半个图标 6 */
+.link-ico.usb  { left: 50%; margin-left: -17px; }   /* 圆心 -11 再减半个图标 6 */
+.link-ico.wifi { left: 50%; margin-left: 5px; }      /* 圆心 +11 再减半个图标 6 */
 /* 2026-12-18 用户定（与 mac 对齐）：选中侧图标保留原色，未选中侧用 85% 白 */
 .link-ico { transition: color .2s ease, opacity .2s ease; }
 .link-ico.usb  { color: #EB9933; }
