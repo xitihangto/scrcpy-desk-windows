@@ -650,6 +650,11 @@ type Model struct {
 	debugfOn        bool   // 临时详细 debug
 	scanStage       string // 扫描阶段：scanning / finishing / identifying / ""（完成）
 	redetecting     bool   // 扫描期间：不 prune、不显示缓存设备、不自动重连
+	// 上屏第一帧后的第一轮完整轮询：特殊保护（只消费一次，与 mac ca657f9 的 specialPollPending 对齐）——
+	// 单个在线状态一律不踢、待确认照记，本轮 UI 设备栏日志静音（debug 照常）。
+	specialPollPending bool
+	// 保护轮询那一帧的 UI 设备栏日志静音只生效一次（由 syncDeviceRowLogsLocked 消费）
+	rowLogSilentOnce bool
 	// 自动重连闸门（2026-12-17 与 mac 对齐）：
 	// 重新探测递增 reconnectEpoch 并清空 reconnectInFlight，旧重连 goroutine 每步校验代次，
 	// 代次不符立即退出；同地址在途去重，避免 2 秒轮询叠出多个 connect。
@@ -1189,7 +1194,7 @@ func (m *Model) isKnownSerialLocked(serial string, usb bool) bool {
 //
 // 调用方必须已持有 m.mu，且传入的 clean 已过滤模拟器并按 C 规则筛过。
 // 返回带占位后的设备显示列表（设备栏日志统一在 snapshot 处按上屏行差异生成）。
-func (m *Model) applyPresenceObservationLocked(clean []adb.Device) []adb.Device {
+func (m *Model) applyPresenceObservationLocked(clean []adb.Device, specialPoll bool) []adb.Device {
 	if m.presence == nil {
 		m.presence = map[string]*DevicePresence{}
 	}
@@ -1252,6 +1257,11 @@ func (m *Model) applyPresenceObservationLocked(clean []adb.Device) []adb.Device 
 			st.UsbDropPending = false
 			return
 		}
+		if specialPoll {
+			st.UsbDropPending = true
+			m.debugf("[保护轮询] %s USB 本轮不满足在线条件（%s，待确认照记，不踢）", key, reason)
+			return
+		}
 		if st.UsbDropPending {
 			st.HasUSB = false
 			st.UsbDropPending = false
@@ -1264,6 +1274,11 @@ func (m *Model) applyPresenceObservationLocked(clean []adb.Device) []adb.Device 
 	applyWifiMiss := func(st *DevicePresence, key, reason string) {
 		if !st.HasWifi {
 			st.WifiDropPending = false
+			return
+		}
+		if specialPoll {
+			st.WifiDropPending = true
+			m.debugf("[保护轮询] %s 无线本轮不在 adb 里（待确认照记，不踢）", key)
 			return
 		}
 		if st.WifiDropPending {
@@ -1346,7 +1361,9 @@ func (m *Model) applyPresenceObservationLocked(clean []adb.Device) []adb.Device 
 			st.HasUSB = true
 			st.UsbDropPending = false
 		} else if st.HasUSB {
-			if lockNewState {
+			if specialPoll {
+				applyUsbMiss(st, key, usbReason)
+			} else if lockNewState {
 				st.UsbDropPending = false
 			} else {
 				applyUsbMiss(st, key, usbReason)
@@ -1363,7 +1380,9 @@ func (m *Model) applyPresenceObservationLocked(clean []adb.Device) []adb.Device 
 			st.HasWifi = true
 			st.WifiDropPending = false
 		} else if st.HasWifi {
-			if lockNewState {
+			if specialPoll {
+				applyWifiMiss(st, key, "adb 列表无该无线地址")
+			} else if lockNewState {
 				st.WifiDropPending = false
 			} else {
 				applyWifiMiss(st, key, "adb 列表无该无线地址")
@@ -1412,6 +1431,19 @@ func (m *Model) applyPresenceObservationLocked(clean []adb.Device) []adb.Device 
 			}
 		}
 		if !(st.IsOnline || st.HasUSB || st.HasWifi || st.OfflinePending) {
+			continue
+		}
+		// 保护轮询：整台设备本轮没出现——待确认照记，两条链路状态一律不踢
+		if specialPoll {
+			st.OfflinePending = true
+			if st.HasUSB {
+				st.UsbDropPending = true
+			}
+			if st.HasWifi {
+				st.WifiDropPending = true
+			}
+			st.IsOnline = st.HasUSB || st.HasWifi
+			m.debugf("[保护轮询] %s 本轮完全不在 adb 里（待确认照记，不踢）", key)
 			continue
 		}
 		// 总原则 3：整台设备本轮两条链路都没观察到（或 adb 原列表没有它）→ 也走两拍确认。
@@ -1731,9 +1763,18 @@ func (m *Model) refreshDevicesObserved(first bool, list []adb.Device, err error)
 	// ⚠️ **新设备先识别、拿全信息再一起上屏**（2026-12-14 与 mac 对齐）：
 	// 识别完成前不放进设备列表，否则会先闪一个退化的型号代号、识别完再变成真名字。
 	m.releasePendingIdentifyLocked(clean)
+	// 上屏第一帧后的第一轮完整轮询：特殊保护（消费一次后自动清除）
+	isSpecialPoll := m.specialPollPending
+	m.specialPollPending = false
+	if isSpecialPoll {
+		m.debugf("[保护轮询] 上屏第一帧后的第一轮轮询走特殊保护（不踢单个在线状态、UI 日志静音、照记待确认）")
+	}
 	// 总原则 1~4：先按本轮唯一一份 adb 观察统一更新 presence（含两拍确认 / 新增状态锁定 /
 	// USB 双条件），再按 presence + 占位生成显示层；不再用原始列表直接覆盖。
-	shown := m.applyPresenceObservationLocked(clean)
+	shown := m.applyPresenceObservationLocked(clean, isSpecialPoll)
+	if isSpecialPoll {
+		m.rowLogSilentOnce = true
+	}
 	m.devices = m.keepRowOrder(shown)
 	m.merged = m.buildMerged(shown)
 	m.logRowSnapshotLocked()
@@ -2366,6 +2407,8 @@ func (m *Model) resetAll() {
 	// 重置 = 一切归零，僵死快照也作废（2026-12-14 用户定）
 	m.invalidateStuckPickLocked("重置 App")
 	m.devices = nil
+	m.specialPollPending = false
+	m.rowLogSilentOnce = false
 	m.rowLogPrev = nil                        // 设备栏变化日志基线归零：重置清屏不算离线
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空，否则新设备会被当成"已存在"
 	m.rowOrder = map[string]int{}             // 行序记忆也归零（重置 = 从零开始）

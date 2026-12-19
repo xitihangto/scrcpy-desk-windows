@@ -1043,10 +1043,11 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.pendingIdentify = map[string]bool{} // 待识别的新设备也归零：重新探测 = 一切重来
 	m.lastReviveScanAt = time.Time{}
 	m.lastReviveOrphanKey = ""
-	m.pendingUnreachable = nil // 本轮「扫到端口但连不上」的地址重新收集
-	m.rowLogPrev = nil         // 设备栏变化日志基线归零：探测阶段视作 0 行
-	m.active = ""              // 1 号卡也清空，扫描期间显示默认状态
-	m.userPicked = ""          // 「最后选的那台」跟着清：标记已随总参数一起没了
+	m.pendingUnreachable = nil   // 本轮「扫到端口但连不上」的地址重新收集
+	m.specialPollPending = false // 上屏第一帧后的保护轮询标记：新一轮扫描从零开始
+	m.rowLogPrev = nil           // 设备栏变化日志基线归零：探测阶段视作 0 行
+	m.active = ""                // 1 号卡也清空，扫描期间显示默认状态
+	m.userPicked = ""            // 「最后选的那台」跟着清：标记已随总参数一起没了
 	// 重新探测 = 一切重来，僵死快照也作废（2026-12-14 用户定）
 	m.invalidateStuckPickLocked("重新探测")
 	m.merged = nil
@@ -1152,9 +1153,92 @@ func (m *Model) scanLAN(warmHits []string) {
 		}
 	}
 
+	// USB WiFi 预检（2026-12-19 与 mac ca657f9 对齐，用户定）：对每台插着 USB 的设备做一次
+	// 「WiFi 已开且已连 + wlan0 有 IP + 与电脑同网段」三要素检查。满足 → 记住 IP（后续串行
+	// WiFi 确认跳过该 IP），先乐观标记 WiFi 在线，并在扫描期尝试 connect 一次（失败不重试，
+	// 假识别阶段再试一次；无论成败只要三要素满足照样乐观上屏，由保护轮询兜底）。
+	type usbWifiCandidate struct {
+		sn, usbSerial, ip string
+		port              int
+	}
+	usbCount := len(lived)
+	usbWifiSkipIPs := map[string]bool{}
+	var usbWifiRetry []usbWifiCandidate
 	countMu := sync.Mutex{}
 	wifiSNs := map[string]bool{}
 	usbMerged := map[string]bool{}
+	if usbCount > 0 {
+		for i := 0; i < usbCount; i++ {
+			u := lived[i]
+			serial := u.serial
+			sn := u.meta.Serial
+			if sn == "" {
+				sn = serial
+			}
+			status := m.adb.Shell(serial, "cmd wifi status", 3*time.Second)
+			if !strings.Contains(status, "Wifi is enabled") || !strings.Contains(status, "Wifi is connected to") {
+				m.debugf("[扫描USB-WiFi] %s 未连接 WiFi，跳过", serial)
+				continue
+			}
+			ip := m.adb.WifiIPv4(serial)
+			if ip == "" {
+				m.debugf("[扫描USB-WiFi] %s 已连 WiFi 但 wlan0 没 IP，跳过", serial)
+				continue
+			}
+			if !m.sameSubnet(ip) {
+				m.debugf("[扫描USB-WiFi] %s 的 %s 与本机不同网段，跳过", serial, ip)
+				continue
+			}
+			addr := fmt.Sprintf("%s:%d", ip, port)
+			t0 := time.Now()
+			usbWifiSkipIPs[ip] = true
+			usbMerged[sn] = true // 同 SN 后续若再从别的地址扫到，不再重复合并/计数
+			wifiSNs[sn] = true
+			m.mu.Lock()
+			m.pinAliasLocked(sn, addr)
+			m.lastKnownIsTV[addr] = u.meta.IsTV
+			m.mu.Unlock()
+			// 端口未开就先 tcpip 再等端口就绪（上限 2.5s），然后只 connect 一次
+			opened := netprobe.PortOpen(ip, port, 300*time.Millisecond)
+			didTcpip := false
+			if !opened {
+				didTcpip = true
+				_, _ = m.adb.TCPIP(serial, port)
+				deadline := time.Now().Add(2500 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					if netprobe.PortOpen(ip, port, 300*time.Millisecond) {
+						opened = true
+						break
+					}
+					time.Sleep(150 * time.Millisecond)
+				}
+			}
+			connected := m.adb.ConnectTimeout(addr, 2*time.Second) && m.waitAdbOnline(addr, 1*time.Second)
+			costMs := float64(time.Since(t0).Microseconds()) / 1000
+			portText := "未通"
+			if opened {
+				portText = "已通"
+			}
+			tcpText := ""
+			if didTcpip {
+				tcpText = "，已发 tcpip"
+			}
+			connText := "失败，先乐观上屏"
+			if connected {
+				connText = "成功"
+			}
+			m.debugf("[扫描USB-WiFi] %s 三要素满足 → %s（端口%s%s），扫描期 connect %s（%.0fms）",
+				serial, addr, portText, tcpText, connText, costMs)
+			// 只要拿到 IP + 三要素，connect 成功与否都乐观加入上屏列表
+			lived = append(lived, devInfo{serial: addr, isUSB: false, meta: store.KnownDevice{
+				Serial: sn, Brand: u.meta.Brand, Model: u.meta.Model, Market: u.meta.Market,
+				Android: u.meta.Android, LastIP: ip, IsTV: u.meta.IsTV}})
+			m.debugf("[N] USB 设备 %s 的 WiFi %s 预检命中（connect %s）→ 直接加入上屏列表", serial, addr, connText)
+			if !connected {
+				usbWifiRetry = append(usbWifiRetry, usbWifiCandidate{sn: sn, usbSerial: serial, ip: ip, port: port})
+			}
+		}
+	}
 
 	// ---- 阶段二：先纯 TCP 扫一遍，判定是不是僵尸网段 ----
 	// 僵尸网段（VPN 隧道 / 防火墙全端口回 SYN-ACK）里每个 IP 都"端口开放"，
@@ -1178,8 +1262,8 @@ func (m *Model) scanLAN(warmHits []string) {
 
 	// 僵尸判定完成。N 保持"已确认设备数"（= USB 台数），
 	// 之后每确认一台 WiFi 新设备再 +1 —— 绝不回退。
-	liveN := len(lived)
-	m.debugf("[N] 僵尸判定完成：USB=%d 候选=%d，N 从 %d 开始", len(lived), len(preHits), liveN)
+	liveN := usbCount // 只算 USB 台数；乐观 WiFi 候选与 USB 是同一台，不能计入 N
+	m.debugf("[N] 僵尸判定完成：USB=%d 候选=%d，N 从 %d 开始", usbCount, len(preHits), liveN)
 	m.mu.Lock()
 	m.scanDeviceCount = liveN
 	m.scan.Phase = fmt.Sprintf("正在扫描，发现 %d 台设备…", m.scanShownCount)
@@ -1191,12 +1275,16 @@ func (m *Model) scanLAN(warmHits []string) {
 	// n = 设备总数；u = 其中"靠 USB 认识"的台数。
 	//   WiFi 的 SN 与 USB 一致 → 同一台，n 不动、u-1（合并）
 	//   SN 不一致 / 没有 USB  → 新设备，n+1、u 不动
-	n := len(lived)
+	n := usbCount
 	// 本轮「端口通但 adb 连不上 / 读不到 SN」的地址：不算一台，收尾时给一句按设备类型说的提示。
 	var unreachable []string
 	// 毫秒耗时换算（2026-12-19 与 mac 对齐：connect/等online/getprop 分步写到 debug.log）
 	ms := func(t time.Time) float64 { return float64(time.Since(t).Microseconds()) / 1000 }
 	for _, ip := range preHits {
+		if usbWifiSkipIPs[ip] {
+			m.debugf("[扫描] %s 已由 USB 预检处理，跳过串行 WiFi 确认", ip)
+			continue
+		}
 		countMu.Lock()
 		addr := fmt.Sprintf("%s:%d", ip, port)
 		t0 := time.Now()
@@ -1424,6 +1512,22 @@ func (m *Model) scanLAN(warmHits []string) {
 	identifyStart := time.Now()
 	found = append(found, targets...)
 
+	// USB 预检候选：扫描期 connect 失败的在假识别阶段再试一次（仅一次，不重试）
+	failedRetryAddrs := map[string]bool{}
+	for _, c := range usbWifiRetry {
+		addr := fmt.Sprintf("%s:%d", c.ip, c.port)
+		t0 := time.Now()
+		ok := m.adb.ConnectTimeout(addr, 1500*time.Millisecond) && m.waitAdbOnline(addr, 600*time.Millisecond)
+		costMs := float64(time.Since(t0).Microseconds()) / 1000
+		if ok {
+			m.pinAlias(c.sn, addr)
+			m.debugf("[扫描USB-WiFi] %s 假识别阶段第 2 次 connect 成功（%.0fms）", addr, costMs)
+		} else {
+			failedRetryAddrs[addr] = true
+			m.debugf("[扫描USB-WiFi] %s 假识别阶段第 2 次 connect 失败（%.0fms）→ 无线仍乐观上屏，交给保护轮询", addr, costMs)
+		}
+	}
+
 	// 快判据没认出电视的，趁"正在识别"这段补查一次 features（命中任一条即判定电视）
 	tvStart := time.Now()
 	// ⚠️ **同一台设备只查一次**（2026-12-13）：与 USB 同台的无线地址也会进 lived，
@@ -1431,6 +1535,12 @@ func (m *Model) scanLAN(warmHits []string) {
 	// 停留会被白白撑长。按 SN 去重，与 macOS 的「已有结论就跳过」同构。
 	tvChecked := map[string]bool{}
 	for _, d := range lived {
+		// 乐观上屏但两次 connect 都没连上的无线地址：跳过 features 补查，
+		// 否则白等满 3s 超时会拖慢上屏第一帧
+		if failedRetryAddrs[d.serial] {
+			m.debugf("[电视判定] %s WiFi 尚未连上，跳过 features 补查（保持乐观上屏）", d.serial)
+			continue
+		}
 		sn := d.meta.Serial
 		if sn == "" {
 			sn = d.serial
@@ -1593,6 +1703,8 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.redetecting = false
 	m.progressFilling = false
 	m.scanStage = ""
+	// 上屏第一帧后的第一轮完整轮询走特殊保护（只消费一次）
+	m.specialPollPending = true
 	m.mu.Unlock()
 	// 扫描结果为准：不再 refreshDevices，否则 adb 里的残留 transport 会把
 	// 刚扫描为空的结果又填回来（"幽灵设备"）。设备列表已由识别阶段写入。

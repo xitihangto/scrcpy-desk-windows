@@ -105,6 +105,9 @@ func (m *Model) syncDeviceRowLogsLocked(rows []RowState) []string {
 		m.rowLogPrev = nil
 		return nil
 	}
+	// 保护轮询那一帧：本轮 UI 设备栏日志静音（只消费一次；基线照更新，不补发）
+	silent := m.rowLogSilentOnce
+	m.rowLogSilentOnce = false
 
 	curr := make([]rowLogSnap, 0, len(rows))
 	seen := make(map[string]bool, len(rows))
@@ -203,6 +206,10 @@ func (m *Model) syncDeviceRowLogsLocked(rows []RowState) []string {
 	}
 
 	m.rowLogPrev = curr
+	if silent {
+		m.debugf("[保护轮询] 本轮 UI 日志静音（差异 %d 行不输出、不补发）", len(lines))
+		return nil
+	}
 	if len(lines) > 0 {
 		m.log = append(m.log, lines...)
 		if len(m.log) > 400 {
