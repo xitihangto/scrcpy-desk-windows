@@ -153,7 +153,8 @@ ScrcpyDesk-Windows-amd64\
 
 ## 设计约束（从 macOS 版踩坑得来，改代码前先看）
 
-- **投屏期间禁碰网络**：不探测端口、不 `adb disconnect`、不重启 adb server、不 `adb tcpip`、不扫描
+- **投屏期间只保留状态观察**：只读状态 / presence 两拍确认照常跑；会破坏投屏链路的主动操作
+  （600ms 端口探测 + disconnect、`adb disconnect` 清理、自动重连、USB→Wi-Fi 的 `adb tcpip`）投屏中一律跳过
   —— 否则会出现"看着看着自己断"
 - **虚拟网卡一律不扫**：Hyper-V / WSL / Tailscale / ZeroTier / VirtualBox / VMware / WireGuard 全部排除；
   判断依据是网卡身份，**不是网段**
@@ -169,6 +170,9 @@ scripts/build.sh 0.6.2       # 交叉编译 amd64 + arm64，产出 dist/*.zip（
 ```
 
 纯 Go 实现（`github.com/jchv/go-webview2`），**不需要 mingw/cgo**，在 macOS 上直接交叉编译。
+
+> 每次编译后的固定收尾：把桌面部署目录 `~/Desktop/ScrcpyDesk-Windows-arm64/` 的 `ScrcpyDesk.exe` 同步更新到与 `dist/` 一致；
+> 若 `bin/`、`icon.ico` 等资源有变动也一并同步，并核对 sha256 与构建戳（`strings ScrcpyDesk.exe | grep 'YYMMDD-HHMM'`）。
 
 调试参数：
 

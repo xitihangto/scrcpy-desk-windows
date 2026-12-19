@@ -8,7 +8,7 @@
 
 ## 零、最高优先级原则：Windows 界面必须按系统 DPI 自适配
 
-> 用户 2026-12-05 定，**优先级仅次于"投屏期间禁碰网络"**。
+> 用户 2026-12-05 定，**优先级仅次于「投屏期间保护投屏链路」（只读状态观察照常，主动操作跳过）**。
 
 Windows 上任何"界面尺寸/位置/字号"的判断，**都必须在运行时读取系统设置再计算**，
 不能写死物理像素。理由：Windows 的缩放比例可能是 100% / 125% / 150% / 200% / 300%
@@ -43,11 +43,13 @@ Scrcpy Desk 的 Windows 版：给 [scrcpy](https://github.com/Genymobile/scrcpy)
 - 投屏：调用官方 `scrcpy.exe`，画面仍是 scrcpy 自己的原生窗口
 - 设计基准：**1:1 复刻 macOS 版**（配色/圆角/间距/字号，见 §五）
 
-macOS 版在 `../ScrcpyDesk/`（SwiftUI），已发布到 v1.0.9，所有产品规则都从那边继承。
+macOS 版在 `../ScrcpyDesk/`（SwiftUI），当前已发版 v1.2.2（win 已发版 v0.6.2；两端本地另有未发版提交），所有产品规则都从那边继承。
 
 ---
 
-## 二、当前状态（2026-12-05）
+## 二、当前状态（2026-12-05 接手时快照）
+
+> ⚠️ 本节是 2026-12-05 的状态记录；最新状态见 `START-HERE.md` §二。
 
 ### 能用的
 
@@ -104,7 +106,7 @@ ScrcpyDesk-Windows/
 
 ```bash
 scripts/fetch-scrcpy.sh        # 首次：拉官方 scrcpy win64 到 vendor-bin/
-scripts/build.sh 0.2.8         # 产出 dist/ScrcpyDesk-Windows-{amd64,arm64}.zip
+scripts/build.sh 0.6.2         # 产出 dist/ScrcpyDesk-Windows-{amd64,arm64}.zip
 ```
 
 需要 `go-winres`（改了 `winres/` 里的图标或清单后要重新生成 syso）：
@@ -126,7 +128,8 @@ go build -trimpath -ldflags "-s -w -H=windowsgui" -o dist\ScrcpyDesk.exe .
 
 ## 四、必须遵守的规则（都是踩坑换来的）
 
-1. **投屏运行期间禁碰网络**：不探测端口、不 `adb disconnect`、不重启 adb server、不 `adb tcpip`、不扫描。
+1. **投屏运行期间只保留只读状态观察**：状态轮询 / presence 两拍确认照常；会破坏投屏链路的主动操作
+   （端口探测 + `adb disconnect`、自动重连、`adb tcpip`、扫描）投屏中一律跳过。
    违反会出现「投屏看着看着自己断」。
 2. **Wi-Fi 优先、USB 兜底**：只要无线在线就走无线；`active` 不能残留成 USB 串号。
 3. **虚拟网卡一律不扫**：Hyper-V / WSL / Tailscale / ZeroTier / VirtualBox / VMware / WireGuard 全排除。
@@ -224,7 +227,7 @@ go build -trimpath -ldflags "-s -w -H=windowsgui" -o dist\ScrcpyDesk.exe .
 2. 声音问题已知结论：先看**手机媒体音量**（见 §二），不要一上来怀疑 SDL/声卡
 3. 补齐功能：多设备场景、扫描在「已连接」状态下的行为、托盘/最小化（未做）
 4. 排版与仓库：本地 git 尚无远端，**按用户要求先不建 GitHub 仓库**，等确认可用后再建
-5. 版本号现在是 `0.2.8`（macOS 版是 `1.0.9`），界面里的「关于」卡片也是这个值
+5. 版本号现在是 `0.6.2`（macOS 版是 `1.2.2`），界面里的「关于」卡片也是这个值
 
 ---
 

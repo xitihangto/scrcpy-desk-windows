@@ -16,7 +16,9 @@
 
 ---
 
-## 二、现在的状态（2026-12-14）
+## 二、现在的状态（2026-12-19）
+
+当前版本 **v0.6.2**（已发版），本地另有未发版提交（最新 `59348a3`，扫描期 USB WiFi 预检 + 保护轮询，已 Windows 真机实测通过，详见 `.workbuddy/memory/`）。
 
 ### 已验证可用
 
@@ -27,6 +29,7 @@
 | USB 连接 + 自动 `adb tcpip` 切无线 | ✅（飞牛直通、para 均验证过） |
 | 无线投屏、画质参数、停止/退出清理 | ✅ |
 | 重置 App（断连接 + 全清 + 暂停自动） | ✅ |
+| adb 自愈 / 单实例 / 多设备与设备栏日志 | ✅（真机实测通过） |
 
 ### 已知限制
 
@@ -66,7 +69,8 @@ dist\run\ScrcpyDesk.exe
 
 ## 五、改代码前必读的几条铁律
 
-1. **投屏运行期间禁碰网络**：不探测端口、不 `adb disconnect`、不重启 adb、不 `adb tcpip`、不扫描。
+1. **投屏运行期间只保留只读状态观察**：状态轮询 / presence 两拍确认照常；会破坏投屏链路的主动操作
+   （600ms 端口探测 + disconnect、`adb disconnect` 清理、自动重连、`adb tcpip`、扫描）投屏中一律跳过。
    违反会出现"投屏看着看着自己断"。
 2. **Wi-Fi 优先、USB 兜底**：只要无线在线就用无线。
 3. **虚拟网卡一律不扫**：Hyper-V / WSL / Tailscale / ZeroTier / VirtualBox / VMware / WireGuard。
@@ -84,8 +88,8 @@ dist\run\ScrcpyDesk.exe
 **只有 CI 构建，任何情况下都不要本地打包上传。**
 
 ```bash
-git tag v0.2.8
-git push origin v0.2.8
+git tag v0.6.2
+git push origin v0.6.2
 ```
 
 CI（`.github/workflows/build.yml`）会自动：
@@ -115,8 +119,7 @@ CI（`.github/workflows/build.yml`）会自动：
 - [ ] 长期稳定性测试（长时间投屏是否会掉）
 - [ ] 小米 / OPPO / vivo 等非华为机型实测
 - [ ] 评估"程序内置 ADB 驱动 + 一键安装"的可行性
-- [ ] adb 自愈五项（全员让路 / 命令超时 / 报错复核 / 静默收敛 / 长文案带进程号）真机复测
-- [ ] 补齐 CHANGELOG（12-14 那一批改动尚未记录）
+- [ ] 未实测分支：自愈「试满 2 次放弃」、重连后核对 SN 发现不一致（需第二台设备顶掉同一 IP）
 
 ---
 

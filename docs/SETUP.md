@@ -40,8 +40,10 @@ dist\ScrcpyDesk.exe
 | 文件 | 内容 |
 |---|---|
 | `settings.json` | 画质参数 |
-| `device.json` | 上次连接的设备 |
-| `known.json` | 机型缓存 |
+| `last.log` | 运行日志（release 渠道） |
+| `zombie_prefixes.json` | 僵尸网段缓存（重置 App 时清除） |
+
+**设备信息不落盘**（型号、序列号、地址只在内存）；旧版本留下的 `device.json`、`known.json` 会在启动时被清掉。
 
 **日志位置按构建渠道区分**（`-X main.buildChannel`）：
 
@@ -61,7 +63,7 @@ dist\ScrcpyDesk.exe
 
 ```bash
 scripts/fetch-scrcpy.sh          # 下载官方 scrcpy win64 到 vendor-bin/
-scripts/build.sh 0.2.8           # 产出 dist/ScrcpyDesk-Windows-{amd64,arm64}.zip
+scripts/build.sh 0.6.2           # 产出 dist/ScrcpyDesk-Windows-{amd64,arm64}.zip
 ```
 
 产物目录结构（解压即用）：
@@ -115,9 +117,7 @@ type "$env:APPDATA\ScrcpyDesk\last.log"
 1. 插上手机，确认手机上「USB 调试」已授权
 2. 手机通知栏把 USB 用途改成 **「传照片」或「传文件」**（不要「仅充电」）
 3. 跑 `dist\ScrcpyDesk.exe`，点「启动投屏」
-4. **听有没有声音** —— 这是目前唯一未在真机确认的点
-
-如果没声音：见 HANDOFF 第二节「明确未解决」，那里写了排查方向。
+4. 若没声音：先看**手机媒体音量**（旧问题已结案，不是程序 bug，见 HANDOFF 第二节）
 
 ---
 
