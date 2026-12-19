@@ -45,7 +45,11 @@ const ICON_PHONE_SM = `<svg width="12" height="12" viewBox="0 0 24 24" fill="non
 const LOG_ICON_TV = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#3A3A3C" stroke-width="1.8" stroke-linejoin="round" style="vertical-align:-1px;margin-right:4px"><rect x="2.2" y="4.6" width="19.6" height="13.2" rx="1.6"/><rect x="4" y="6.4" width="16" height="9.6" fill="#3A3A3C" stroke="none"/><path d="M8.6 21h6.8" stroke-linecap="round"/><path d="M12 17.8v3.2"/></svg>`;
 const LOG_ICON_PHONE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#3A3A3C" stroke-width="1.8" stroke-linejoin="round" style="vertical-align:-1px;margin-right:4px"><rect x="7" y="2.2" width="10" height="19.6" rx="2.2"/><rect x="8.5" y="4.4" width="7" height="14.2" fill="#3A3A3C" stroke="none"/><path d="M11 20.6h2" stroke-linecap="round"/></svg>`;
 const ICON_REFRESH = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#1f2328" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:3px"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`;
-const ICON_NONE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#DE5257" stroke-width="2.2" stroke-linecap="round"><rect x="7" y="2" width="10" height="20" rx="2.4"/><path d="M4 4l16 16"/></svg>`;
+const ICON_NONE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#DE5257" stroke-width="2.2" stroke-linecap="round" style="vertical-align:-1px;margin-left:5px"><rect x="7" y="2" width="10" height="20" rx="2.4"/><path d="M4 4l16 16"/></svg>`;
+// 电视/盒子离线图标（Lucide monitor-off，2026-12-19 预览候选；颜色沿用离线红 #DE5257）
+const ICON_NONE_TV = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#DE5257" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-left:5px"><path d="M12 17v4"/><path d="M17 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 1.184-1.826"/><path d="m2 2 20 20"/><path d="M8 21h8"/><path d="M8.656 3H20a2 2 0 0 1 2 2v10a2 2 0 0 1-.293 1.042"/></svg>`;
+// 左栏空位占位图标（2026-12-20 暂定 J = circle-minus / 备选 D = link-off；当前临时切 D 对比；中性深灰，线宽 1.5）
+const ICON_PLACEHOLDER = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#3A3A3C" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="flex:0 0 auto"><path d="M11.328 5.672 12.5 4.5a5 5 0 0 1 8.415 3.51A5 5 0 0 1 19.5 11.5l-1.172 1.172"/><path d="m13 18-1.5 1.5a5 5 0 0 1-8.415-3.51A5 5 0 0 1 4.5 12.5L6 11"/><path d="M14.828 9.172 15 9"/><path d="m2 2 20 20"/><path d="m9 15 3-3"/></svg>`;
 // 提示条用的圆圈 i（与 mac 的 info.circle.fill 对齐）
 const ICON_INFO = `<svg width="12" height="12" viewBox="0 0 24 24" fill="#FFFFFF"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 4.6a1.3 1.3 0 1 1 0 2.6 1.3 1.3 0 0 1 0-2.6zM13.4 17h-2.8v-6.4h2.8V17z"/></svg>`;
 // 「画质与参数」三行左侧图标：取自用户 2026-12-19 提供的 ink 重设计网页（lucide 24 viewBox：monitor / gauge / film）
@@ -499,7 +503,7 @@ function renderRowsDOM(s) {
     // 只换图标和文字，这样高度、行距、字重、对齐必然与设备行一致
     setHTML("rows", `
       <div class="row">
-        <div class="row-icons single">${ICON_NONE}</div>
+        <div class="row-icons single">${ICON_PLACEHOLDER}</div>
         <div class="row-main row-main-cn">
           <div class="row-title">未检测到设备</div>
           <div class="row-sub">插上数据线，或点右上角「重新探测」</div>
@@ -514,7 +518,7 @@ function renderRowsDOM(s) {
     const icons = [
       r.usb ? ICON_USB : "",
       r.wifi ? ICON_WIFI : "",
-      offline ? ICON_NONE : "",
+      offline ? ICON_PLACEHOLDER : "",
     ].filter(Boolean).join("");
     const single = (r.usb ? 1 : 0) + (r.wifi ? 1 : 0) < 2;
     const tags = [
@@ -535,7 +539,7 @@ function renderRowsDOM(s) {
     return `<div class="row">
       <div class="row-icons ${single ? "single" : ""}">${icons}</div>
       <div class="row-main">
-        <div class="row-title">${esc(r.title)}${r.isTV ? ICON_DISPLAY_SM : ICON_PHONE_SM}</div>
+        <div class="row-title">${esc(r.title)}${offline ? (r.isTV ? ICON_NONE_TV : ICON_NONE) : (r.isTV ? ICON_DISPLAY_SM : ICON_PHONE_SM)}</div>
         <div class="row-sub">${esc(r.sub)}</div>
       </div>
       <div class="row-right">
