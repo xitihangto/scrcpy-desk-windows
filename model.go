@@ -21,7 +21,7 @@ import (
 	"scrcpydesk/internal/usbprobe"
 )
 
-const appVersion = "0.8.0"
+const appVersion = "0.9.0"
 
 // ---------- 发给前端的状态 ----------
 
