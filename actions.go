@@ -18,12 +18,6 @@ import (
 
 // ---------- 插线自动探测 ----------
 
-// probeNewUSBFn 新插上的 USB 设备探测一次它的 Wi-Fi（读 IP → tcpip → connect）。
-// 每台设备只做一次：记录在 usbWifiProbeAt 里，绝不重试、绝不循环。
-// nameFor 按 SN 实时取显示名：优先总参数 presence 里的 market，其次 brand+model。
-// 避免"识别 market 之前就把 ABR-AL00 固化下来"。
-// nameFor 按 SN 实时取显示名：优先总参数 presence 里的 market，其次 brand+model。
-// 结果会剔除方括号——前端用 [[TV]] / [[PHONE]] 做图标占位，名字里带方括号会被误判。
 // releasePendingIdentifyLocked 放行「待识别」的新设备：识别完（或识别失败）就和设备行
 // **同一帧**一起上屏（「列表加入」日志统一由 snapshot 的上屏行差异生成，不在这里打）。
 // 这一轮不在线（还在握手）的先不放，等它真正在线、被识别过再说。
@@ -157,18 +151,20 @@ func (m *Model) markWifiOnline(sn, addr string) {
 		st = &DevicePresence{}
 		m.presence[sn] = st
 	}
+	wasOnlineWifi := st.HasWifi && st.IsOnline
 	st.HasWifi = true
 	st.IsOnline = true
-	// 恢复第一拍立即生效：清掉两拍 pending 与探测失败退避（与 mac markWifiOnline 对齐）
+	// 恢复第一拍立即生效：清掉两拍 pending（与 mac markWifiOnline 对齐）
 	st.OfflinePending = false
 	st.WifiDropPending = false
 	st.UsbDropPending = false
-	st.ProbeFailCount = 0
-	st.ProbeBlockedUntil = time.Time{}
+	if !wasOnlineWifi {
+		st.WifiFresh = true // 本轮新上屏的 WiFi 状态锁定（下轮才开始两拍）
+	}
 	if st.Serial == "" {
 		st.Serial = sn
 	}
-	if addr != "" && st.LastIP == "" {
+	if addr != "" {
 		if ip := strings.SplitN(addr, ":", 2)[0]; ip != "" {
 			st.LastIP = ip
 		}
@@ -204,137 +200,13 @@ func (m *Model) markWifiOnline(sn, addr string) {
 	m.debugf("[总参数] %s 无线已连上（%s），标记为在线", sn, addr)
 }
 
-// retryOfflineWireless 掉线无线设备自动重连（与 macOS 一致）：
-// 每轮 2 秒轮询把"已知地址但现在离线"的设备各 connect 一次；
-// 连上后下一轮轮询看到它在 adb 里就会自动标回在线，不用用户手点「连接」。
-func (m *Model) retryOfflineWireless() {
-	m.mu.Lock()
-	if m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
-		m.scan.Running || m.scanStage == "identifying" || m.redetectRequested {
-		m.mu.Unlock()
-		return
-	}
-	// ⚠️ 服务僵死中别往队列里塞重连任务（mac 同）：僵死时每个 connect 都要白等满超时，
-	// 一台设备一个任务，队列越积越长、界面点不动。服务都不回应了，重连必然失败，省掉。
-	if m.serverStuckNotified {
-		m.mu.Unlock()
-		return
-	}
-	// ⚠️ 自愈期间不重连（2026-12-14 用户定的 A 方案）：自愈自己会连，
-	// 这里再连一次就是和它抢 5037（adb 客户端还会顺手起 server）。
-	if m.healing {
-		m.mu.Unlock()
-		return
-	}
-	type target struct{ addr, sn string }
-	var addrs []target
-	epoch := m.reconnectEpoch
-	if m.reconnectInFlight == nil {
-		m.reconnectInFlight = map[string]uint64{}
-	}
-	for key, st := range m.presence {
-		// 与 mac 对齐：离线待确认期间（OfflinePending）也尝试重连，
-		// 下一轮若恢复就能第一时间把状态保持回来。
-		if st != nil && (!st.IsOnline || st.OfflinePending) && st.LastIP != "" {
-			addr := st.LastIP + ":5555"
-			// 同地址在途去重：2 秒轮询 × 1.5 秒 connect 超时不再叠出一堆 goroutine。
-			// 用户点重新探测会递增 epoch 并清空在途表。
-			if prev, ok := m.reconnectInFlight[addr]; ok && prev == epoch {
-				continue
-			}
-			sn := st.Serial
-			if sn == "" {
-				sn = key
-			}
-			addrs = append(addrs, target{addr, sn})
-		}
-	}
-	for _, t := range addrs {
-		m.reconnectInFlight[t.addr] = epoch
-	}
-	m.mu.Unlock()
-	for _, t := range addrs {
-		m.debugf("[自动重连] 尝试 %s（期望 SN %s）", t.addr, t.sn)
-		go func(a, expected string, ep uint64) {
-			defer func() {
-				m.mu.Lock()
-				if cur, ok := m.reconnectInFlight[a]; ok && cur == ep {
-					delete(m.reconnectInFlight, a)
-				}
-				m.mu.Unlock()
-			}()
-			// 已点重新探测（epoch 变了）：旧任务直接作废，不跑任何 adb 命令/状态变更。
-			if !m.reconnectEpochValid(ep) {
-				return
-			}
-			if !m.adb.ConnectTimeout(a, 1500*time.Millisecond) {
-				if !m.reconnectEpochValid(ep) {
-					return
-				}
-				m.debugf("[自动重连] %s 失败", a)
-				return
-			}
-			if !m.reconnectEpochValid(ep) {
-				return
-			}
-			// 连上了先核对 SN：对不上说明这个 IP 已经归别的设备，必须忽略它。
-			// ⚠️ 只有**真读到了 SN**（meta.SNReal）才能比。FetchMeta 读失败时 SN 会被兜底成
-			// 地址本身，旧代码只判 `meta.SN != "" && meta.SN != expected`，于是「读失败」
-			// 被误判成「IP 换设备了」→ 删 serialAlias + 主动 Disconnect。
-			// 电视/盒子的 adb 时好时坏（connect 成功但 getprop 返回空），
-			// 实测被这一条连续误判 12 次、反复踢下线 —— 越帮越忙。
-			meta := m.adb.FetchMetaTimeout(a, 1800*time.Millisecond)
-			if !m.reconnectEpochValid(ep) {
-				return
-			}
-			if !meta.SNReal {
-				m.debugf("[自动重连] %s 连上了但读不到 SN，本轮不核对（保留原映射，不断开）", a)
-				return
-			}
-			if meta.SN != expected {
-				if !m.reconnectEpochValid(ep) {
-					return
-				}
-				m.debugf("[自动重连] %s 的 SN 变成了 %s（原为 %s），IP 已被别的设备占用，忽略", a, meta.SN, expected)
-				m.mu.Lock()
-				delete(m.serialAlias, a)
-				m.mu.Unlock()
-				m.adb.Disconnect(a)
-				return
-			}
-			if !m.reconnectEpochValid(ep) {
-				return
-			}
-			m.debugf("[自动重连] %s 成功，SN 核对通过", a)
-			// 2026-12-14 与 mac 对齐：连上并核对通过后**当场**固化映射 + 标回在线，
-			// 不能再干等下一轮轮询 —— 映射没固化时下一轮认的是地址，序列号那条永远离线，
-			// 结果就是每秒重连一次空转。
-			m.pinAlias(meta.SN, a)
-			if !m.reconnectEpochValid(ep) {
-				return
-			}
-			m.markWifiOnline(meta.SN, a)
-		}(t.addr, t.sn, epoch)
-	}
-}
-
-// reconnectEpochValid 自动重连任务代次校验（与 mac 对齐）。
-func (m *Model) reconnectEpochValid(epoch uint64) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.reconnectEpoch == epoch
-}
-
-// adoptWirelessBySN adb 列表里出现**不认识**的无线地址 → 读一次序列号核对，
-// 对得上总参数里某台「已认识但当前不在场」的设备 → 认领，让它用 WiFi 重新上线。
+// adoptWirelessBySN adb 列表里出现**不认识**的无线地址 → 读一次序列号：
+// 序列号命中设备栏里的已知设备就补上 WiFi 状态（锁定）；读到的真实 SN 不属于现有设备，
+// 就当新设备自动上屏（WiFi 状态，锁定）；读不到真实 SN 时本轮不认领、下一轮再试（2026-12-21 用户定：
+// 取消冷却表，每个轮询只试一次，读不到顺延下一轮）。
 //
-// 2026-12-14 与 mac 对齐。**为什么需要**：纯 USB 设备拔线后，总参数里没有它的 IP：
-//
-//	① 自动重连要求「记着 IP」→ 永远轮不到它；
-//	② 就算 adb 里出现了它的无线地址，轮询的 C 规则也会当成「不认识的新设备」丢掉。
-//
-// ⛔ 这是「连上设备读到序列号再核对」，**不是由 IP 反查身份** —— 合法途径。
-// ⛔ 认不出来的地址**什么都不做**（不删映射、不断开）—— 那是别人的设备或别的 app 的连接。
+// ⛔ 只认「连上设备读到序列号再核对」，绝不由 IP 反查身份。
+// ⛔ 认不出来的地址**不删映射、不断开**（那是别人的设备或别的 app 的连接）。
 //
 // 必须在轮询里、C 规则过滤**之前**调用。
 func (m *Model) adoptWirelessBySN(list []adb.Device) {
@@ -349,563 +221,447 @@ func (m *Model) adoptWirelessBySN(list []adb.Device) {
 		if d.IsUSB || !d.Online() || !strings.Contains(d.Serial, ":") {
 			continue
 		}
-		if m.snVerifiedAddrs[d.Serial] {
-			continue
-		}
 		if m.isKnownSerialLocked(d.Serial, false) {
 			continue
 		}
 		candidates = append(candidates, d.Serial)
 	}
 	m.mu.Unlock()
-	if len(candidates) == 0 {
-		return
-	}
-
 	for _, addr := range candidates {
+		ip := strings.SplitN(addr, ":", 2)[0]
 		meta := m.adb.FetchMetaTimeout(addr, 1800*time.Millisecond)
-		// ⚠️ 「有没有真读到 SN」必须看 SNReal —— FetchMeta 读失败时 SN 会被兜底成地址本身，
-		//    判 `SN == ""` 是死代码（这条坑 2026-12-13 踩过）。
-		if !meta.SNReal {
-			// 读不到序列号多半是 adb 抽风，**不记表**，下一轮还能再试
-			m.debugf("[WiFi认领] %s 读不到序列号，下一轮再试（保留原状，不断开）", addr)
+		// ⚠️ 「有没有真读到 SN」必须看 SNReal —— FetchMeta 读失败时 SN 会被兜底成地址本身。
+		if !meta.SNReal || meta.SN == "" {
+			m.debugf("[WiFi认领] %s 读不到序列号，本轮不认领（不断开，下一轮再试）", addr)
 			continue
 		}
-		// 拿到明确结论了，记一笔，别每 2 秒重读一遍
+		got := meta.SN
 		m.mu.Lock()
-		m.snVerifiedAddrs[addr] = true
-		st := m.presence[meta.SN]
-		m.mu.Unlock()
-		if st == nil {
-			m.debugf("[WiFi认领] %s 的序列号 %s 不在总参数里 → 是别的设备，不认领", addr, meta.SN)
-			continue
+		key, pst := m.presenceKeyForSNLocked(got)
+		isNew := key == "" || pst == nil
+		if key != "" && key != got && pst != nil && m.presence[got] == nil {
+			m.presence[got] = pst
+			delete(m.presence, key)
 		}
-		m.mu.Lock()
-		online := st.IsOnline
 		m.mu.Unlock()
-		if online {
-			// 这台此刻在线（多半是同台的另一条链路），交给既有逻辑处理，不抢
-			m.debugf("[WiFi认领] %s 的序列号 %s 当前在线，不认领", addr, meta.SN)
-			continue
-		}
-		m.debugf("[WiFi认领] %s 的序列号 %s 与已认识但离线的设备一致 → 认领，用 WiFi 重新上线", addr, meta.SN)
-		m.pinAlias(meta.SN, addr)
-		m.markWifiOnline(meta.SN, addr)
-	}
-}
-
-// reviveOfflineByScan 纯 USB 识别的设备掉线后，主动扫网段找 5555 端口，
-// 连上后核对序列号，对得上就认领 —— 让它用 WiFi 形式重新上线。
-//
-// 2026-12-14 与 mac 对齐（mac `3e22469`）。**只靠轮询，不靠 mDNS**。
-//
-// **为什么 adoptWirelessBySN 不够**：它只能覆盖「adb 列表里已经出现」的情况；
-// 而纯 USB 设备拔线后，adb 列表里压根不会有它的无线地址 —— adb 不会凭空去连一台设备，
-// 必须有人发 connect。所以必须轮询里主动扫网段去连。
-//
-// **做法（流式）**：并发探本机网段的 5555 端口，**哪个地址一有响应就立刻**
-// connect → 读序列号核对 → 对得上总参数里某台「已认识但当前不在场」的设备 → 认领上屏。
-// 不等整轮扫完 —— 实测有响应的地址 5~50 毫秒就回来了，
-// 而没人应答的地址要等满超时，等它们纯属浪费。
-//
-// ⛔ 这是「连上设备读到序列号再核对」，**不是由 IP 反查身份** —— 合法途径。
-// ⛔ 认不出来的地址**什么都不做**（不删映射、不断开）。
-//
-// **负担（2026-12-14 mac 实测）**：整轮 253 个地址 0.41 秒、CPU 33 毫秒（占单核 8%），
-// 内存不涨、连接用完即关不泄漏。挂在 2 秒轮询里，CPU 占比约 1.6%。
-//   - 只在「确实有设备掉线、且它没有 IP 记录」时才扫；都在线时零开销；
-//   - 投屏期间绝不跑（最高优先级原则）；
-//   - 扫描不阻塞轮询（探测在 goroutine 上跑，本函数立刻返回）。
-func (m *Model) reviveOfflineByScan() {
-	m.mu.Lock()
-	// 投屏期间绝不碰网络；探测期间总参数正在重建，也不跑
-	if m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
-		m.scan.Running || m.scanStage == "identifying" {
-		m.mu.Unlock()
-		return
-	}
-	// ⚠️ 服务僵死时别白等（mac 同）
-	if m.serverStuckNotified {
-		m.mu.Unlock()
-		return
-	}
-	// ⚠️ 自愈期间不扫（2026-12-14 用户定的 A 方案）：扫到地址就会去 connect，
-	// 等于和自愈抢 5037。
-	if m.healing {
-		m.mu.Unlock()
-		return
-	}
-	// 上一轮探测还没全部结束就别再起一轮（流式改造后不再等，所以要自己挡）
-	if m.reviveScanInFlight {
-		m.mu.Unlock()
-		return
-	}
-	// 只为「已认识、当前不在场、且没有 IP 记录」的设备跑 —— 有 IP 的交给自动重连
-	var orphanKeys []string
-	for key, st := range m.presence {
-		if st != nil && !st.IsOnline && st.LastIP == "" {
-			orphanKeys = append(orphanKeys, key)
-		}
-	}
-	if len(orphanKeys) == 0 {
-		m.mu.Unlock()
-		return
-	}
-	// 节流：两次扫描至少隔 2 秒（与轮询同频）
-	if !m.lastReviveScanAt.IsZero() && time.Since(m.lastReviveScanAt) < m.reviveScanInterval {
-		m.mu.Unlock()
-		return
-	}
-	m.lastReviveScanAt = time.Now()
-	port := 5555
-	if m.record != nil && m.record.Port != 0 {
-		port = m.record.Port
-	}
-	m.reviveScanInFlight = true
-	m.mu.Unlock()
-
-	// ⚠️ 下面两件事都要做 I/O（读僵尸清单文件 / 枚举网卡），**必须在锁外**做 ——
-	// 界面读状态也要抢这把锁，持锁做 I/O 会让界面卡顿。
-	zombies := map[string]bool{}
-	for _, z := range m.st.LoadZombiePrefixes() {
-		zombies[z] = true
-	}
-	var hosts []string
-	for _, ifc := range netprobe.LocalIPv4s() {
-		if zombies[ifc.Prefix] {
-			continue // VPN 伪造端口全开的网段，扫了也是白扫
-		}
-		for i := 1; i <= 254; i++ {
-			ip := fmt.Sprintf("%s.%d", ifc.Prefix, i)
-			if ip == ifc.IP.String() {
-				continue // 自己不用探
-			}
-			hosts = append(hosts, ip)
-		}
-	}
-
-	// 「开始扫描」只在掉线设备集合变化时打一次，否则 2 秒一轮会把 debug.log 刷满
-	sort.Strings(orphanKeys)
-	orphanKey := strings.Join(orphanKeys, ",")
-	m.mu.Lock()
-	if orphanKey != m.lastReviveOrphanKey {
-		m.lastReviveOrphanKey = orphanKey
-		m.debugf("[复活扫描] %d 台掉线设备没有 IP 记录（%s），扫 %d 个地址找 %d",
-			len(orphanKeys), orphanKey, len(hosts), port)
-	}
-	m.mu.Unlock()
-
-	if len(hosts) == 0 {
-		m.mu.Lock()
-		m.reviveScanInFlight = false
-		m.mu.Unlock()
-		return
-	}
-
-	var wg sync.WaitGroup
-	for _, ip := range hosts {
-		wg.Add(1)
-		go func(ip string) {
-			defer wg.Done()
-			if !netprobe.PortOpen(ip, port, 400*time.Millisecond) {
-				return
-			}
-			// ⚠️ 有响应就**立刻**处理，不等整轮扫完。
-			// 处理动作（connect / getprop）要跑 adb，放进串行 channel 排队，
-			// 多个地址同时响应时不会并发打 adb。
-			//
-			// ⚠️ **队列满就丢弃、绝不能阻塞**：这里阻塞会让 wg 永远等不到 Done，
-			// reviveScanInFlight 永远放不回来 → 复活扫描整个卡死。
-			// 丢弃是安全的：这个地址没记进 snVerifiedAddrs，下一轮还能再试。
-			select {
-			case m.reviveQueue <- reviveTask{ip: ip, port: port}:
-			default:
-				m.debugf("[复活扫描] %s:%d 队列已满，本轮跳过（下一轮再试）", ip, port)
-			}
-		}(ip)
-	}
-	go func() {
-		wg.Wait()
-		m.mu.Lock()
-		m.reviveScanInFlight = false
-		m.mu.Unlock()
-	}()
-}
-
-// reviveTask 复活扫描里「有响应、待处理」的一个地址
-type reviveTask struct {
-	ip   string
-	port int
-}
-
-// adoptRevivedAddr 复活扫描里某个地址**有响应** → 立刻连接 + 核对序列号 + 对得上就认领。
-// 由 reviveWorker 串行调用（要跑 adb 命令）。
-func (m *Model) adoptRevivedAddr(ip string, port int) {
-	addr := fmt.Sprintf("%s:%d", ip, port)
-
-	m.mu.Lock()
-	// 探测是异步的，此刻状态可能已经变了（开始投屏 / 开始探测 / 已经没有掉线设备）→ 重查一遍
-	if m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
-		m.scan.Running || m.scanStage == "identifying" {
-		m.mu.Unlock()
-		return
-	}
-	// ⚠️ 服务僵死时别白等（mac 同）
-	if m.serverStuckNotified {
-		m.mu.Unlock()
-		return
-	}
-	// ⚠️ 自愈期间不处理（2026-12-14 用户定的 A 方案）：
-	// 这个 worker 是常驻的，扫描交上来的地址可能在自愈开始前就排进队列了，
-	// 自愈期间照做就是 connect + getprop，和自愈抢 5037。
-	if m.healing {
-		m.mu.Unlock()
-		return
-	}
-	stillOrphan := false
-	for _, st := range m.presence {
-		if st != nil && !st.IsOnline && st.LastIP == "" {
-			stillOrphan = true
-			break
-		}
-	}
-	if !stillOrphan {
-		m.mu.Unlock()
-		return
-	}
-	// 已经核对出结果的地址不再试
-	if m.snVerifiedAddrs[addr] {
-		m.mu.Unlock()
-		return
-	}
-	m.mu.Unlock()
-
-	if !m.adb.ConnectTimeout(addr, 1500*time.Millisecond) {
-		// ⚠️ **连接失败不记进 snVerifiedAddrs**（2026-12-14 用户定）：
-		// 设备刚开 WiFi 调试时 adb 可能还没准备好，这次失败不代表下次也失败。
-		// 记了就等于永久放弃这个地址 —— 2 秒一轮的扫描频率下尤其可惜。
-		m.debugf("[复活扫描] %s 连接失败，下一轮再试", addr)
-		return
-	}
-	meta := m.adb.FetchMetaTimeout(addr, 1800*time.Millisecond)
-	// ⚠️ 「有没有真读到 SN」必须看 SNReal —— 读失败时 SN 会被兜底成地址本身。
-	if !meta.SNReal {
-		// 同上：读不到序列号可能是 adb 抽风，不记表，下一轮再试
-		m.debugf("[复活扫描] %s 连上了但读不到序列号，下一轮再试（保留原状，不断开）", addr)
-		return
-	}
-	// 到这里已经拿到明确结论了，记一笔，别每 2 秒重读一遍
-	m.mu.Lock()
-	m.snVerifiedAddrs[addr] = true
-	st := m.presence[meta.SN]
-	m.mu.Unlock()
-	if st == nil {
-		m.debugf("[复活扫描] %s 的序列号 %s 不在总参数里 → 是别的设备，不认领", addr, meta.SN)
-		return
-	}
-	m.mu.Lock()
-	online := st.IsOnline
-	m.mu.Unlock()
-	if online {
-		m.debugf("[复活扫描] %s 的序列号 %s 当前在线，不认领", addr, meta.SN)
-		return
-	}
-	m.debugf("[复活扫描] %s 的序列号 %s 与已认识但掉线的设备一致 → 认领，用 WiFi 重新上线", addr, meta.SN)
-	m.pinAlias(meta.SN, addr)
-	m.markWifiOnline(meta.SN, addr)
-}
-
-// reviveWorker 串行消费复活扫描交上来的地址（要跑 adb，不能并发打）。
-func (m *Model) reviveWorker() {
-	for {
-		select {
-		case <-m.stopCh:
-			return
-		case t := <-m.reviveQueue:
-			m.adoptRevivedAddr(t.ip, t.port)
+		m.upsertClaimedDevice(got, addr, ip, meta)
+		if isNew {
+			m.debugf("[WiFi认领] %s 的 SN %s 是新设备 → 自动上屏（WiFi，锁定）", addr, got)
+		} else {
+			m.debugf("[WiFi认领] %s 的 SN %s 命中设备栏 → 补上 WiFi 状态（锁定）", addr, got)
 		}
 	}
 }
 
-// probeNewUSBFn 新插上的 USB 设备探测一次它的 Wi-Fi（读 IP → tcpip → connect）。
-//
-// 2026-12-17 总原则对齐：
-//   - 状态更新 / 两拍确认 / 占位 全部已由 refreshDevicesObserved 在同一观察周期内完成，
-//     这里不再修改总参数在线状态，也不再重复读 adb devices；
-//   - 只消费同周期传入的 observed 原始列表，跳过 Placeholder 记录；
-//   - 探测失败由 detectUSBFor 回滚 Probed 并按 2/5/10/20 秒退避（ProbeBlockedUntil）。
-func (m *Model) probeNewUSBFn(observed []adb.Device) {
-	m.mu.Lock()
-	// 扫描 / 识别 / 重新探测期间不跑变化检测（那时设备状态还没确定）
-	if m.busy || m.running || m.redetecting || m.progressFilling || m.scan.Running || m.scanStage == "identifying" {
-		m.mu.Unlock()
-		return
+// presenceKeyForSNLocked 按 SN 找总参数（设备栏）里的那条记录：key 通常就是 SN，兼容 key 不是 SN 的旧记录。
+// 调用方必须已持有 m.mu。
+func (m *Model) presenceKeyForSNLocked(sn string) (string, *DevicePresence) {
+	if sn == "" {
+		return "", nil
 	}
-	// ⚠️ 自愈期间不跑（2026-12-14 用户定的 A 方案）：它会读 adb 列表，
-	// 半死的 server 会让所有设备被标离线。
-	if m.healing {
-		m.mu.Unlock()
-		return
+	if st, ok := m.presence[sn]; ok && st != nil {
+		return sn, st
 	}
-	// 找一台可以探测的 USB 设备（只认真实 adb 观察，绝不拿占位记录当目标）
-	now := time.Now()
-	target := ""
-	for _, d := range observed {
-		if d.Placeholder || !d.IsUSB || !d.Online() {
-			continue
+	for k, st := range m.presence {
+		if st != nil && st.Serial == sn {
+			return k, st
 		}
-		key := m.snOf(d.Serial)
-		if m.pendingIdentify[key] {
-			continue
-		}
-		st := m.presence[key]
-		if st == nil || !st.HasUSB || st.HasWifi || st.Probed {
-			continue
-		}
-		if !st.ProbeBlockedUntil.IsZero() && now.Before(st.ProbeBlockedUntil) {
-			continue
-		}
-		target = d.Serial
-		break
 	}
-	m.mu.Unlock()
-
-	if target == "" {
-		return
-	}
-
-	// ② 先确认手机"真的连上了 WiFi"（纯流量的 wlan0 会有运营商内网地址，不能拿 IP 判断）
-	status := m.adb.Shell(target, "cmd wifi status", 3*time.Second)
-	if !strings.Contains(status, "Wifi is enabled") || !strings.Contains(status, "Wifi is connected to") {
-		m.debugf("[USB检测] %s 未连接 WiFi，放过", target)
-		return
-	}
-
-	ip := m.adb.WifiIPv4(target)
-	m.debugf("[USB检测] %s 已连 WiFi，wlan0 IP → 「%s」", target, ip)
-	if ip == "" {
-		return
-	}
-	if !m.sameSubnet(ip) {
-		m.mu.Lock()
-		if st := m.presence[m.snOf(target)]; st != nil {
-			st.Probed = true
-		}
-		m.mu.Unlock()
-		m.debugf("[USB检测] %s 的 %s 不同网段，标记跳过", target, ip)
-		return
-	}
-
-	m.mu.Lock()
-	if st := m.presence[m.snOf(target)]; st != nil {
-		st.Probed = true
-		st.LastIP = ip
-	}
-	m.mu.Unlock()
-	m.debugf("[USB检测] %s 有可用 WiFi %s，开始 tcpip+connect", target, ip)
-	// ip 已经在这里读过并比过网段，直接传下去（2026-12-17 与 mac 对齐：删掉第二次读 WifiIPv4）
-	// ⚠️ 2026-12-17 与 mac 对齐：三要素（WiFi 已连路由器 + 同网段）未满足时界面完全静默，
-	//    不打「检测到设备已连接 WiFi…切换到无线…」预日志，结果由 detectUSBFor 打一条。
-	go m.detectUSBFor(target, ip)
+	return "", nil
 }
 
-// prefetchProbeMeta：切无线探测前若这台设备还没识别过，先用 USB 读一次机型并记入总参数。
-//
-// ⚠️ 2026-12-17 与 mac 对齐：极端时序（重新探测拿到空列表后插线瞬间开 WiFi）下，
-// 探测可能跑在识别之前，presence 里只有型号代号（ABR-AL00），
-// 结果日志会打出型号代号。tcpip 会重启手机 adbd，之后就读不到了，
-// 所以必须赶在 tcpip 之前、USB 还稳定在线时补识别。
-func (m *Model) prefetchProbeMeta(serial, ip string) {
-	oldKey := m.snOf(serial)
-	m.mu.Lock()
-	st := m.presence[oldKey]
-	need := st == nil || (st.Brand == "" && st.Market == "")
-	m.mu.Unlock()
-	if !need {
-		return
-	}
-	meta := m.fetchMeta(serial, 2*time.Second)
-	if meta.Brand == "" && meta.Model == "" && meta.Market == "" {
-		return
-	}
-	kd := store.KnownDevice{Serial: meta.SN, Brand: meta.Brand, Model: meta.Model,
-		Market: meta.Market, Android: meta.Android}
-	dn := composeDisplayName(meta.Brand, meta.Model, meta.Market, "")
-	key := oldKey
-	if meta.SNReal && meta.SN != "" {
-		m.rememberAlias(meta.SN, serial, ip)
-		key = meta.SN
-	}
+// upsertClaimedDevice 把一次「扫描/认领读到了真实 SN」写入总参数：缺记录就新建（让新设备也能自动上屏），
+// 补齐机型/名字/电视标记，随后固化地址→SN 并标 WiFi 在线（markWifiOnline 置 WifiFresh 实现本轮锁定）。
+func (m *Model) upsertClaimedDevice(got, addr, ip string, meta adb.Meta) {
 	m.mu.Lock()
 	if m.presence == nil {
 		m.presence = map[string]*DevicePresence{}
 	}
-	st = m.presence[key]
+	st := m.presence[got]
 	if st == nil {
 		st = &DevicePresence{}
-		m.presence[key] = st
+		m.presence[got] = st
 	}
-	if key != oldKey {
-		if old, ok := m.presence[oldKey]; ok && old != nil {
-			st.mergeFrom(old)
-			delete(m.presence, oldKey)
+	if st.Serial == "" {
+		st.Serial = got
+	}
+	if meta.Brand != "" || meta.Model != "" || meta.Market != "" {
+		kd := store.KnownDevice{Serial: got, Brand: meta.Brand, Model: meta.Model,
+			Market: meta.Market, Android: meta.Android, IsTV: meta.IsTV}
+		dn := composeDisplayName(meta.Brand, meta.Model, meta.Market, "")
+		st.apply(kd, dn)
+	}
+	if st.Name == "" {
+		if n := composeDisplayName(st.Brand, st.Model, st.Market, ""); n != "" {
+			st.Name = n
+		} else if meta.Model != "" {
+			st.Name = strings.ReplaceAll(meta.Model, "_", "-")
+		} else {
+			st.Name = got
 		}
 	}
-	st.apply(kd, dn)
-	st.IsOnline = true
-	if st.LastIP == "" {
-		st.LastIP = ip
+	if m.lastKnownIsTV == nil {
+		m.lastKnownIsTV = map[string]bool{}
 	}
+	m.lastKnownIsTV[addr] = meta.IsTV
 	m.mu.Unlock()
-	m.debugf("[USB检测] %s 探测前补识别 → %s", serial, dn)
+	m.rememberAlias(got, addr, ip)
+	m.markWifiOnline(got, addr)
 }
 
-// usbProbeBackoff USB→WiFi 探测失败后的退避：2 / 5 / 10 / 20 秒（封顶 20 秒）。
-func usbProbeBackoff(failCount int) time.Duration {
-	switch {
-	case failCount <= 1:
-		return 2 * time.Second
-	case failCount == 2:
-		return 5 * time.Second
-	case failCount == 3:
-		return 10 * time.Second
-	default:
-		return 20 * time.Second
-	}
+// usbBranchInfo USB 分支的 adb I/O 结果（collectUSBBranch 产出，applyPresenceObservationLocked 写状态）。
+type usbBranchInfo struct {
+	dev      adb.Device
+	sn       string
+	meta     adb.Meta
+	haveMeta bool
+	wifiOK   bool
+	ip       string
+	port     int
 }
 
-// resetProbedOnly 只回滚 Probed 标记（不进失败计数、不打日志）。
-func (m *Model) resetProbedOnly(serial string) {
-	key := m.snOf(serial)
+// collectUSBBranch USB 分支的 adb I/O 部分（不持锁、不在 m.mu 内跑 adb）：
+// 对 adb 里在线的 USB 设备读 SN / 补识别，并检查 WiFi 三要素（投屏中跳过三要素）。
+// 状态写入统一交给 applyPresenceObservationLocked（同帧上屏），连接尝试由 kickPendingUSBWifiAttempts 异步做。
+func (m *Model) collectUSBBranch(clean []adb.Device) []usbBranchInfo {
 	m.mu.Lock()
-	if st := m.presence[key]; st != nil && !st.HasWifi {
-		st.Probed = false
+	running := m.running
+	port := 5555
+	if m.record != nil && m.record.Port != 0 {
+		port = m.record.Port
 	}
-	m.mu.Unlock()
-}
-
-// usbProbeFailed 探测失败：回滚 Probed=false、失败次数+1、设置退避；仅首次失败提示界面。
-func (m *Model) usbProbeFailed(serial, name, ip, reason string, notify bool) {
-	key := m.snOf(serial)
-	m.mu.Lock()
-	st := m.presence[key]
-	first := false
-	count := 0
-	wait := 20 * time.Second
-	if st != nil {
-		st.Probed = false
-		st.ProbeFailCount++
-		if st.ProbeFailCount > 4 {
-			st.ProbeFailCount = 4
+	type snap struct {
+		exists     bool
+		serial     string
+		brand      string
+		market     string
+		hasWifi    bool
+		probeTried bool
+	}
+	readSnap := func(key string) snap {
+		if st := m.presence[key]; st != nil {
+			return snap{exists: true, serial: st.Serial, brand: st.Brand, market: st.Market,
+				hasWifi: st.HasWifi, probeTried: st.WifiProbeTried}
 		}
-		count = st.ProbeFailCount
-		first = count == 1
-		wait = usbProbeBackoff(count)
-		st.ProbeBlockedUntil = time.Now().Add(wait)
+		return snap{}
+	}
+	snaps := map[string]snap{}
+	keyOf := map[string]string{}
+	for _, d := range clean {
+		if !d.IsUSB || !d.Online() {
+			continue
+		}
+		key := m.snOf(d.Serial)
+		keyOf[d.Serial] = key
+		snaps[d.Serial] = readSnap(key)
 	}
 	m.mu.Unlock()
-	if st == nil {
-		return
+
+	var out []usbBranchInfo
+	for _, d := range clean {
+		if !d.IsUSB || !d.Online() {
+			continue
+		}
+		sn := snaps[d.Serial]
+		exists := sn.exists && sn.serial != ""
+		keySN := keyOf[d.Serial]
+		var meta adb.Meta
+		haveMeta := false
+		if !exists {
+			// 新 USB：当场读一次机型/SN（已有记录交给后面的补识别循环，避免同一轮读两遍）
+			meta = m.adb.FetchMetaTimeout(d.Serial, 3*time.Second)
+			haveMeta = true
+			if meta.SNReal && meta.SN != "" {
+				keySN = meta.SN
+			}
+		}
+		state := sn
+		if keySN != keyOf[d.Serial] || !exists {
+			m.mu.Lock()
+			state = readSnap(keySN)
+			m.mu.Unlock()
+		}
+		info := usbBranchInfo{dev: d, sn: keySN, meta: meta, haveMeta: haveMeta, port: port}
+
+		// WiFi 三要素（WiFi 已连 + wlan0 有 IP + 与电脑同网段）：满足就同帧乐观上屏 WiFi。
+		// 投屏中跳过（tcpip 会掐断有线投屏）。
+		if !running && !state.hasWifi && !state.probeTried {
+			status := m.adb.Shell(d.Serial, "cmd wifi status", 3*time.Second)
+			if !strings.Contains(status, "Wifi is enabled") || !strings.Contains(status, "Wifi is connected to") {
+				m.debugf("[USB检测] %s 未连接 WiFi，放过", d.Serial)
+			} else {
+				ip := m.adb.WifiIPv4(d.Serial)
+				m.debugf("[USB检测] %s 已连 WiFi，wlan0 IP → 「%s」", d.Serial, ip)
+				if ip != "" && m.sameSubnet(ip) {
+					if !haveMeta && state.brand == "" && state.market == "" {
+						// 探测前补识别（tcpip 会重启 adbd，之后就读不到了）
+						meta = m.adb.FetchMetaTimeout(d.Serial, 3*time.Second)
+						haveMeta = true
+						if meta.SNReal && meta.SN != "" {
+							keySN = meta.SN
+							info.sn = keySN
+						}
+						if meta.Brand != "" || meta.Model != "" || meta.Market != "" {
+							m.debugf("[USB检测] %s 探测前补识别 → %s", d.Serial,
+								composeDisplayName(meta.Brand, meta.Model, meta.Market, keySN))
+						}
+					}
+					info.meta = meta
+					info.haveMeta = haveMeta
+					info.wifiOK = true
+					info.ip = ip
+				} else if ip != "" {
+					m.debugf("[USB检测] %s 的 %s 不同网段，跳过", d.Serial, ip)
+				}
+			}
+		}
+		out = append(out, info)
 	}
-	if notify && first {
-		m.debugf("[连接] connect %s 失败（%s），保持 USB 有线", ip, reason)
-		// 探测失败告警也只进 debug.log，不进显式日志（显式日志只认设备栏上屏变化）
-		return
-	}
-	m.debugf("[USB检测] %s 探测失败（%s，连续第 %d 次），%.0fs 后重试", key, reason, count, wait.Seconds())
+	return out
 }
 
-// detectUSBFor：tcpip → connect → 写记录（ip 由 probeNewUSBFn 传入）
-func (m *Model) detectUSBFor(serial, ip string) {
+// usbWifiAttempt 一次待尝试的 USB→WiFi 连接（每台 USB 每次插线只有一条）。
+type usbWifiAttempt struct {
+	sn        string
+	usbSerial string
+	ip        string
+	port      int
+}
+
+// kickPendingUSBWifiAttempts 把本轮 USB 分支登记的三要素成功设备逐个起 goroutine 尝试一次 tcpip+connect
+// （win 并发模型：不加全局 adb 队列；每台每次插线只一次，失败不重试）。解锁后调用。
+func (m *Model) kickPendingUSBWifiAttempts() {
 	m.mu.Lock()
-	if m.busy || m.running {
-		m.mu.Unlock()
-		m.resetProbedOnly(serial)
-		return
-	}
-	// ⚠️ 自愈期间不跑（2026-12-14 用户定的 A 方案）：tcpip + connect 都要打 adb。
-	if m.healing {
-		m.mu.Unlock()
-		m.resetProbedOnly(serial)
-		return
-	}
-	m.busy = true
+	attempts := m.pendingUSBWifiAttempts
+	m.pendingUSBWifiAttempts = nil
 	m.mu.Unlock()
-	defer m.setBusy(false)
+	for _, a := range attempts {
+		m.debugf("[USB检测] 排队尝试 tcpip+connect：%s → %s:%d", a.usbSerial, a.ip, a.port)
+		go m.performUSBWifiAttempt(a)
+	}
+}
 
-	if ip == "" {
-		m.resetProbedOnly(serial)
+// performUSBWifiAttempt USB 三要素满足后的那一次 tcpip + 等端口就绪（≤2.5 秒）+ connect（2026-12-21 与 mac 对齐）：
+// 每台 USB 每次插线只试一次，失败不重试、不搞退避；WiFi 已乐观上屏，连不上就交给两拍确认收掉。
+func (m *Model) performUSBWifiAttempt(a usbWifiAttempt) {
+	m.mu.Lock()
+	blocked := m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
+		m.scan.Running || m.scanStage == "identifying" || m.healing || m.serverStuckNotified
+	st := m.presence[a.sn]
+	okState := st != nil && st.HasUSB && st.HasWifi
+	m.mu.Unlock()
+	if blocked || !okState {
 		return
 	}
-
-	// 兜底（正常走不到，探测阶段已比过网段）：万一期间网络变了也安静走有线
-	// （2026-12-17 与 mac 对齐：三要素不满足不记日志、不上屏）
-	if !m.sameSubnet(ip) {
-		m.usbProbeFailed(serial, m.nameFor(m.snOf(serial), serial), ip, "当前不在同一网段", false)
-		return
-	}
-
-	// 极端时序下探测可能跑在识别前：tcpip 前先补识别，结果日志才用真名
-	m.prefetchProbeMeta(serial, ip)
-
-	// ⚠️ 过程细节只进 debug.log，界面日志只留一条结果（2026-12-17 与 mac 对齐）
-	out, tcpOK := m.adb.TCPIP(serial, 5555)
-	if tcpOK {
-		m.debugf("[连接] adb tcpip 5555 → %s", strings.TrimSpace(out))
-	} else {
-		m.debugf("[连接] adb tcpip 返回异常：%s", strings.TrimSpace(out))
-	}
-	// ⚠️ 与 mac 对齐：tcpip 会重启手机 adbd，固定 sleep 1.2s 在华为上端口还没就绪，
-	//    connect 被拒；改为等 5555 端口真正就绪再 connect，并核对连接结果。
-	opened := false
-	for i := 0; i < 25; i++ {
-		if netprobe.PortOpen(ip, 5555, 800*time.Millisecond) {
-			opened = true
-			break
+	addr := fmt.Sprintf("%s:%d", a.ip, a.port)
+	opened := netprobe.PortOpen(a.ip, a.port, 300*time.Millisecond)
+	if !opened {
+		out, _ := m.adb.TCPIP(a.usbSerial, a.port)
+		m.debugf("[USB检测] %s 已发 tcpip %d（%s）", a.usbSerial, a.port, strings.TrimSpace(out))
+		deadline := time.Now().Add(2500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if netprobe.PortOpen(a.ip, a.port, 300*time.Millisecond) {
+				opened = true
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
 		}
-		time.Sleep(400 * time.Millisecond)
 	}
+	connected := m.adb.ConnectTimeout(addr, 2*time.Second) && m.waitAdbOnline(addr, time.Second)
+	portText := "未通"
 	if opened {
-		m.debugf("[连接] 端口 5555 已就绪")
-	} else {
-		m.debugf("[连接] 端口 5555 等待超时，仍尝试连接")
+		portText = "已通"
 	}
-	addr := ip + ":5555"
-	sn := m.snOf(serial)
-	name := m.nameFor(sn, serial)
-	if m.adb.Connect(addr) {
-		m.debugf("[连接] 成功 %s", addr)
-		// 等 adb 真正进入 device 再标在线（与扫描识别同一铁律）
-		if !m.waitAdbOnline(addr, 1200*time.Millisecond) {
-			m.debugf("[连接] %s connect 成功但 adb 尚未进入 device，仍标无线已连接", addr)
-		}
-		m.setHint("无线已连接，可以拔线了 · "+displayAddr(addr), "ok")
-		m.debugf("[连接] 无线已连接 %s", addr)
-		// 可见日志不在这里直接打：设备栏行变化后由 snapshot 同帧输出「检测到 ... 的 Wi-Fi 已连接」
-		// 2026-12-14 与 mac 对齐：切无线成功后必须固化「地址 → SN」并标在线，
-		// 否则下一轮轮询会用地址当身份新建空记录 → 名字退化成型号代号、多出一行。
-		// SN 用的是这台 USB 设备自己的序列号（serial 参数），不是由 IP 反查。
-		m.pinAlias(sn, addr)
-		m.markWifiOnline(sn, addr)
+	if connected {
+		m.pinAlias(a.sn, addr)
+		m.debugf("[USB检测] %s 端口%s，connect %s 成功", a.usbSerial, portText, addr)
 	} else {
-		m.usbProbeFailed(serial, name, ip, "connect 失败", true)
+		m.debugf("[USB检测] %s 端口%s，connect %s 失败 → WiFi 保持乐观上屏，由两拍确认收口（本次插线不再重试）",
+			a.usbSerial, portText, addr)
 	}
-	m.saveRecord(ip, serial)
-	// 总原则 1：这里不再额外 refreshDevices 全量刷新（那会绕过两拍状态机）；
-	// 成功/失败后的状态交给下一轮正常 2 秒轮询统一收敛。
-	m.flush()
 }
 
-func (m *Model) saveRecord(ip, usbSerial string) {
-	rec := store.DeviceRecord{IP: ip, Port: 5555}
+// pollScanTask 轮询网段扫描里「有响应、待处理」的一个地址。
+type pollScanTask struct {
+	ip   string
+	port int
+}
+
+// pollScanLAN 轮询里的「网段扫描」分支（2026-12-21 用户定，与 mac 对齐）：
+// 每轮 2 秒扫一遍本机真实网段的 5555 端口（串联在 USB 分支之后）。
+// 命中 SN 与设备栏里某台设备一致 → 补 WiFi 状态并锁定（下轮才开始两拍）；
+// 读到真实 SN 但不属于现有设备 → 当新设备自动上屏（WiFi，锁定）；读不到 SN → 断开、下一轮再试。
+// 投屏中 / 扫描 / 识别 / 自愈 / 僵死期间不跑；单飞，不阻塞轮询。
+func (m *Model) pollScanLAN() {
 	m.mu.Lock()
-	m.record = &rec
+	if m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
+		m.scan.Running || m.scanStage == "identifying" || m.healing || m.serverStuckNotified ||
+		m.pollScanInFlight {
+		m.mu.Unlock()
+		return
+	}
+	port := 5555
+	if m.record != nil && m.record.Port != 0 {
+		port = m.record.Port
+	}
+	skipIPs := map[string]bool{}
+	for _, st := range m.presence {
+		if st != nil && st.IsOnline && st.HasWifi && st.LastIP != "" {
+			skipIPs[st.LastIP] = true
+		}
+	}
 	m.mu.Unlock()
-	m.st.SaveRecord(rec)
-	// 顺手把 SN → IP 写进缓存，后续 TCP 设备能凭 IP 认出是谁
-	if pst, ok := m.presence[m.snOf(usbSerial)]; ok && pst != nil {
-		kd := store.KnownDevice{Serial: pst.Serial, Brand: pst.Brand, Model: pst.Model, Market: pst.Market, Android: pst.Android, LastIP: pst.LastIP, IsTV: pst.IsTV}
-		kd.LastIP = ip
+
+	zombies := map[string]bool{}
+	for _, z := range m.st.LoadZombiePrefixes() {
+		zombies[z] = true
+	}
+	ifaces := netprobe.LocalIPv4s()
+	myIPs := map[string]bool{}
+	for _, ifc := range ifaces {
+		myIPs[ifc.IP.String()] = true
+	}
+	var hosts []string
+	for _, ifc := range ifaces {
+		if zombies[ifc.Prefix] {
+			continue
+		}
+		for i := 1; i <= 254; i++ {
+			ip := fmt.Sprintf("%s.%d", ifc.Prefix, i)
+			if myIPs[ip] || skipIPs[ip] {
+				continue
+			}
+			hosts = append(hosts, ip)
+		}
+	}
+	if len(hosts) == 0 {
+		return
+	}
+
+	m.mu.Lock()
+	if m.pollScanInFlight { // 双检：准备期间可能已有在途扫描
+		m.mu.Unlock()
+		return
+	}
+	sig := fmt.Sprintf("n=%d,skip=%d", len(hosts), len(skipIPs))
+	if sig != m.lastPollScanSig {
+		m.lastPollScanSig = sig
+		m.debugf("[轮询扫描] 扫 %d 个地址找 %d（排除 %d 个本机/在线 WiFi/USB在管地址）",
+			len(hosts), port, len(skipIPs))
+	}
+	m.pollScanInFlight = true
+	m.mu.Unlock()
+
+	go func() {
+		var wg sync.WaitGroup
+		for _, ip := range hosts {
+			wg.Add(1)
+			go func(ip string) {
+				defer wg.Done()
+				if !netprobe.PortOpen(ip, port, 400*time.Millisecond) {
+					return
+				}
+				// 有响应立刻处理；要跑 adb，丢给常驻串行 worker
+				// 队列满就丢弃、绝不能阻塞（否则本函数永不返回、pollScanInFlight 卡死）
+				select {
+				case m.pollScanQueue <- pollScanTask{ip: ip, port: port}:
+				default:
+					m.debugf("[轮询扫描] %s:%d 队列已满，本轮跳过（下一轮再试）", ip, port)
+				}
+			}(ip)
+		}
+		wg.Wait()
+		m.mu.Lock()
+		m.pollScanInFlight = false
+		m.mu.Unlock()
+	}()
+}
+
+// pollScanWorker 串行消费网段扫描交上来的地址（要跑 adb，不能并发打）。
+func (m *Model) pollScanWorker() {
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case t := <-m.pollScanQueue:
+			m.adoptPollScanAddr(t.ip, t.port)
+		}
+	}
+}
+
+// adoptPollScanAddr 网段扫描命中某个地址（5555 端口通）→ connect → 读 SN：
+//   - 读到真实 SN 且已在设备栏 → 补/刷新 WiFi 状态并锁定；
+//   - 读到真实 SN 但不在设备栏 → 当新设备直接自动上屏（WiFi 状态，锁定）；
+//   - 读不到真实 SN → 断开，下一轮再试（2026-12-21 用户定：不设冷却）。
+func (m *Model) adoptPollScanAddr(ip string, port int) {
+	m.mu.Lock()
+	if m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
+		m.scan.Running || m.scanStage == "identifying" || m.healing || m.serverStuckNotified {
+		m.mu.Unlock()
+		return
+	}
+	// 已经在线的无线设备不用再连
+	for _, st := range m.presence {
+		if st != nil && st.IsOnline && st.HasWifi && st.LastIP == ip {
+			m.mu.Unlock()
+			return
+		}
+	}
+	m.mu.Unlock()
+
+	addr := fmt.Sprintf("%s:%d", ip, port)
+	if !m.adb.ConnectTimeout(addr, 1500*time.Millisecond) {
+		m.debugf("[轮询扫描] %s 连接失败，下一轮再试", addr)
+		return
+	}
+	// connect 成功 ≠ 已可读：先等 adb 列表进入 device 再读 SN（最多 0.8 秒）
+	_ = m.waitAdbOnline(addr, 800*time.Millisecond)
+	meta := m.adb.FetchMetaTimeout(addr, 1800*time.Millisecond)
+	// ⚠️ 有没有真读到 SN 必须看 SNReal：FetchMeta 读失败时 SN 会被兜底成地址本身
+	if !meta.SNReal || meta.SN == "" {
+		m.debugf("[轮询扫描] %s 连上了但读不到 SN → 断开，下一轮再试", addr)
+		m.adb.Disconnect(addr)
+		return
+	}
+	got := meta.SN
+	m.mu.Lock()
+	key, pst := m.presenceKeyForSNLocked(got)
+	oldIP := ""
+	if pst != nil {
+		oldIP = pst.LastIP
+	}
+	isNew := key == "" || pst == nil
+	if key != "" && key != got && pst != nil && m.presence[got] == nil {
+		m.presence[got] = pst
+		delete(m.presence, key)
+	}
+	m.mu.Unlock()
+
+	// 命中已知或新设备：写机型/名字 + 地址→SN + 标 WiFi 在线（markWifiOnline 置 WifiFresh）
+	m.upsertClaimedDevice(got, addr, ip, meta)
+
+	// IP 换了的设备：清掉旧地址留下的离线记录与旧映射，别让同一台设备出现两行
+	if oldIP != "" && oldIP != ip {
+		m.mu.Lock()
+		for _, k := range []string{oldIP, fmt.Sprintf("%s:%d", oldIP, port)} {
+			if k == got {
+				continue
+			}
+			if old, ok := m.presence[k]; ok && old != nil && (old.Serial == "" || old.Serial == got) {
+				delete(m.presence, k)
+				m.debugf("[轮询扫描] 清除 SN %s 的旧地址记录 %s（IP 已换到 %s）", got, k, ip)
+			}
+		}
+		oldAddr := fmt.Sprintf("%s:%d", oldIP, port)
+		if m.serialAlias != nil && m.serialAlias[oldAddr] == got {
+			delete(m.serialAlias, oldAddr)
+		}
+		m.mu.Unlock()
+	}
+	if isNew {
+		m.debugf("[轮询扫描] %s 的 SN %s 是新设备 → 自动上屏（WiFi，锁定）", addr, got)
+	} else {
+		m.debugf("[轮询扫描] %s 的 SN %s 命中设备栏 → 补上 WiFi 状态（锁定）", addr, got)
 	}
 }
 
@@ -1005,14 +761,12 @@ func (m *Model) warmupScan(prefixes []string, port int, report bool) []string {
 func (m *Model) scanLAN(warmHits []string) {
 	m.mu.Lock()
 	if m.running {
-		m.redetectRequested = false
 		m.mu.Unlock()
 		m.logf("⏸ 投屏进行中，禁止扫描（会干扰正在用的传输）")
 		m.flush()
 		return
 	}
 	if m.scan.Running {
-		m.redetectRequested = false
 		m.mu.Unlock()
 		return
 	}
@@ -1022,7 +776,6 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.scanStartAt = time.Now()
 	// 进探测态：清空设备列表、禁止 prune/自动重连（与 macOS 一致）
 	m.redetecting = true
-	m.redetectRequested = false // scanLAN 已接管：此后由 redetecting 挡住自动重连
 	m.progressFilling = false
 	m.devices = nil
 	// 清空之前先留个底：识别失败的地址（扫到端口但读不到 SN）不能因此从设备栏消失，
@@ -1034,20 +787,20 @@ func (m *Model) scanLAN(warmHits []string) {
 	// 行序记忆表一并清空：重新探测 = 一切重来，按新一轮上屏顺序重新排
 	m.rowOrder = map[string]int{}
 	m.rowOrderNext = 0
-	// 复活扫描的「已核对地址」与节流一并清空：重新探测 = 一切重来
-	m.snVerifiedAddrs = map[string]bool{}
+	// 网段扫描状态一并清空
+	m.pollScanInFlight = false
+	m.lastPollScanSig = ""
+	m.pendingUSBWifiAttempts = nil
 	// 补识别的重试计数与定案一并清空：重新探测 = 给设备一次重新来过的机会
 	m.metaMissStreak = map[string][3]int{}
 	m.snMissStreak = map[string]int{}
 	m.metaSettled = map[string]bool{}
 	m.pendingIdentify = map[string]bool{} // 待识别的新设备也归零：重新探测 = 一切重来
-	m.lastReviveScanAt = time.Time{}
-	m.lastReviveOrphanKey = ""
-	m.pendingUnreachable = nil   // 本轮「扫到端口但连不上」的地址重新收集
-	m.specialPollPending = false // 上屏第一帧后的保护轮询标记：新一轮扫描从零开始
-	m.rowLogPrev = nil           // 设备栏变化日志基线归零：探测阶段视作 0 行
-	m.active = ""                // 1 号卡也清空，扫描期间显示默认状态
-	m.userPicked = ""            // 「最后选的那台」跟着清：标记已随总参数一起没了
+	m.pendingUnreachable = nil            // 本轮「扫到端口但连不上」的地址重新收集
+	m.specialPollPending = false          // 上屏第一帧后的保护轮询标记：新一轮扫描从零开始
+	m.rowLogPrev = nil                    // 设备栏变化日志基线归零：探测阶段视作 0 行
+	m.active = ""                         // 1 号卡也清空，扫描期间显示默认状态
+	m.userPicked = ""                     // 「最后选的那台」跟着清：标记已随总参数一起没了
 	// 重新探测 = 一切重来，僵死快照也作废（2026-12-14 用户定）
 	m.invalidateStuckPickLocked("重新探测")
 	m.merged = nil
@@ -1145,7 +898,7 @@ func (m *Model) scanLAN(warmHits []string) {
 			// 先把信息写进缓存，displayName 才能拿到 Market（P50 而不是 AL00）
 			m.mu.Lock()
 			// 注意：这里**不写 presence**。总参数统一由 seedPresence（设备上屏时）
-			// 和 probeNewUSBFn（每轮轮询）负责，避免识别过程抢先写入导致
+			// 和 collectUSBBranch（每轮轮询）负责，避免识别过程抢先写入导致
 			// "设备已经算存在、seedPresence 就不再打『列表加入』日志"的不一致。
 			m.lastKnownIsTV[d.Serial] = meta.IsTV
 			m.mu.Unlock()
@@ -1482,7 +1235,9 @@ func (m *Model) scanLAN(warmHits []string) {
 		// 固化「地址 → SN」映射：这是唯一允许的"从地址得到 SN"的途径（连接设备读到的）。
 		// 2026-12-14：改走公共兜底 rememberAliasLocked —— 除了 serial 本身，
 		// 还按 LastIP 再固化一次（mac 上就是漏了这一层，害我补了两轮）。
-		if kd.Serial != "" && !d.isUSB {
+		// 2026-12-21 与 mac 对齐：USB 的 adb 序列号与 getprop SN 不一致时也固化映射
+		// （snOf 现在优先查 serialAlias，不固化会导致 seedPresence 用 adb 序列号、与 presence 的 SN key 对不上）。
+		if kd.Serial != "" {
 			m.rememberAliasLocked(kd.Serial, d.serial, d.meta.LastIP)
 		}
 		// 只用 SN 作为 key（设备身份一律认 SN），不再额外写一份 ip:port key ——
@@ -1807,7 +1562,9 @@ func (m *Model) restoreUnreachablePresence(unreachable []string) {
 		cp.IsOnline = false
 		cp.HasUSB = false
 		cp.HasWifi = false
-		cp.Probed = false
+		cp.UsbFresh = false
+		cp.WifiFresh = false
+		cp.WifiProbeTried = false
 		// ⛔ 「已选」标记不跟着恢复（2026-12-14）：标记只属于用户手点、且与 userPicked 成对。
 		//    恢复离线行时带上旧标记，会在用户没选的情况下冒出一个「已选」胶囊。
 		cp.IsPicked = false

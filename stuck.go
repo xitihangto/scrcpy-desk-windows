@@ -221,7 +221,7 @@ func (m *Model) markStuckRecovered(releasedOnly bool) {
 	// ⚠️ **僵死标志必须一起复位**（2026-12-16 用户定）：
 	// 原来只有「探到 ServerAlive」那条分支复位 serverStuckNotified，端口释放这条**漏了** ——
 	// 结果 1 号卡红点常驻（读 serverStuckNotified）、但箭头入口和「尝试恢复」已经没了
-	// （读 stuckRoundDone），而且 retryOfflineWireless / reviveOfflineByScan /
+	// （读 stuckRoundDone），而且轮询网段扫描 /
 	// 复活 worker 开头都有 `if m.serverStuckNotified { return }`，设备永远回不来。
 	// 这里复位是安全的：调用方只有「探到 alive / 探到端口已释放 / healServer 成功」三种，
 	// 都意味着僵死确实解除了；若之后又僵死，下一轮会重新确诊并弹新一轮弹窗。
