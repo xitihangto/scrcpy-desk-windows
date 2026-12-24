@@ -40,6 +40,8 @@ dist\run\ScrcpyDesk.exe
 >
 > 本程序已内置僵尸网段拦截（一个 /24 里命中超过 200 个就整段丢弃）做兜底，
 > 但这只是补救，不能替代"自己测一下是否受影响"。
+> 僵尸网段清单**只在本次运行内存里有效，关闭 App 即释放**（不落盘）：万一开着 VPN 时
+> 误判了真实网段，关掉 VPN 并重启 App 就能恢复扫描，不会被永久跳过。
 
 ## ⚠️ 重要：首次使用前装手机驱动
 
@@ -192,10 +194,11 @@ scripts/build.sh 0.9.2       # 交叉编译 amd64 + arm64，产出 dist/*.zip（
 
 ## 数据存放
 
-`%APPDATA%\ScrcpyDesk\`：`settings.json`（画质）、`last.log`（日志）、`zombie_prefixes.json`（僵尸网段）
+`%APPDATA%\ScrcpyDesk\`：`settings.json`（画质）、`last.log`（日志）
 
 **设备信息一律不落盘**：型号、序列号、地址只在内存里，重启即清空。
-旧版本留下的 `device.json`、`known.json` 会在启动时被清掉。
+**僵尸网段清单也只在内存里、仅本次运行有效**，关闭 App 即释放、不落盘；
+旧版本留下的 `device.json`、`known.json`、`zombie_prefixes.json` 会在启动时被清掉。
 另有 `debug.log` 在 exe 同级目录，记录扫描与连接细节，排查问题用。
 
 ## 许可

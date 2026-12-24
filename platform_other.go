@@ -16,3 +16,5 @@ func openURL(url string) { _ = exec.Command("open", url).Start() }
 func ensureSingleInstance() bool { return true }
 
 func setWindowIcon(hwnd unsafe.Pointer, icoPath string) {}
+
+func requestCloseMainWindow(hwnd unsafe.Pointer) bool { return false }

@@ -56,6 +56,29 @@
 
   <!-- 右栏自绘滚动条：画在「设备栏右边 ↔ 窗口右边」那条留白的正中间，不占内容宽度 -->
   <div id="rightScroll" class="rscroll sb-hidden"><i id="rightScrollThumb"></i></div>
+
+  <!-- VPN 干扰局域网探测提示（2026-12-24 用户定）：最高优先级，真实局域网被僵尸网络影响时弹出；
+       点「知道了」由后端走正常关闭流程退出 App，不留后台。放在 #app 内以便裁在窗口圆角内。 -->
+  <div id="vpnWarnModal" class="vpn-warn-overlay vpn-warn-hidden" role="alertdialog" aria-modal="true" aria-labelledby="vpnWarnTitle">
+    <div class="vpn-warn-card">
+      <div class="vpn-warn-head">
+        <div class="vpn-warn-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="#D97706" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10.3 3.6 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.6a2 2 0 0 0-3.4 0Z"/>
+            <line x1="12" y1="9" x2="12" y2="13"/>
+            <line x1="12" y1="17" x2="12.01" y2="17"/>
+          </svg>
+        </div>
+        <div>
+          <div class="vpn-warn-title" id="vpnWarnTitle">局域网探测可能受 VPN 影响</div>
+          <div class="vpn-warn-text">检测到您可能开启了VPN并影响到了局域网探测功能，app将自行关闭，请关闭VPN后重试。</div>
+        </div>
+      </div>
+      <div class="vpn-warn-actions">
+        <button class="vpn-warn-ok" id="vpnWarnAck" type="button">知道了</button>
+      </div>
+    </div>
+  </div>
 </div>
 <div id="shortcutModal" class="modal modal-hidden">
   <div class="modal-card shortcut-card">

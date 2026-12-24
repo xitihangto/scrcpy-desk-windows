@@ -63,6 +63,10 @@ func stuckCommandLocked(pid int) string {
 // presentStuckDialogIfNeeded 确诊「别人的 server」僵死 → 弹窗。每次僵死只弹一次；投屏中不弹。
 func (m *Model) presentStuckDialogIfNeeded(pid int, path string, ok bool) {
 	m.mu.Lock()
+	if m.vpnWarnActive { // VPN 提示最高优先级：不再弹别人的 server 弹窗
+		m.mu.Unlock()
+		return
+	}
 	running := m.running
 	done := m.stuckRoundDone
 	m.mu.Unlock()
@@ -101,7 +105,7 @@ func (m *Model) closeStuckDialog() {
 // reopenStuckDialog 1 号卡入口：随时重开（投屏中禁用；已恢复后自然失效）
 func (m *Model) reopenStuckDialog() {
 	m.mu.Lock()
-	if !m.stuckRoundDone || m.running || m.stuckPhase == "recovered" {
+	if !m.stuckRoundDone || m.running || m.stuckPhase == "recovered" || m.vpnWarnActive {
 		m.mu.Unlock()
 		return
 	}
@@ -167,7 +171,7 @@ func (m *Model) openCommandPrompt() {
 // ⚠️ 失败不循环重试；⚠️ 授权不落盘、不记忆（勾选框是前端弹窗里的局部状态）。
 func (m *Model) startAuthorizedClean() {
 	m.mu.Lock()
-	if m.stuckPhase != "stuck" || m.stuckPID <= 0 {
+	if m.stuckPhase != "stuck" || m.stuckPID <= 0 || m.vpnWarnActive {
 		m.mu.Unlock()
 		return
 	}
@@ -271,6 +275,9 @@ func (m *Model) markStuckRecovered(releasedOnly bool) {
 // 不通过就只弹修复弹窗、**不开始预热与扫描**。返回 true = 拦下。
 // ⚠️ 只拦「别人的」：自己的 server 不健康**不拦**，预热里的 kill+start 本来就能治好它。
 func (m *Model) preflightForeignStuck() bool {
+	if m.vpnFrozen() {
+		return false // 已进入 VPN 提示冻结态：不再走 stuck 闸门
+	}
 	if adb.ProbeServerHealth(1*time.Second) == adb.ServerAlive {
 		return false
 	}
@@ -299,8 +306,9 @@ func (m *Model) watchBlockedInit() {
 		m.mu.Lock()
 		blocked := m.initBlockedByForeign
 		healing := m.healing
+		frozen := m.vpnWarnActive
 		m.mu.Unlock()
-		if !blocked {
+		if !blocked || frozen {
 			return
 		}
 		// ③ 正在代执行 → 收口交给 healServer 自己走，别抢在它前面判恢复
@@ -335,6 +343,9 @@ func (m *Model) resumeInitAfterStuck() {
 		return
 	}
 	time.AfterFunc(3400*time.Millisecond, func() {
+		if m.vpnFrozen() {
+			return
+		}
 		m.debugf("[闸门] 服务已恢复，补做初始化")
 		go m.runDetect(true)
 	})
@@ -345,15 +356,17 @@ func (m *Model) resumeInitAfterStuck() {
 // 设备栏永远回不来。2026-12-16 用户定：这里补 start-server。
 //
 // ⚠️ 2026-12-16 真机踩坑（必须回退）：第一版「只起一次、失败只写日志」是错的 ——
-//    实测 start-server 失败（`could not read ok from ADB Server / failed to start daemon`，
-//    典型是端口在起服务的瞬间又被别的进程占了），而收口时已经把僵死标志复位了，
-//    结果 1 号卡**绿点骗人**、弹窗也没了、设备栏空着，永远没人再管。
-//    所以现在：重试 3 次；每次先看端口是不是又被**别人**占了（是就不越界，直接回退）；
-//    全部失败 → revertStuckAfterRelease 把状态如实还原成僵死。
+//
+//	实测 start-server 失败（`could not read ok from ADB Server / failed to start daemon`，
+//	典型是端口在起服务的瞬间又被别的进程占了），而收口时已经把僵死标志复位了，
+//	结果 1 号卡**绿点骗人**、弹窗也没了、设备栏空着，永远没人再管。
+//	所以现在：重试 3 次；每次先看端口是不是又被**别人**占了（是就不越界，直接回退）；
+//	全部失败 → revertStuckAfterRelease 把状态如实还原成僵死。
 //
 // ⚠️ 只起服务，**不杀任何进程**。
 // ⚠️ 只在「刚收口」那一轮调用一次：收口后 stuckRoundDone / initBlockedByForeign 都已置 false，
-//    下一轮轮询不会再进这个分支，所以不会每 2 秒重复起服务。
+//
+//	下一轮轮询不会再进这个分支，所以不会每 2 秒重复起服务。
 func (m *Model) ensureServerAfterRelease() {
 	go func() {
 		for i := 1; i <= 3; i++ {

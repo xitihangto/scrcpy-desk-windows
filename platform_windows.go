@@ -59,6 +59,19 @@ func bringExistingWindowToFront() {
 
 func openURL(url string) { _ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start() }
 
+// requestCloseMainWindow 替用户走正常关闭流程：给主窗口发 WM_CLOSE。
+// 之后 w.Run() 返回 → main.go 里 model.Shutdown()（停投屏、关 adb server）→ os.Exit(0)。
+func requestCloseMainWindow(hwnd unsafe.Pointer) bool {
+	if hwnd == nil {
+		return false
+	}
+	user32 := syscall.NewLazyDLL("user32.dll")
+	postMessage := user32.NewProc("PostMessageW")
+	const WM_CLOSE = 0x0010
+	r, _, _ := postMessage.Call(uintptr(hwnd), WM_CLOSE, 0, 0)
+	return r != 0
+}
+
 // scaledWindowSize 把"逻辑尺寸"换算成当前系统 DPI 下的物理像素，
 // 并按工作区留出余量。
 //

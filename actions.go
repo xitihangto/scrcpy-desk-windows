@@ -432,6 +432,11 @@ type usbWifiAttempt struct {
 // （win 并发模型：不加全局 adb 队列；每台每次插线只一次，失败不重试）。解锁后调用。
 func (m *Model) kickPendingUSBWifiAttempts() {
 	m.mu.Lock()
+	if m.vpnWarnActive {
+		m.pendingUSBWifiAttempts = nil
+		m.mu.Unlock()
+		return
+	}
 	attempts := m.pendingUSBWifiAttempts
 	m.pendingUSBWifiAttempts = nil
 	m.mu.Unlock()
@@ -446,7 +451,8 @@ func (m *Model) kickPendingUSBWifiAttempts() {
 func (m *Model) performUSBWifiAttempt(a usbWifiAttempt) {
 	m.mu.Lock()
 	blocked := m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
-		m.scan.Running || m.scanStage == "identifying" || m.healing || m.serverStuckNotified
+		m.scan.Running || m.scanStage == "identifying" || m.healing || m.serverStuckNotified ||
+		m.vpnWarnActive
 	st := m.presence[a.sn]
 	okState := st != nil && st.HasUSB && st.HasWifi
 	m.mu.Unlock()
@@ -460,12 +466,18 @@ func (m *Model) performUSBWifiAttempt(a usbWifiAttempt) {
 		m.debugf("[USB检测] %s 已发 tcpip %d（%s）", a.usbSerial, a.port, strings.TrimSpace(out))
 		deadline := time.Now().Add(2500 * time.Millisecond)
 		for time.Now().Before(deadline) {
+			if m.vpnFrozen() {
+				return
+			}
 			if netprobe.PortOpen(a.ip, a.port, 300*time.Millisecond) {
 				opened = true
 				break
 			}
 			time.Sleep(150 * time.Millisecond)
 		}
+	}
+	if m.vpnFrozen() {
+		return
 	}
 	connected := m.adb.ConnectTimeout(addr, 2*time.Second) && m.waitAdbOnline(addr, time.Second)
 	portText := "未通"
@@ -494,7 +506,7 @@ type pollScanTask struct {
 // 投屏中 / 扫描 / 识别 / 自愈 / 僵死期间不跑；单飞，不阻塞轮询。
 func (m *Model) pollScanLAN() {
 	m.mu.Lock()
-	if m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
+	if m.paused || m.vpnWarnActive || m.busy || m.running || m.redetecting || m.progressFilling ||
 		m.scan.Running || m.scanStage == "identifying" || m.healing || m.serverStuckNotified ||
 		m.pollScanInFlight {
 		m.mu.Unlock()
@@ -510,12 +522,12 @@ func (m *Model) pollScanLAN() {
 			skipIPs[st.LastIP] = true
 		}
 	}
-	m.mu.Unlock()
-
 	zombies := map[string]bool{}
-	for _, z := range m.st.LoadZombiePrefixes() {
+	for z := range m.zombiePrefixes {
 		zombies[z] = true
 	}
+	m.mu.Unlock()
+
 	ifaces := netprobe.LocalIPv4s()
 	myIPs := map[string]bool{}
 	for _, ifc := range ifaces {
@@ -539,7 +551,7 @@ func (m *Model) pollScanLAN() {
 	}
 
 	m.mu.Lock()
-	if m.pollScanInFlight { // 双检：准备期间可能已有在途扫描
+	if m.pollScanInFlight || m.vpnWarnActive { // 双检：准备期间可能已有在途扫描 / 已进入 VPN 提示冻结态
 		m.mu.Unlock()
 		return
 	}
@@ -554,13 +566,38 @@ func (m *Model) pollScanLAN() {
 
 	go func() {
 		var wg sync.WaitGroup
+		var hitMu sync.Mutex
+		prefixHits := map[string]int{}
+		stopped := false
 		for _, ip := range hosts {
 			wg.Add(1)
 			go func(ip string) {
 				defer wg.Done()
+				hitMu.Lock()
+				if stopped {
+					hitMu.Unlock()
+					return
+				}
+				hitMu.Unlock()
 				if !netprobe.PortOpen(ip, port, 400*time.Millisecond) {
 					return
 				}
+				// 按 /24 统计命中：真实局域网整段被 VPN 劫持时命中 > 阈值 → 立刻弹 VPN 提示并冻结
+				pfx := prefixOf(ip)
+				hitMu.Lock()
+				if stopped {
+					hitMu.Unlock()
+					return
+				}
+				prefixHits[pfx]++
+				hits := prefixHits[pfx]
+				if hits > netprobe.ZombieThreshold {
+					stopped = true
+					hitMu.Unlock()
+					m.triggerVpnWarn(pfx, hits)
+					return
+				}
+				hitMu.Unlock()
 				// 有响应立刻处理；要跑 adb，丢给常驻串行 worker
 				// 队列满就丢弃、绝不能阻塞（否则本函数永不返回、pollScanInFlight 卡死）
 				select {
@@ -584,6 +621,9 @@ func (m *Model) pollScanWorker() {
 		case <-m.stopCh:
 			return
 		case t := <-m.pollScanQueue:
+			if m.vpnFrozen() {
+				continue // VPN 提示冻结态：丢弃待处理地址，不再跑 adb
+			}
 			m.adoptPollScanAddr(t.ip, t.port)
 		}
 	}
@@ -595,7 +635,7 @@ func (m *Model) pollScanWorker() {
 //   - 读不到真实 SN → 断开，下一轮再试（2026-12-21 用户定：不设冷却）。
 func (m *Model) adoptPollScanAddr(ip string, port int) {
 	m.mu.Lock()
-	if m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
+	if m.paused || m.vpnWarnActive || m.busy || m.running || m.redetecting || m.progressFilling ||
 		m.scan.Running || m.scanStage == "identifying" || m.healing || m.serverStuckNotified {
 		m.mu.Unlock()
 		return
@@ -684,16 +724,21 @@ func prefixOf(ip string) string {
 // ---------- 局域网扫描 ----------
 
 // warmupScan 纯 TCP 扫所有网段 + 僵尸网段判定（不做任何 adb 确认）。
-// 返回去掉僵尸后的候选 IP 列表。命中的僵尸 /24 前缀会落盘（下次启动直接跳过）。
+// 返回去掉僵尸后的候选 IP 列表。命中的僵尸 /24 前缀只记在内存（仅本次运行有效，关闭 App 即释放），绝不落盘。
 // report=true 时才更新界面进度（预热阶段传 false，界面必须纹丝不动）。
-// 僵尸判定每次都做（幂等）：已落盘的 /24 上面已跳过，判不到东西；万一新装 VPN 出现新僵尸段能兜住。
+// 僵尸判定每次都做（幂等）：本次运行已记录的 /24 上面已跳过，判不到东西；万一新装 VPN 出现新僵尸段能兜住。
 func (m *Model) warmupScan(prefixes []string, port int, report bool) []string {
-	// 跳过已记录的僵尸 /24
-	saved := m.st.LoadZombiePrefixes()
+	// 跳过本次运行已记录的僵尸 /24（内存表，不读磁盘）
+	m.mu.Lock()
+	if m.vpnWarnActive {
+		m.mu.Unlock()
+		return nil
+	}
 	skip := map[string]bool{}
-	for _, p := range saved {
+	for p := range m.zombiePrefixes {
 		skip[p] = true
 	}
+	m.mu.Unlock()
 	active := make([]string, 0, len(prefixes))
 	for _, p := range prefixes {
 		if skip[p] {
@@ -702,7 +747,7 @@ func (m *Model) warmupScan(prefixes []string, port int, report bool) []string {
 		active = append(active, p)
 	}
 	if len(active) < len(prefixes) {
-		m.debugf("[僵尸清单] 跳过 %d 个已记录的 /24，只扫真网段", len(prefixes)-len(active))
+		m.debugf("[僵尸清单] 跳过 %d 个本次运行已记录的 /24，只扫真网段", len(prefixes)-len(active))
 	}
 
 	hitMap := netprobe.ScanAll(active, port, func(done, total, hits int) {
@@ -721,7 +766,6 @@ func (m *Model) warmupScan(prefixes []string, port int, report bool) []string {
 		byPrefix[pfx] = append(byPrefix[pfx], ip)
 	}
 	var preHits []string
-	changed := false
 	for pfx, hits := range byPrefix {
 		// [实验专用] 只有带 --bypass-all-filters 时才放行 192.168.1.x 里的已知设备
 		if netprobe.BypassAllFilters && strings.HasPrefix(pfx, "192.168.1") {
@@ -737,29 +781,25 @@ func (m *Model) warmupScan(prefixes []string, port int, report bool) []string {
 			continue
 		}
 		if len(hits) > netprobe.ZombieThreshold {
-			m.debugf("[僵尸网段] %s.0/24 命中 %d/254，整段跳过", pfx, len(hits))
-			if !skip[pfx] {
-				skip[pfx] = true
-				changed = true
-			}
-			continue
+			m.debugf("[僵尸网段] %s.0/24 命中 %d/254，疑似 VPN 影响真实局域网", pfx, len(hits))
+			// 真实局域网被僵尸命中：立刻弹 VPN 提示并冻结全部流程（不再继续扫描/识别）
+			m.triggerVpnWarn(pfx, len(hits))
+			return nil
 		}
 		preHits = append(preHits, hits...)
-	}
-	if changed {
-		all := make([]string, 0, len(skip))
-		for p := range skip {
-			all = append(all, p)
-		}
-		sort.Strings(all)
-		m.st.SaveZombiePrefixes(all)
-		m.debugf("[僵尸清单] 已保存 %d 个 /24：%v", len(all), all)
 	}
 	return preHits
 }
 
 func (m *Model) scanLAN(warmHits []string) {
+	if m.vpnFrozen() {
+		return
+	}
 	m.mu.Lock()
+	if m.vpnWarnActive {
+		m.mu.Unlock()
+		return
+	}
 	if m.running {
 		m.mu.Unlock()
 		m.logf("⏸ 投屏进行中，禁止扫描（会干扰正在用的传输）")
@@ -1012,6 +1052,9 @@ func (m *Model) scanLAN(warmHits []string) {
 	} else {
 		preHits = m.warmupScan(prefixes, port, true)
 	}
+	if m.vpnFrozen() {
+		return // warmupScan 判定真实局域网被僵尸命中 → 已弹 VPN 提示并冻结
+	}
 
 	// 僵尸判定完成。N 保持"已确认设备数"（= USB 台数），
 	// 之后每确认一台 WiFi 新设备再 +1 —— 绝不回退。
@@ -1034,6 +1077,9 @@ func (m *Model) scanLAN(warmHits []string) {
 	// 毫秒耗时换算（2026-12-19 与 mac 对齐：connect/等online/getprop 分步写到 debug.log）
 	ms := func(t time.Time) float64 { return float64(time.Since(t).Microseconds()) / 1000 }
 	for _, ip := range preHits {
+		if m.vpnFrozen() {
+			return
+		}
 		if usbWifiSkipIPs[ip] {
 			m.debugf("[扫描] %s 已由 USB 预检处理，跳过串行 WiFi 确认", ip)
 			continue
@@ -1167,6 +1213,9 @@ func (m *Model) scanLAN(warmHits []string) {
 		m.kickShownTicker(epoch)
 		m.flush()
 	}
+	if m.vpnFrozen() {
+		return
+	}
 	// 扫描结束：只停掉"扫描中"标记，然后补完进度条。
 	// ⚠️ 这里**不**设 showFinishing —— 文案只认进度条的视觉位置（75%），
 	// 后台多快扫完与界面节奏无关（与 macOS 版一致，见 UI_FLOW.md）。
@@ -1190,6 +1239,9 @@ func (m *Model) scanLAN(warmHits []string) {
 	m.shownTextLocked = true
 	m.mu.Unlock()
 	m.holdAtFull(epoch)
+	if m.vpnFrozen() {
+		return
+	}
 
 	// ---- 阶段三：识别阶段只做"假进度"（信息在扫描时已全部拿到）----
 	var targets []string
@@ -1270,6 +1322,9 @@ func (m *Model) scanLAN(warmHits []string) {
 	// USB 预检候选：扫描期 connect 失败的在假识别阶段再试一次（仅一次，不重试）
 	failedRetryAddrs := map[string]bool{}
 	for _, c := range usbWifiRetry {
+		if m.vpnFrozen() {
+			return
+		}
 		addr := fmt.Sprintf("%s:%d", c.ip, c.port)
 		t0 := time.Now()
 		ok := m.adb.ConnectTimeout(addr, 1500*time.Millisecond) && m.waitAdbOnline(addr, 600*time.Millisecond)
@@ -1290,6 +1345,9 @@ func (m *Model) scanLAN(warmHits []string) {
 	// 停留会被白白撑长。按 SN 去重，与 macOS 的「已有结论就跳过」同构。
 	tvChecked := map[string]bool{}
 	for _, d := range lived {
+		if m.vpnFrozen() {
+			return
+		}
 		// 乐观上屏但两次 connect 都没连上的无线地址：跳过 features 补查，
 		// 否则白等满 3s 超时会拖慢上屏第一帧
 		if failedRetryAddrs[d.serial] {
@@ -1670,7 +1728,7 @@ func (m *Model) experimentWhitelist() map[string]bool {
 // startMirror 启动投屏。isRetry = 由编码兜底链自动重投（不是用户点的）。
 func (m *Model) startMirror(isRetry bool) {
 	m.mu.Lock()
-	if m.running {
+	if m.running || m.vpnWarnActive {
 		m.mu.Unlock()
 		return
 	}

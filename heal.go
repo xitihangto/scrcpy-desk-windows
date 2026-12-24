@@ -212,6 +212,9 @@ func (m *Model) releaseStuckPick() {
 //   - 投屏进行中 → **不自愈**（自愈要重启 server，会掐断投屏），出一行提示
 //   - 否则 → 自动治愈，最多 2 次
 func (m *Model) handleServerStuck() {
+	if m.vpnFrozen() {
+		return // VPN 提示冻结态：不再自愈/弹 stuck 窗
+	}
 	pid, path, ok := adb.PortServerOwner()
 	own := ok && samePath(path, m.adb.Bin)
 	m.debugf("[健康] 5037 占用者：%s（%s）", pathOrUnknown(path, ok), ownWord(own))
@@ -284,6 +287,9 @@ func (m *Model) handleServerStuck() {
 // 流程：强杀自己的 server → 等端口释放 → 起新 server → 等 USB 重新枚举 → 立即重连设备。
 // **设备栏全程冻结**（轮询已 return），所以用户看不到中间态，界面完全无感。
 func (m *Model) healServer(attempt int, pid int, known []knownDev, authorized bool) {
+	if m.vpnFrozen() {
+		return
+	}
 	if authorized {
 		m.debugf("[弹窗③] 用户当场授权，代执行一次：强杀占用进程 + 重启服务")
 	} else {
@@ -315,6 +321,10 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev, authorized bo
 		time.Sleep(200 * time.Millisecond)
 	}
 
+	// VPN 提示冻结态：停止自愈后续动作
+	if m.vpnFrozen() {
+		return
+	}
 	// ⚠️ **超时必须给够**（macOS 上实测）：3 秒会超时 ——
 	// 新 server 要清理残留连接、重建设备通道，实测要 5~10 秒。
 	// 期间按钮点击被 healing 拦截、设备栏冻结，用户看到的是「正在恢复 adb 服务」。
@@ -358,6 +368,9 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev, authorized bo
 	// ⚠️ 等 USB 重新枚举：server 重启后 USB 设备要时间才回来，
 	// 查早了会读到空、设备栏闪一下。取保守值 2 秒（mac 上未在真机 USB 实测过）。
 	time.Sleep(2 * time.Second)
+	if m.vpnFrozen() {
+		return
+	}
 
 	// ⚠️ 关键：**先把设备连回来，再解除 healing**。
 	// 否则解除的那几秒里轮询读到空列表，会把两台都标成离线（实测闪 2~7 秒）。
@@ -405,7 +418,7 @@ func (m *Model) healServer(attempt int, pid int, known []knownDev, authorized bo
 // 所以文案必须和实际行为对上（2026-12-16 用户定）。
 func (m *Model) notifyStuck(own bool, reason string, ownerPID int, ownerPath string, whileProjecting bool) {
 	m.mu.Lock()
-	if m.serverStuckNotified {
+	if m.serverStuckNotified || m.vpnWarnActive {
 		m.mu.Unlock()
 		return
 	}

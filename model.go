@@ -119,6 +119,7 @@ type Snapshot struct {
 	Scan     ScanState    `json:"scan"`
 	Running  bool         `json:"running"`
 	Healing  bool         `json:"healing"`   // 自愈进行中：前端盖透明遮罩吞掉所有点击
+	VPNWarn  bool         `json:"vpnWarn"`   // 真实局域网疑似被 VPN 干扰：最高优先级弹窗，点击后正常关闭 App
 	USBWire  bool         `json:"usbMirror"` // 本次投屏走的是有线
 	Hint     string       `json:"hint"`
 	HintTone string       `json:"hintTone"`
@@ -552,7 +553,16 @@ type Model struct {
 
 	// ——— 轮询网段扫描（2026-12-21 与 mac 对齐）———
 	// 每轮 2 秒全量扫一遍本机网段 5555；命中 SN 与设备栏匹配就补 WiFi 状态，不认识的就当新设备自动上屏。
+	//
+	// 僵尸网段：**只在内存、仅本次运行有效**，绝不落盘（2026-12-24 用户定）。
+	// VPN 期间可能把真实 LAN 段（如 192.168.1.0/24）误判为僵尸，一旦持久化，
+	// 关掉 VPN / 重启 App 后仍会被永久跳过。关闭 App 即释放，重置 App 也清空。
+	zombiePrefixes   map[string]bool
 	pollScanInFlight bool
+	// ——— VPN 干扰提示（2026-12-24 用户定）———
+	// 真实局域网 /24 命中僵尸阈值 → 弹窗并冻结全部流程；单向、不可逆。
+	vpnWarnActive  bool
+	vpnWarnClosing bool
 	// 「开始扫描」日志去重键（目标数量没变就不重复打）
 	lastPollScanSig string
 	// 网段扫描交上来、待处理的地址（要跑 adb，必须串行）。
@@ -692,6 +702,7 @@ func NewModel(st *store.Store, emit func(string)) *Model {
 		debugfOn:  true, // 临时详细 debug
 
 		lastKnownIsTV:   map[string]bool{},
+		zombiePrefixes:  map[string]bool{},
 		metaMissStreak:  map[string][3]int{},
 		snMissStreak:    map[string]int{},
 		metaSettled:     map[string]bool{},
@@ -825,6 +836,10 @@ func (m *Model) Run() {
 			// 轮询会往里塞 adb 的实时状态，把扫描结果覆盖掉（幽灵设备 / 少设备 / 重复识别）。
 			// 等设备列表加载完（booted 且不在探测中）才恢复。
 			m.mu.Lock()
+			if m.vpnWarnActive {
+				m.mu.Unlock()
+				return // VPN 提示冻结态：停止主轮询
+			}
 			// 扫描 / 识别 / 补满进度 / 重新探测期间都跳过轮询：
 			// 这段时间设备栏必须保持空，presence 还在整理，不能让轮询覆盖 devices。
 			skip := m.redetecting || m.scan.Running || m.progressFilling ||
@@ -955,6 +970,9 @@ func (m *Model) runDetect(initial bool) {
 		m.flush()
 		return
 	}
+	if m.vpnFrozen() {
+		return
+	}
 
 	// ⚠️ 固定流程之前的**一次性健康闸门**（2026-12-16 用户定）：
 	// 别人的 server 占着 5037 且不回应 → 不开始预热与扫描，直接弹修复弹窗；
@@ -1013,6 +1031,9 @@ func (m *Model) runDetect(initial bool) {
 			port = m.record.Port
 		}
 		warmHits = m.warmupScan(prefixes, port, false)
+		if m.vpnFrozen() {
+			return
+		}
 		m.debugf("[预热] kill+start+TCP 用时 %.2fs，去僵尸后 %d 个候选", time.Since(warmT0).Seconds(), len(warmHits))
 
 		// 补足到 3.5 秒（异步等待，不阻塞）
@@ -1035,6 +1056,9 @@ func (m *Model) runDetect(initial bool) {
 	}
 
 	// 公共扫描入口：初始化和重新探测共用 scanLAN（唯一差异是初始化复用预热候选 warmHits）
+	if m.vpnFrozen() {
+		return
+	}
 	m.logf("🔍 正在扫描局域网和 USB 设备…")
 	m.scanLAN(warmHits)
 }
@@ -1533,10 +1557,10 @@ func (m *Model) applyPresenceObservationLocked(clean []adb.Device, specialPoll b
 
 func (m *Model) refreshDevices(first bool) {
 	m.mu.Lock()
-	paused := m.paused
+	paused := m.paused || m.vpnWarnActive
 	m.mu.Unlock()
 	if paused {
-		return // 重置后暂停自动轮询，等用户手动扫描/连接
+		return // 重置后暂停自动轮询，等用户手动扫描/连接；VPN 提示冻结态同样不跑
 	}
 	// ⚠️ 自愈期间绝不读 adb（2026-12-14 用户定的 A 方案）：
 	// server 正在被强杀 / 刚起，读到的会是空列表 → 设备栏全离线闪一下。
@@ -1553,7 +1577,7 @@ func (m *Model) refreshDevices(first bool) {
 // 返回过滤后的有效观察列表（供同周期的 USB→WiFi 探测复用，保证同一 tick 只观察一次）。
 func (m *Model) refreshDevicesObserved(first bool, list []adb.Device, err error) []adb.Device {
 	m.mu.Lock()
-	paused := m.paused
+	paused := m.paused || m.vpnWarnActive
 	m.mu.Unlock()
 	if paused {
 		return nil
@@ -2168,12 +2192,20 @@ func (m *Model) Handle(raw string) string {
 	if err := json.Unmarshal([]byte(raw), &req); err != nil {
 		return errJSON("命令格式错误")
 	}
+	// VPN 提示冻结态：只接受快照 / 前端错误 / 「知道了」关闭，其余命令一律拦掉
+	switch req.Cmd {
+	case "snapshot", "jsError", "vpnWarnAck":
+	default:
+		if m.vpnFrozen() {
+			return `{"ok":false,"vpnWarn":true}`
+		}
+	}
 	// 自愈期间拦截功能类命令（2026-12-14 与 mac 对齐）：
 	// 按钮外观不变、不禁用 —— 前端另有透明遮罩吞掉点击；这里是后端的第二道保险，
 	// 万一有命令绕过前端（比如键盘快捷键），也不会撞上正在重启的 server。
 	// 投屏参数（画质 / 码率 / 帧率 / 静音…）不碰 adb，照常可用。
 	switch req.Cmd {
-	case "snapshot", "jsError", "setPref", "openRepo", "healingBlocked",
+	case "snapshot", "jsError", "setPref", "openRepo", "healingBlocked", "vpnWarnAck",
 		"stuckClose", "stuckReopen", "stuckCopy", "stuckOpenCmd", "stuckClean":
 		// 这些不碰 adb，放行（healingBlocked 本身就是「点击被拦下」的回执）
 	default:
@@ -2191,6 +2223,9 @@ func (m *Model) Handle(raw string) string {
 		if msg, _ := req.Value.(string); msg != "" {
 			m.logf("⚠️ 前端错误：%s", msg)
 		}
+		return `{"ok":true}`
+	case "vpnWarnAck":
+		m.ackVpnWarn()
 		return `{"ok":true}`
 	case "healingBlocked":
 		// 遮罩吞掉了一次点击：只在日志回一句提示（2026-12-14 与 mac 对齐）。
@@ -2425,6 +2460,7 @@ func (m *Model) resetAll() {
 	m.presence = map[string]*DevicePresence{} // 总状态同步清空，否则新设备会被当成"已存在"
 	m.rowOrder = map[string]int{}             // 行序记忆也归零（重置 = 从零开始）
 	m.rowOrderNext = 0
+	m.zombiePrefixes = map[string]bool{} // 僵尸网段只在内存里，重置 App = 一并清空
 	m.pollScanInFlight = false
 	m.lastPollScanSig = ""
 	m.pendingUSBWifiAttempts = nil
@@ -2885,6 +2921,7 @@ func (m *Model) snapshot() Snapshot {
 		Scan:     scan,
 		Running:  m.running,
 		Healing:  m.healing,
+		VPNWarn:  m.vpnWarnActive,
 		USBWire:  m.usbMir,
 		Hint:     hint,
 		HintTone: tone,

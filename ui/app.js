@@ -691,7 +691,7 @@ function setHTML(id, html) {
 function renderHealMask(s) {
   const mask = $("healMask");
   if (!mask) return;
-  if (s.healing) {
+  if (s.healing && !s.vpnWarn) {
     mask.classList.remove("heal-mask-hidden");
     mask.onclick = () => { send({ cmd: "healingBlocked" }); };
   } else {
@@ -700,10 +700,29 @@ function renderHealMask(s) {
   }
 }
 
+// VPN 干扰局域网探测提示：最高优先级弹窗，压掉其他弹窗与遮罩
+let vpnAckSent = false;
+function renderVpnWarn(s) {
+  const el = $("vpnWarnModal");
+  if (!el) return;
+  if (s.vpnWarn) {
+    el.classList.remove("vpn-warn-hidden");
+  } else {
+    el.classList.add("vpn-warn-hidden");
+    vpnAckSent = false;
+  }
+}
+
 function render(s) {
   last = s;
+  renderVpnWarn(s);
   renderHealMask(s);
   renderStuck(s);
+  if (s.vpnWarn) {
+    closeShortcuts();
+    const cm = $("modal"); if (cm) cm.classList.add("modal-hidden");
+    hidePathTip();
+  }
   renderStatus(s);
   renderLink(s);
   renderLinkTip(s);
@@ -743,6 +762,11 @@ function bind() {
     send({ cmd: g_last.running ? "stop" : "start" });
   };
   $("btnShortcuts").onclick = () => openShortcuts();
+  $("vpnWarnAck").onclick = () => {
+    if (vpnAckSent) return;
+    vpnAckSent = true;
+    send({ cmd: "vpnWarnAck" });
+  };
   $("shortcutClose").onclick = () => closeShortcuts();
   $("shortcutModal").onclick = (e) => { if (e.target === $("shortcutModal")) closeShortcuts(); };
   $("btnReset").onclick = async () => {
@@ -895,6 +919,13 @@ function hidePathTip() {
 function renderStuck(s) {
   const el = $("stuckModal");
   if (!el) return;
+  if (s.vpnWarn) {
+    if (!el.classList.contains("stuck-hidden")) el.classList.add("stuck-hidden");
+    stuckShownPrev = false;
+    stuckAgreed = false;
+    hidePathTip();
+    return;
+  }
   const st = s.stuck || {};
   if (!st.shown) {
     if (!el.classList.contains("stuck-hidden")) el.classList.add("stuck-hidden");

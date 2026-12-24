@@ -41,9 +41,9 @@ dist\ScrcpyDesk.exe
 |---|---|
 | `settings.json` | 画质参数 |
 | `last.log` | 运行日志（release 渠道） |
-| `zombie_prefixes.json` | 僵尸网段缓存（重置 App 时清除） |
 
 **设备信息不落盘**（型号、序列号、地址只在内存）；旧版本留下的 `device.json`、`known.json` 会在启动时被清掉。
+**僵尸网段清单也不落盘**：只在内存里、仅本次运行有效，关闭 App 即释放（旧版本留下的 `zombie_prefixes.json` 启动时清掉）。
 
 **日志位置按构建渠道区分**（`-X main.buildChannel`）：
 
