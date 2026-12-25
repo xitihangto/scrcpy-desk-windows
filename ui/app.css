@@ -480,7 +480,16 @@ body::before {
 .vpn-warn-icon svg { width: 22px; height: 22px; display: block; }
 .vpn-warn-title { font-size: 15px; font-weight: 700; line-height: 1.4; color: #1d1e24; }
 .vpn-warn-text { margin-top: 5px; font-size: 13px; line-height: 1.7; color: #4a4e5c; }
-.vpn-warn-actions { display: flex; justify-content: flex-end; }
+.vpn-warn-actions { display: flex; justify-content: flex-end; gap: 10px; }
+.vpn-warn-secondary {
+  height: 32px; padding: 0 18px; border-radius: 8px;
+  border: 1px solid rgba(0, 0, 0, .14); background: #fff; color: #3d4252;
+  font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .06);
+  transition: background .15s, border-color .15s;
+}
+.vpn-warn-secondary:hover { background: #f4f5f8; border-color: rgba(0, 0, 0, .2); }
+.vpn-warn-secondary:active { background: #e9ebf0; }
 .vpn-warn-ok {
   height: 32px; padding: 0 20px; border: 0; border-radius: 8px;
   background: var(--accent); color: #fff;

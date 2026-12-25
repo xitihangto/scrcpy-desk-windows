@@ -120,6 +120,7 @@ type Snapshot struct {
 	Running  bool         `json:"running"`
 	Healing  bool         `json:"healing"`   // 自愈进行中：前端盖透明遮罩吞掉所有点击
 	VPNWarn  bool         `json:"vpnWarn"`   // 真实局域网疑似被 VPN 干扰：最高优先级弹窗，点击后正常关闭 App
+	USBOnly  bool         `json:"usbOnly"`   // 本次运行仅 USB 模式（不落盘）：关闭全部 WiFi 相关功能
 	USBWire  bool         `json:"usbMirror"` // 本次投屏走的是有线
 	Hint     string       `json:"hint"`
 	HintTone string       `json:"hintTone"`
@@ -560,9 +561,14 @@ type Model struct {
 	zombiePrefixes   map[string]bool
 	pollScanInFlight bool
 	// ——— VPN 干扰提示（2026-12-24 用户定）———
-	// 真实局域网 /24 命中僵尸阈值 → 弹窗并冻结全部流程；单向、不可逆。
+	// 真实局域网 /24 命中僵尸阈值 → 弹窗并冻结全部流程；
+	// 用户可选「使用USB」进入本次运行仅 USB 模式，或「关闭程序」正常退出。
 	vpnWarnActive  bool
 	vpnWarnClosing bool
+	// ——— 本次运行仅 USB 模式（2026-12-25 用户定）———
+	// VPN 弹窗点「使用USB」后置真：关闭全部 WiFi 相关功能，只允许 USB 设备进入设备栏。
+	// ⛔ 仅本次运行有效，绝不落盘、绝不跨启动（没有主动入口，重启 App 即恢复）。
+	usbOnly bool
 	// 「开始扫描」日志去重键（目标数量没变就不重复打）
 	lastPollScanSig string
 	// 网段扫描交上来、待处理的地址（要跑 adb，必须串行）。
@@ -838,7 +844,7 @@ func (m *Model) Run() {
 			m.mu.Lock()
 			if m.vpnWarnActive {
 				m.mu.Unlock()
-				return // VPN 提示冻结态：停止主轮询
+				continue // VPN 提示冻结态：暂停所有自动行为，等用户点「使用USB」或关闭程序
 			}
 			// 扫描 / 识别 / 补满进度 / 重新探测期间都跳过轮询：
 			// 这段时间设备栏必须保持空，presence 还在整理，不能让轮询覆盖 devices。
@@ -939,7 +945,7 @@ func (m *Model) Run() {
 			// → ③ presence 状态机 → ④ 每轮全量网段扫描（在后，排除 USB 在管/在线 WiFi/本机 IP；
 			//   认识的就补状态，不认识且有真实 SN 的就当新设备自动上屏）。
 			_ = m.refreshDevicesObserved(false, list, listErr)
-			if listErr == nil {
+			if listErr == nil && !m.isUsbOnly() {
 				// 读取失败跳过本轮（不扫网段），与 mac 「adb devices 读取失败本轮跳过」一致
 				m.pollScanLAN()
 			}
@@ -983,6 +989,23 @@ func (m *Model) runDetect(initial bool) {
 	}
 	if m.preflightForeignStuck() {
 		go m.watchBlockedInit()
+		return
+	}
+
+	// 仅 USB 模式（本次运行有效）：跳过全部局域网扫描，只刷新 USB 设备
+	if m.isUsbOnly() {
+		m.mu.Lock()
+		m.redetecting = false
+		m.progressFilling = false
+		m.scan = ScanState{}
+		m.scanStage = ""
+		m.scanFound = 0
+		m.mu.Unlock()
+		m.unpause()
+		m.logf("🔌 仅 USB 模式：跳过局域网扫描，刷新 USB 设备…")
+		m.dropStaleWireless("重新探测")
+		m.refreshDevices(false)
+		m.flush()
 		return
 	}
 
@@ -1265,7 +1288,7 @@ func (m *Model) applyPresenceObservationLocked(clean []adb.Device, specialPoll b
 		st.OfflinePending = false
 		delete(m.pendingIdentify, sn)
 		usbBranchKeys[sn] = true
-		if info.wifiOK && !st.HasWifi && !st.WifiProbeTried {
+		if !m.usbOnly && info.wifiOK && !st.HasWifi && !st.WifiProbeTried {
 			addr := fmt.Sprintf("%s:%d", info.ip, info.port)
 			m.pinAliasLocked(sn, addr)
 			if m.lastKnownIsTV == nil {
@@ -1578,6 +1601,7 @@ func (m *Model) refreshDevices(first bool) {
 func (m *Model) refreshDevicesObserved(first bool, list []adb.Device, err error) []adb.Device {
 	m.mu.Lock()
 	paused := m.paused || m.vpnWarnActive
+	usbOnly := m.usbOnly
 	m.mu.Unlock()
 	if paused {
 		return nil
@@ -1591,12 +1615,15 @@ func (m *Model) refreshDevicesObserved(first bool, list []adb.Device, err error)
 		m.setHint("adb 调用失败："+err.Error(), "bad")
 		return nil
 	}
-	// 过滤模拟器 / 回环 / QEMU 用户态
+	// 过滤模拟器 / 回环 / QEMU 用户态；仅 USB 模式下无线设备一律不进设备栏
 	var clean []adb.Device
 	for _, d := range list {
 		s := strings.ToLower(d.Serial)
 		if strings.HasPrefix(s, "emulator-") || strings.HasPrefix(s, "127.0.0.1:") ||
 			strings.HasPrefix(s, "10.0.2.") || strings.HasPrefix(s, "localhost") {
+			continue
+		}
+		if usbOnly && !d.IsUSB {
 			continue
 		}
 		clean = append(clean, d)
@@ -2192,9 +2219,9 @@ func (m *Model) Handle(raw string) string {
 	if err := json.Unmarshal([]byte(raw), &req); err != nil {
 		return errJSON("命令格式错误")
 	}
-	// VPN 提示冻结态：只接受快照 / 前端错误 / 「知道了」关闭，其余命令一律拦掉
+	// VPN 提示冻结态：只接受快照 / 前端错误 / 弹窗两个按钮（使用USB、关闭程序），其余命令一律拦掉
 	switch req.Cmd {
-	case "snapshot", "jsError", "vpnWarnAck":
+	case "snapshot", "jsError", "vpnWarnAck", "vpnUseUSB":
 	default:
 		if m.vpnFrozen() {
 			return `{"ok":false,"vpnWarn":true}`
@@ -2205,7 +2232,7 @@ func (m *Model) Handle(raw string) string {
 	// 万一有命令绕过前端（比如键盘快捷键），也不会撞上正在重启的 server。
 	// 投屏参数（画质 / 码率 / 帧率 / 静音…）不碰 adb，照常可用。
 	switch req.Cmd {
-	case "snapshot", "jsError", "setPref", "openRepo", "healingBlocked", "vpnWarnAck",
+	case "snapshot", "jsError", "setPref", "openRepo", "healingBlocked", "vpnWarnAck", "vpnUseUSB",
 		"stuckClose", "stuckReopen", "stuckCopy", "stuckOpenCmd", "stuckClean":
 		// 这些不碰 adb，放行（healingBlocked 本身就是「点击被拦下」的回执）
 	default:
@@ -2226,6 +2253,9 @@ func (m *Model) Handle(raw string) string {
 		return `{"ok":true}`
 	case "vpnWarnAck":
 		m.ackVpnWarn()
+		return `{"ok":true}`
+	case "vpnUseUSB":
+		m.useUSBOnly()
 		return `{"ok":true}`
 	case "healingBlocked":
 		// 遮罩吞掉了一次点击：只在日志回一句提示（2026-12-14 与 mac 对齐）。
@@ -2378,6 +2408,32 @@ func (m *Model) deriveHint() (string, string) {
 	}
 	if m.notice != "" && time.Since(m.noticeAt) < 6*time.Second {
 		return m.notice, m.hintTone
+	}
+	// 仅 USB 模式：不提示"正在准备切无线"等 WiFi 文案
+	if m.usbOnly {
+		usbOnline, usbTotal := 0, 0
+		for _, d := range m.devices {
+			if !d.IsUSB {
+				continue
+			}
+			usbTotal++
+			if d.Online() {
+				usbOnline++
+			}
+		}
+		picked := m.active != ""
+		switch {
+		case usbOnline > 1 && !picked:
+			return fmt.Sprintf("%d 台 USB 设备在线，请点击「选用」", usbOnline), "warn"
+		case usbOnline > 0 && picked:
+			return "已就绪 · 可投屏", "ok"
+		case usbOnline > 0:
+			return "已就绪 · 可投屏", "warn"
+		case usbTotal > 0 || len(m.merged) > 0:
+			return "设备离线，请重新插线或点「重新探测」", "warn"
+		default:
+			return "仅 USB 模式：请连接数据线", "warn"
+		}
 	}
 	// 探测中：设备列表还没填好，别走"未检测到设备"分支闪一下
 	if m.redetecting || m.scan.Running || m.progressFilling {
@@ -2922,6 +2978,7 @@ func (m *Model) snapshot() Snapshot {
 		Running:  m.running,
 		Healing:  m.healing,
 		VPNWarn:  m.vpnWarnActive,
+		USBOnly:  m.usbOnly,
 		USBWire:  m.usbMir,
 		Hint:     hint,
 		HintTone: tone,
@@ -3119,6 +3176,12 @@ func (m *Model) linkSupportLocked() string {
 	if r == nil {
 		return "none"
 	}
+	if m.usbOnly {
+		if r.usb != nil {
+			return "usbOnly"
+		}
+		return "none"
+	}
 	usb := r.usb != nil
 	wifi := r.wifi != nil
 	switch {
@@ -3163,6 +3226,10 @@ func (m *Model) linkEvalBlockedLocked() bool {
 // ⛔ 没有任何真实在线链路的行（纯握手占位 / 离线行）也不判定。
 // 调用方必须已持有 m.mu。
 func (m *Model) syncLinkModeLocked() {
+	if m.usbOnly {
+		m.linkMode = "usb"
+		return
+	}
 	if m.linkEvalBlockedLocked() {
 		return
 	}
@@ -3213,6 +3280,13 @@ func (m *Model) syncLinkModeLocked() {
 // 下一轮轮询自然会照常刷新，不会丢任何状态。
 func (m *Model) toggleLinkMode() {
 	m.mu.Lock()
+	if m.usbOnly {
+		m.linkMode = "usb"
+		m.showLinkTipLocked("当前为仅 USB 模式，重启 App 可恢复 WiFi")
+		m.mu.Unlock()
+		m.flush()
+		return
+	}
 	switch m.linkSupportLocked() {
 	case "usbOnly":
 		m.linkMode = "usb"

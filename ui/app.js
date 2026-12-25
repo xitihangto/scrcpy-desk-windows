@@ -105,7 +105,7 @@ function renderStatus(s) {
 function renderLink(s) {
   const L = s.link || {};
   const mode = L.mode === "usb" ? "usb" : "wifi";
-  const support = L.support || "none";
+  const support = s.usbOnly ? "usbOnly" : (L.support || "none");
   const SUPPORT = { usbOnly: "USB", wifiOnly: "WIFI", both: "USB / WIFI" };
 
   // ⚠️ **开关元素必须常驻、不能每帧重建**（2026-12-15 用户定：点击 CD 太长）。
@@ -701,7 +701,7 @@ function renderHealMask(s) {
 }
 
 // VPN 干扰局域网探测提示：最高优先级弹窗，压掉其他弹窗与遮罩
-let vpnAckSent = false;
+let vpnActionSent = false;
 function renderVpnWarn(s) {
   const el = $("vpnWarnModal");
   if (!el) return;
@@ -709,12 +709,14 @@ function renderVpnWarn(s) {
     el.classList.remove("vpn-warn-hidden");
   } else {
     el.classList.add("vpn-warn-hidden");
-    vpnAckSent = false;
+    vpnActionSent = false;
   }
 }
 
 function render(s) {
   last = s;
+  const ct = $("consoleTitle");
+  if (ct) ct.textContent = s.usbOnly ? "控制台（仅USB模式）" : "控制台";
   renderVpnWarn(s);
   renderHealMask(s);
   renderStuck(s);
@@ -762,9 +764,14 @@ function bind() {
     send({ cmd: g_last.running ? "stop" : "start" });
   };
   $("btnShortcuts").onclick = () => openShortcuts();
+  $("vpnWarnUseUSB").onclick = () => {
+    if (vpnActionSent) return;
+    vpnActionSent = true;
+    send({ cmd: "vpnUseUSB" });
+  };
   $("vpnWarnAck").onclick = () => {
-    if (vpnAckSent) return;
-    vpnAckSent = true;
+    if (vpnActionSent) return;
+    vpnActionSent = true;
     send({ cmd: "vpnWarnAck" });
   };
   $("shortcutClose").onclick = () => closeShortcuts();

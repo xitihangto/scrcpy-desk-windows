@@ -212,7 +212,8 @@ func (m *Model) markWifiOnline(sn, addr string) {
 func (m *Model) adoptWirelessBySN(list []adb.Device) {
 	m.mu.Lock()
 	// ⚠️ 自愈期间不认领（2026-12-14 用户定的 A 方案）：认领要读序列号 = 打 adb。
-	if m.healing {
+	// 仅 USB 模式：无线认领属于 WiFi 功能，整段跳过。
+	if m.healing || m.usbOnly {
 		m.mu.Unlock()
 		return
 	}
@@ -326,6 +327,7 @@ type usbBranchInfo struct {
 func (m *Model) collectUSBBranch(clean []adb.Device) []usbBranchInfo {
 	m.mu.Lock()
 	running := m.running
+	usbOnly := m.usbOnly
 	port := 5555
 	if m.record != nil && m.record.Port != 0 {
 		port = m.record.Port
@@ -384,8 +386,8 @@ func (m *Model) collectUSBBranch(clean []adb.Device) []usbBranchInfo {
 		info := usbBranchInfo{dev: d, sn: keySN, meta: meta, haveMeta: haveMeta, port: port}
 
 		// WiFi 三要素（WiFi 已连 + wlan0 有 IP + 与电脑同网段）：满足就同帧乐观上屏 WiFi。
-		// 投屏中跳过（tcpip 会掐断有线投屏）。
-		if !running && !state.hasWifi && !state.probeTried {
+		// 投屏中跳过（tcpip 会掐断有线投屏）；仅 USB 模式关闭所有 WiFi 相关探测。
+		if !usbOnly && !running && !state.hasWifi && !state.probeTried {
 			status := m.adb.Shell(d.Serial, "cmd wifi status", 3*time.Second)
 			if !strings.Contains(status, "Wifi is enabled") || !strings.Contains(status, "Wifi is connected to") {
 				m.debugf("[USB检测] %s 未连接 WiFi，放过", d.Serial)
@@ -432,7 +434,7 @@ type usbWifiAttempt struct {
 // （win 并发模型：不加全局 adb 队列；每台每次插线只一次，失败不重试）。解锁后调用。
 func (m *Model) kickPendingUSBWifiAttempts() {
 	m.mu.Lock()
-	if m.vpnWarnActive {
+	if m.vpnWarnActive || m.usbOnly {
 		m.pendingUSBWifiAttempts = nil
 		m.mu.Unlock()
 		return
@@ -452,7 +454,7 @@ func (m *Model) performUSBWifiAttempt(a usbWifiAttempt) {
 	m.mu.Lock()
 	blocked := m.paused || m.busy || m.running || m.redetecting || m.progressFilling ||
 		m.scan.Running || m.scanStage == "identifying" || m.healing || m.serverStuckNotified ||
-		m.vpnWarnActive
+		m.vpnWarnActive || m.usbOnly
 	st := m.presence[a.sn]
 	okState := st != nil && st.HasUSB && st.HasWifi
 	m.mu.Unlock()
@@ -461,12 +463,15 @@ func (m *Model) performUSBWifiAttempt(a usbWifiAttempt) {
 	}
 	addr := fmt.Sprintf("%s:%d", a.ip, a.port)
 	opened := netprobe.PortOpen(a.ip, a.port, 300*time.Millisecond)
+	if m.vpnFrozen() || m.isUsbOnly() {
+		return
+	}
 	if !opened {
 		out, _ := m.adb.TCPIP(a.usbSerial, a.port)
 		m.debugf("[USB检测] %s 已发 tcpip %d（%s）", a.usbSerial, a.port, strings.TrimSpace(out))
 		deadline := time.Now().Add(2500 * time.Millisecond)
 		for time.Now().Before(deadline) {
-			if m.vpnFrozen() {
+			if m.vpnFrozen() || m.isUsbOnly() {
 				return
 			}
 			if netprobe.PortOpen(a.ip, a.port, 300*time.Millisecond) {
@@ -476,7 +481,7 @@ func (m *Model) performUSBWifiAttempt(a usbWifiAttempt) {
 			time.Sleep(150 * time.Millisecond)
 		}
 	}
-	if m.vpnFrozen() {
+	if m.vpnFrozen() || m.isUsbOnly() {
 		return
 	}
 	connected := m.adb.ConnectTimeout(addr, 2*time.Second) && m.waitAdbOnline(addr, time.Second)
@@ -506,7 +511,7 @@ type pollScanTask struct {
 // 投屏中 / 扫描 / 识别 / 自愈 / 僵死期间不跑；单飞，不阻塞轮询。
 func (m *Model) pollScanLAN() {
 	m.mu.Lock()
-	if m.paused || m.vpnWarnActive || m.busy || m.running || m.redetecting || m.progressFilling ||
+	if m.paused || m.vpnWarnActive || m.usbOnly || m.busy || m.running || m.redetecting || m.progressFilling ||
 		m.scan.Running || m.scanStage == "identifying" || m.healing || m.serverStuckNotified ||
 		m.pollScanInFlight {
 		m.mu.Unlock()
@@ -551,7 +556,7 @@ func (m *Model) pollScanLAN() {
 	}
 
 	m.mu.Lock()
-	if m.pollScanInFlight || m.vpnWarnActive { // 双检：准备期间可能已有在途扫描 / 已进入 VPN 提示冻结态
+	if m.pollScanInFlight || m.vpnWarnActive || m.usbOnly { // 双检：准备期间可能已有在途扫描 / 已进入 VPN 提示冻结态 / 已切仅 USB
 		m.mu.Unlock()
 		return
 	}
@@ -574,7 +579,7 @@ func (m *Model) pollScanLAN() {
 			go func(ip string) {
 				defer wg.Done()
 				hitMu.Lock()
-				if stopped {
+				if stopped || m.vpnFrozen() || m.isUsbOnly() {
 					hitMu.Unlock()
 					return
 				}
@@ -585,7 +590,7 @@ func (m *Model) pollScanLAN() {
 				// 按 /24 统计命中：真实局域网整段被 VPN 劫持时命中 > 阈值 → 立刻弹 VPN 提示并冻结
 				pfx := prefixOf(ip)
 				hitMu.Lock()
-				if stopped {
+				if stopped || m.vpnFrozen() || m.isUsbOnly() {
 					hitMu.Unlock()
 					return
 				}
@@ -621,8 +626,8 @@ func (m *Model) pollScanWorker() {
 		case <-m.stopCh:
 			return
 		case t := <-m.pollScanQueue:
-			if m.vpnFrozen() {
-				continue // VPN 提示冻结态：丢弃待处理地址，不再跑 adb
+			if m.vpnFrozen() || m.isUsbOnly() {
+				continue // VPN 提示冻结态 / 仅 USB 模式：丢弃待处理地址，不再跑 adb
 			}
 			m.adoptPollScanAddr(t.ip, t.port)
 		}
@@ -635,7 +640,7 @@ func (m *Model) pollScanWorker() {
 //   - 读不到真实 SN → 断开，下一轮再试（2026-12-21 用户定：不设冷却）。
 func (m *Model) adoptPollScanAddr(ip string, port int) {
 	m.mu.Lock()
-	if m.paused || m.vpnWarnActive || m.busy || m.running || m.redetecting || m.progressFilling ||
+	if m.paused || m.vpnWarnActive || m.usbOnly || m.busy || m.running || m.redetecting || m.progressFilling ||
 		m.scan.Running || m.scanStage == "identifying" || m.healing || m.serverStuckNotified {
 		m.mu.Unlock()
 		return
@@ -730,7 +735,7 @@ func prefixOf(ip string) string {
 func (m *Model) warmupScan(prefixes []string, port int, report bool) []string {
 	// 跳过本次运行已记录的僵尸 /24（内存表，不读磁盘）
 	m.mu.Lock()
-	if m.vpnWarnActive {
+	if m.vpnWarnActive || m.usbOnly {
 		m.mu.Unlock()
 		return nil
 	}
@@ -792,11 +797,11 @@ func (m *Model) warmupScan(prefixes []string, port int, report bool) []string {
 }
 
 func (m *Model) scanLAN(warmHits []string) {
-	if m.vpnFrozen() {
+	if m.vpnFrozen() || m.isUsbOnly() {
 		return
 	}
 	m.mu.Lock()
-	if m.vpnWarnActive {
+	if m.vpnWarnActive || m.usbOnly {
 		m.mu.Unlock()
 		return
 	}
